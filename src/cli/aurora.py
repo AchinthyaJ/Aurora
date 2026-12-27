@@ -711,6 +711,7 @@ def cmd_dev(project_dir: Path, port: int) -> int:
     env.setdefault("AURORA_HOST", "127.0.0.1")
     env["AURORA_PORT"] = str(port)
     env["AURORA_PUBLIC_DIR"] = str(pub_dir)
+    env["AURORA_DEV_MODE"] = "1"
     proc = subprocess.Popen([str(bin_path)], cwd=str(project_dir), env=env)
     last_sig = snapshot_mtimes(project_dir)
     try:
@@ -741,6 +742,56 @@ def cmd_dev(project_dir: Path, port: int) -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
         return 0
+
+
+# Aurora Shield (docs/ROADMAP.md Milestone 6, PROPOSED): `aurora audit`.
+#
+# COVERAGE: this only greps a project's own .artha sources for a fixed list
+# of risky literal assignments, and flags WebConfig defaults that are unsafe
+# for a release build. It does NOT do OS-level sandboxing, dependency CVE
+# scanning, static taint analysis, or verify anything about code it cannot
+# see (e.g. a value built from a variable instead of written as a literal).
+# A clean report means "no match for these specific checks," not "secure."
+_AUDIT_CHECKS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\.allow_dotfiles\s*=\s*true\b"), "allow_dotfiles = true: dotfiles under public_dir are served; verify this is intended"),
+    (re.compile(r"\.trust_proxy_headers\s*=\s*true\b"), "trust_proxy_headers = true: X-Forwarded-* headers are trusted; only safe directly behind a trusted reverse proxy"),
+    (re.compile(r"\.log_requests\s*=\s*true\b"), "log_requests = true: confirm access logs do not capture sensitive query/path data for this app"),
+]
+
+
+def audit_project(project_dir: Path, profile: str) -> int:
+    project_dir = project_dir.resolve()
+    entry_dir = project_dir / "src"
+    if not entry_dir.is_dir():
+        print(f"[aurora:audit] {project_dir} has no src/ (Model A static site): nothing to audit")
+        return 0
+
+    findings: list[str] = []
+    sets_dev_mode_false = False
+    for af in sorted(entry_dir.glob("*.artha")):
+        text = af.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if re.search(r"\.dev_mode\s*=\s*false\b", line):
+                sets_dev_mode_false = True
+            for pattern, message in _AUDIT_CHECKS:
+                if pattern.search(line):
+                    findings.append(f"{af.relative_to(project_dir)}:{lineno}: {message}")
+
+    if profile == "release" and not sets_dev_mode_false:
+        findings.append(
+            "no `cfg.dev_mode = false` found for a --profile=release build: "
+            "WebConfig's default dev_mode is true, which weakens static-asset Cache-Control headers in production"
+        )
+
+    print(f"[aurora:audit] {project_dir} ({profile})")
+    if not findings:
+        print("[aurora:audit] no issues found by this audit's checks")
+    else:
+        for f in findings:
+            print(f"[aurora:audit] finding: {f}")
+    print(f"[aurora:audit] {len(findings)} finding(s). Coverage: literal WebConfig assignments in src/*.artha only.")
+    print("[aurora:audit] NOT covered: OS-level sandboxing, native dependency CVEs, non-literal/dynamic config, request-handler logic.")
+    return 1 if findings else 0
 
 
 def main() -> int:
@@ -776,6 +827,10 @@ def main() -> int:
     p_tpl.add_argument("templates_dir", type=Path)
     p_tpl.add_argument("out_file", type=Path)
 
+    p_audit = sub.add_parser("audit")
+    p_audit.add_argument("project", type=Path)
+    p_audit.add_argument("--profile", choices=["dev", "release"], default="release")
+
     sub.add_parser("test")
 
     args = parser.parse_args()
@@ -787,12 +842,16 @@ def main() -> int:
         build_artha_binary(args.file, args.output, profile=profile, opt_override=args.opt,
                            verify_ir=args.verify_ir, sanitize=args.sanitize)
         return 0
+    if args.cmd == "audit":
+        return audit_project(args.project, args.profile)
     if args.cmd == "run":
         bin_path, pub_dir = build_project(args.project, args.profile)
         env = os.environ.copy()
         env.setdefault("AURORA_HOST", "127.0.0.1")
         env["AURORA_PORT"] = str(args.port)
         env["AURORA_PUBLIC_DIR"] = str(pub_dir)
+        if args.profile == "dev":
+            env["AURORA_DEV_MODE"] = "1"
         return subprocess.run([str(bin_path)], cwd=str(args.project.resolve()), env=env, check=False).returncode
     if args.cmd == "dev":
         return cmd_dev(args.project, args.port)

@@ -1,0 +1,104 @@
+// Example 2: Full-Stack Aurora app (Model B) — compiled .aurora.html templates,
+// parameterized JSON API, query parameters, POST echo, and static CSS.
+
+import aurora.security (ByteBuf)
+import aurora.data (JsonWriter)
+import aurora.web (METHOD_GET, METHOD_POST, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides, resp_html, resp_json, resp_json_error, print_startup_error)
+import templates_gen (render_tpl_home)
+
+const int ROUTE_HOME = 1
+const int ROUTE_HEALTH = 2
+const int ROUTE_USER = 3
+const int ROUTE_ECHO = 4
+
+fn int must_route(inout WebRouter r, int method, str pat, int id):
+    match(r.add_route(method, pat, id)):
+        case Result.Ok(_):
+            return 0
+        case Result.Err(_):
+            return 1
+
+fn int main():
+    WebConfig cfg = web_config_default("public")
+    cfg.dev_mode = false
+    apply_env_overrides(cfg)
+
+    WebRouter router = WebRouter.new()
+    if(must_route(router, METHOD_GET, "/", ROUTE_HOME) != 0):
+        return 1
+    if(must_route(router, METHOD_GET, "/api/health", ROUTE_HEALTH) != 0):
+        return 1
+    if(must_route(router, METHOD_GET, "/api/users/:id", ROUTE_USER) != 0):
+        return 1
+    if(must_route(router, METHOD_POST, "/api/echo", ROUTE_ECHO) != 0):
+        return 1
+
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            print_startup_error("failed to bind listening socket (is the port already in use?)")
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            srv.print_listening()
+            WebResponse res = WebResponse.new()
+            ByteBuf hdrs = ByteBuf.new()
+            ByteBuf body = ByteBuf.new()
+            ByteBuf tmp = ByteBuf.new()
+            ByteBuf qv = ByteBuf.new()
+            JsonWriter jw = JsonWriter.new()
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    return 0
+                int rid = srv.current_route_id()
+                if(rid == ROUTE_HOME):
+                    body.clear()
+                    render_tpl_home(body, "Full-Stack Aurora", "Developer <Admin>", true, "/api/users/42?role=engineer")
+                    resp_html(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_HEALTH):
+                    body.clear()
+                    jw.reset()
+                    jw.obj_begin(body)
+                    jw.key(body, "status")
+                    jw.write_str(body, "ok")
+                    jw.key(body, "framework")
+                    jw.write_str(body, "aurora")
+                    jw.obj_end(body)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_USER):
+                    srv.current_req_param(slot, 0, tmp)
+                    srv.current_req_query(slot, "role", qv)
+                    body.clear()
+                    jw.reset()
+                    jw.obj_begin(body)
+                    jw.key(body, "id")
+                    jw.write_buf(body, tmp)
+                    jw.key(body, "role")
+                    if(qv.len > 0usize):
+                        jw.write_buf(body, qv)
+                    else:
+                        jw.write_str(body, "member")
+                    jw.obj_end(body)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_ECHO):
+                    srv.current_req_body(slot, tmp)
+                    body.clear()
+                    jw.reset()
+                    jw.obj_begin(body)
+                    jw.key(body, "bytes")
+                    jw.write_u64(body, tmp.len as u64)
+                    jw.key(body, "echo")
+                    jw.write_buf(body, tmp)
+                    jw.obj_end(body)
+                    if(jw.has_error()):
+                        resp_json_error(res, hdrs, body, 400, "invalid utf-8 body")
+                    else:
+                        resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                else:
+                    resp_json_error(res, hdrs, body, 404, "not found")
+                    srv.send_response(slot, res, hdrs, body)
+    return 0

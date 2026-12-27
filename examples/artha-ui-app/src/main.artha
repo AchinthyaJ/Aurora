@@ -1,0 +1,123 @@
+// Example 3: Pure Artha UI Showcase (Model C).
+// Entire semantic, accessible HTML interface generated natively from Artha components.
+// Zero mandatory client-side JavaScript.
+
+import aurora.security (ByteBuf)
+import aurora.ui (HtmlState, ui_doc_begin, ui_doc_end, ui_main_open, ui_main_close, ui_nav_open, ui_nav_close, ui_link, ui_badge, ui_heading, ui_paragraph, ui_div_open, ui_div_close, ui_card_open, ui_card_close, ui_form_open, ui_form_close, ui_input, ui_button, ui_list_open, ui_list_item, ui_list_close, ui_table_open, ui_table_head_open, ui_th, ui_table_head_close, ui_tr_open, ui_td, ui_tr_close, ui_table_close, ui_footer)
+import aurora.web (METHOD_GET, METHOD_POST, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides, resp_html, resp_json_error, print_startup_error)
+
+const int ROUTE_HOME = 1
+const int ROUTE_SUBMIT = 2
+
+fn render_dashboard(inout HtmlState st, inout ByteBuf out):
+    ui_doc_begin(st, out, "en", "Aurora Pure Artha UI", "/styles.css")
+    ui_main_open(st, out, "aurora-main")
+    ui_nav_open(st, out, "aurora-nav", "Primary")
+    ui_link(st, out, "/", "aurora-nav-link", "Overview")
+    ui_link(st, out, "#features", "aurora-nav-link", "Features")
+    ui_link(st, out, "#signup", "aurora-nav-link", "Contact")
+    ui_nav_close(out)
+
+    ui_badge(st, out, "aurora-badge", "Model C - Pure Artha UI")
+    ui_heading(st, out, 1, "", "Declarative Interfaces in Pure Artha")
+    ui_paragraph(st, out, "", "Generated straight into a single streaming ByteBuf with zero virtual DOM and zero mandatory JavaScript.")
+
+    ui_div_open(st, out, "aurora-grid")
+    ui_card_open(st, out, "Why Streaming Components")
+    ui_list_open(st, out, false, "")
+    ui_list_item(out, "Semantic, accessible HTML5 elements")
+    ui_list_item(out, "Context-aware escaping by default")
+    ui_list_item(out, "Zero runtime JS bundle required")
+    ui_list_close(out, false)
+    ui_card_close(out)
+
+    ui_card_open(st, out, "Get Started")
+    ui_form_open(st, out, "/submit", "post", "aurora-form")
+    ui_input(st, out, "text", "name", "field-name", "Name", "Ada Lovelace", true)
+    ui_input(st, out, "email", "email", "field-email", "Email", "ada@example.org", true)
+    ui_button(st, out, "submit", "aurora-btn", "Send")
+    ui_form_close(out)
+    ui_card_close(out)
+    ui_div_close(out)
+
+    ui_table_open(st, out, "Aurora Runtime Capabilities", "aurora-table")
+    ui_table_head_open(out)
+    ui_th(out, "Layer")
+    ui_th(out, "Implementation")
+    ui_th(out, "Status")
+    ui_table_head_close(out)
+    ui_tr_open(out)
+    ui_td(out, "HTTP/1.1 Parser")
+    ui_td(out, "libllhttp 9.3.1 (strict RFC 9112)")
+    ui_td(out, "Verified")
+    ui_tr_close(out)
+    ui_tr_open(out)
+    ui_td(out, "Event Loop")
+    ui_td(out, "Single-threaded POSIX epoll + signalfd")
+    ui_td(out, "Verified")
+    ui_tr_close(out)
+    ui_tr_open(out)
+    ui_td(out, "UI Components")
+    ui_td(out, "Streaming HtmlState + ByteBuf")
+    ui_td(out, "Verified")
+    ui_tr_close(out)
+    ui_table_close(out)
+
+    ui_footer(out, "Aurora Pure Artha UI - Standard HTML and CSS in any browser.")
+    ui_main_close(out)
+    ui_doc_end(out)
+
+fn int main():
+    WebConfig cfg = web_config_default("public")
+    cfg.dev_mode = false
+    apply_env_overrides(cfg)
+    WebRouter router = WebRouter.new()
+    match(router.add_route(METHOD_GET, "/", ROUTE_HOME)):
+        case Result.Err(_):
+            return 1
+        case Result.Ok(_):
+            int _a = 0
+    match(router.add_route(METHOD_POST, "/submit", ROUTE_SUBMIT)):
+        case Result.Err(_):
+            return 1
+        case Result.Ok(_):
+            int _b = 0
+
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            print_startup_error("failed to bind listening socket (is the port already in use?)")
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            srv.print_listening()
+            WebResponse res = WebResponse.new()
+            ByteBuf hdrs = ByteBuf.new()
+            ByteBuf body = ByteBuf.new()
+            HtmlState st = HtmlState.new()
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    return 0
+                int rid = srv.current_route_id()
+                if(rid == ROUTE_HOME):
+                    st.reset()
+                    body.clear()
+                    render_dashboard(st, body)
+                    resp_html(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_SUBMIT):
+                    st.reset()
+                    body.clear()
+                    ui_doc_begin(st, body, "en", "Submitted", "/styles.css")
+                    ui_main_open(st, body, "aurora-main")
+                    ui_heading(st, body, 1, "", "Form Received")
+                    ui_paragraph(st, body, "", "Handled natively via POST without JavaScript.")
+                    ui_link(st, body, "/", "aurora-nav-link", "Back to dashboard")
+                    ui_main_close(body)
+                    ui_doc_end(body)
+                    resp_html(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                else:
+                    resp_json_error(res, hdrs, body, 404, "not found")
+                    srv.send_response(slot, res, hdrs, body)
+    return 0

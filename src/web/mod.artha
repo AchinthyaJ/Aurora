@@ -1,0 +1,1639 @@
+// aurora.web — HTTP/1.1 router, request/response types, and single-threaded epoll server.
+// Uses audited native/aurora_http.c (libllhttp 9.3.1) and native/aurora_sys.c (POSIX epoll/openat/sendfile).
+
+import artha.core.option
+import artha.alloc.vec
+import aurora.security (ByteBuf, MAX_ALLOC_BYTES, mem_realloc, mem_free, raw_eq, raw_eq_ci, raw_has_crlf_or_nul, raw_is_valid_header_name, raw_is_valid_header_value, raw_is_safe_redirect_target, append_security_headers_html, append_security_headers_api)
+import aurora.assets (AssetStat, OPEN_FORBIDDEN, OPEN_INVALID_PATH, OPEN_NOT_FOUND, OPEN_NOT_FILE, mime_for_buf, cache_control_for_mime, build_etag, etag_matches_buf, open_static_asset, raw_percent_decode_strict)
+import aurora.data (JsonWriter)
+
+// --- HTTP Method & Parser Status Constants ---
+
+pub const int METHOD_OTHER = 0
+pub const int METHOD_GET = 1
+pub const int METHOD_HEAD = 2
+pub const int METHOD_POST = 3
+pub const int METHOD_PUT = 4
+pub const int METHOD_PATCH = 5
+pub const int METHOD_DELETE = 6
+pub const int METHOD_OPTIONS = 7
+
+pub const int HTTP_INCOMPLETE = 0
+pub const int HTTP_COMPLETE = 1
+pub const int HTTP_ERR_BAD_REQUEST = -1
+pub const int HTTP_ERR_URI_TOO_LONG = -2
+pub const int HTTP_ERR_HDR_TOO_LARGE = -3
+pub const int HTTP_ERR_BODY_TOO_LARGE = -4
+pub const int HTTP_ERR_OOM = -5
+
+const int EPOLL_CTL_ADD = 1
+const int EPOLL_CTL_DEL = 2
+const int EPOLL_CTL_MOD = 3
+const u32 EPOLLIN = 1u32
+const u32 EPOLLOUT = 4u32
+const u32 EPOLLERR = 8u32
+const u32 EPOLLHUP = 16u32
+const u32 EPOLLRDHUP = 8192u32
+
+const u64 TAG_LISTEN = 18446744073709551614u64
+const u64 TAG_SIGNAL = 18446744073709551613u64
+
+const int CONN_FREE = 0
+const int CONN_READING = 1
+const int CONN_READING_BODY = 2
+const int CONN_DISPATCHING = 3
+const int CONN_WRITING = 4
+const int CONN_KEEPALIVE = 5
+
+const int MAX_ROUTE_SEGMENTS = 16
+const int MAX_ROUTE_PARAMS = 8
+const int MAX_ROUTES_HARD = 512
+
+// --- C ABI Structs (verified with _Static_assert in native/*.c) ---
+
+#[repr(C)]
+pub struct Span:
+    pub u32 off
+    pub u32 len
+
+#[repr(C)]
+struct EpollEvent:
+    u64 data
+    u32 events
+    u32 _pad
+
+#[repr(C)]
+struct HttpLimits:
+    u64 max_url_bytes
+    u64 max_header_bytes
+    u32 max_headers
+    u32 _pad
+    u64 max_body_bytes
+
+#[repr(C)]
+struct HttpMeta:
+    u32 method
+    u8 http_major
+    u8 http_minor
+    u8 keep_alive
+    u8 has_body
+    u32 header_count
+    u32 headers_complete
+    u64 consumed
+    Span url
+    Span path
+    Span query
+    u64 body_len
+
+extern "C":
+    fn u64 aurora_copy_bytes(*mut u8 dst, *const u8 src, u64 n)
+    fn i64 aurora_monotonic_ms()
+    fn i32 aurora_tcp_listen(*const u8 ip, u16 port, i32 backlog, i32 reuse_port)
+    fn i32 aurora_tcp_listen_port(i32 fd)
+    fn i32 aurora_tcp_accept(i32 listen_fd)
+    fn i32 aurora_epoll_create()
+    fn i32 aurora_epoll_ctl(i32 epfd, i32 op, i32 fd, u32 events, u64 data)
+    fn i32 aurora_epoll_wait(i32 epfd, *mut EpollEvent events, i32 max_events, i32 timeout_ms)
+    fn i32 aurora_signal_fd_create()
+    fn i32 aurora_signal_fd_read(i32 sfd)
+    fn i64 aurora_read(i32 fd, *mut u8 buf, u64 len)
+    fn i64 aurora_write(i32 fd, *const u8 buf, u64 len)
+    fn i32 aurora_shutdown_write(i32 fd)
+    fn i32 aurora_close(i32 fd)
+    fn i32 aurora_open_dir(*const u8 path)
+    fn i32 aurora_errno_is_again(i64 rc)
+    fn i32 aurora_errno_is_intr(i64 rc)
+    fn i64 aurora_sendfile(i32 out_fd, i32 in_fd, u64 offset, u64 count)
+    fn i32 aurora_write_stderr(*const u8 buf, u64 len)
+    fn i32 aurora_getenv_bytes(*const u8 name, *mut u8 out, u64 cap)
+
+    fn *mut u8 aurora_http_new(*const HttpLimits limits)
+    fn aurora_http_free(*mut u8 parser)
+    fn aurora_http_reset(*mut u8 parser)
+    fn i32 aurora_http_feed(*mut u8 parser, *const u8 data, u64 len, *mut HttpMeta out_meta)
+    fn *const u8 aurora_http_url_ptr(*const u8 parser, *mut u64 out_len)
+    fn *const u8 aurora_http_headers_buf_ptr(*const u8 parser, *mut u64 out_len)
+    fn *const u8 aurora_http_body_ptr(*const u8 parser, *mut u64 out_len)
+    fn i32 aurora_http_get_header(*const u8 parser, u32 idx, *mut Span out_name, *mut Span out_value)
+    fn aurora_http_shrink_buffers(*mut u8 parser, u64 baseline_cap)
+
+fn bool is_again(i64 rc):
+    unsafe:
+        return aurora_errno_is_again(rc) == 1
+
+fn bool is_intr(i64 rc):
+    unsafe:
+        return aurora_errno_is_intr(rc) == 1
+
+pub fn str method_name(int m):
+    if(m == METHOD_GET):
+        return "GET"
+    if(m == METHOD_HEAD):
+        return "HEAD"
+    if(m == METHOD_POST):
+        return "POST"
+    if(m == METHOD_PUT):
+        return "PUT"
+    if(m == METHOD_PATCH):
+        return "PATCH"
+    if(m == METHOD_DELETE):
+        return "DELETE"
+    if(m == METHOD_OPTIONS):
+        return "OPTIONS"
+    return "UNKNOWN"
+
+pub fn str status_reason(int code):
+    if(code == 200):
+        return "OK"
+    if(code == 201):
+        return "Created"
+    if(code == 204):
+        return "No Content"
+    if(code == 301):
+        return "Moved Permanently"
+    if(code == 302):
+        return "Found"
+    if(code == 303):
+        return "See Other"
+    if(code == 304):
+        return "Not Modified"
+    if(code == 400):
+        return "Bad Request"
+    if(code == 403):
+        return "Forbidden"
+    if(code == 404):
+        return "Not Found"
+    if(code == 405):
+        return "Method Not Allowed"
+    if(code == 408):
+        return "Request Timeout"
+    if(code == 413):
+        return "Payload Too Large"
+    if(code == 414):
+        return "URI Too Long"
+    if(code == 422):
+        return "Unprocessable Entity"
+    if(code == 431):
+        return "Request Header Fields Too Large"
+    if(code == 500):
+        return "Internal Server Error"
+    if(code == 503):
+        return "Service Unavailable"
+    return "Error"
+
+fn u8 method_bit(int m):
+    if(m >= 1 and m <= 7):
+        return 1u8 << (m as u8)
+    return 0u8
+
+fn append_allow_header(inout ByteBuf out, u8 mask):
+    out.push_str("Allow: ")
+    bool first = true
+    if((mask & (1u8 << 1u8)) != 0u8):
+        out.push_str("GET, HEAD")
+        first = false
+    if((mask & (1u8 << 2u8)) != 0u8 and first):
+        out.push_str("HEAD")
+        first = false
+    if((mask & (1u8 << 3u8)) != 0u8):
+        if(not first):
+            out.push_str(", ")
+        out.push_str("POST")
+        first = false
+    if((mask & (1u8 << 4u8)) != 0u8):
+        if(not first):
+            out.push_str(", ")
+        out.push_str("PUT")
+        first = false
+    if((mask & (1u8 << 5u8)) != 0u8):
+        if(not first):
+            out.push_str(", ")
+        out.push_str("PATCH")
+        first = false
+    if((mask & (1u8 << 6u8)) != 0u8):
+        if(not first):
+            out.push_str(", ")
+        out.push_str("DELETE")
+        first = false
+    if((mask & (1u8 << 7u8)) != 0u8):
+        if(not first):
+            out.push_str(", ")
+        out.push_str("OPTIONS")
+    out.push_str("\r\n")
+
+// Helper for checked realloc copy into raw (ptr, len, cap) owned by ConnSlot/WebRouter.
+struct OwnedSpanBuf:
+    *mut u8 ptr
+    usize len
+    usize cap
+
+fn OwnedSpanBuf buf_empty():
+    return OwnedSpanBuf(ptr: 0 as *mut u8, len: 0usize, cap: 0usize)
+
+fn OwnedSpanBuf buf_free_owned(OwnedSpanBuf b):
+    mem_free(b.ptr)
+    return buf_empty()
+
+fn OwnedSpanBuf buf_set_bytes(OwnedSpanBuf b, *const u8 src, usize n):
+    if(n == 0usize or src.is_null()):
+        return OwnedSpanBuf(ptr: b.ptr, len: 0usize, cap: b.cap)
+    if(n > MAX_ALLOC_BYTES):
+        return OwnedSpanBuf(ptr: b.ptr, len: 0usize, cap: b.cap)
+    *mut u8 p = b.ptr
+    usize cap = b.cap
+    if(n > cap):
+        usize new_cap = 128usize
+        if(cap > 0usize):
+            if(cap > MAX_ALLOC_BYTES / 2usize):
+                new_cap = MAX_ALLOC_BYTES
+            else:
+                new_cap = cap * 2usize
+        if(new_cap < n):
+            new_cap = n
+        *mut u8 next = mem_realloc(p, new_cap)
+        if(next.is_null()):
+            return OwnedSpanBuf(ptr: p, len: 0usize, cap: cap)
+        p = next
+        cap = new_cap
+    unsafe:
+        aurora_copy_bytes(p, src, n as u64)
+    return OwnedSpanBuf(ptr: p, len: n, cap: cap)
+
+fn OwnedSpanBuf buf_append_bytes(OwnedSpanBuf b, *const u8 src, usize n):
+    if(n == 0usize or src.is_null()):
+        return b
+    if(b.len > MAX_ALLOC_BYTES - n):
+        return b
+    usize needed = b.len + n
+    *mut u8 p = b.ptr
+    usize cap = b.cap
+    if(needed > cap):
+        usize new_cap = 128usize
+        if(cap > 0usize):
+            if(cap > MAX_ALLOC_BYTES / 2usize):
+                new_cap = MAX_ALLOC_BYTES
+            else:
+                new_cap = cap * 2usize
+        if(new_cap < needed):
+            new_cap = needed
+        *mut u8 next = mem_realloc(p, new_cap)
+        if(next.is_null()):
+            return b
+        p = next
+        cap = new_cap
+    unsafe:
+        aurora_copy_bytes(p.add(b.len), src, n as u64)
+    return OwnedSpanBuf(ptr: p, len: needed, cap: cap)
+
+// --- Errors ---
+
+pub enum WebError:
+    InvalidPattern
+    DuplicateRoute
+    TooManyRoutes
+    InvalidConfig
+    ListenFailed
+    EpollFailed
+    SignalFdFailed
+    OutOfMemory
+
+// --- Router (Static + :param segments, duplicate detection, 404/405 + Allow) ---
+// RouteEntry is 100% Copy; all pattern bytes live contiguously in WebRouter.arena.
+
+struct RouteEntry:
+    int method
+    int route_id
+    int seg_count
+    bool has_params
+    u32 base_off
+    Span[16] segs
+    bool[16] is_param
+
+pub struct RouteMatch:
+    pub int status
+    pub int route_id
+    pub int param_count
+    pub Span[8] param_spans
+    pub u8 allow_mask
+
+pub struct WebRouter:
+    int count
+    OwnedSpanBuf arena
+    *mut RouteEntry entries
+    int cap
+
+    fn drop(inout self):
+        mem_free(self.entries as *mut u8)
+        self.entries = 0 as *mut RouteEntry
+        self.arena = buf_free_owned(self.arena)
+
+fn int raw_split_segments(*const u8 p, usize len, inout Span[16] out_segs):
+    if(len == 0usize or p.is_null()):
+        return -1
+    unsafe:
+        if(*p != 47u8):
+            return -1
+        if(len == 1usize):
+            return 0
+        int count = 0
+        usize i = 1usize
+        while(i < len):
+            if(count >= MAX_ROUTE_SEGMENTS):
+                return -1
+            usize start = i
+            while(i < len and *(p.add(i)) != 47u8):
+                i += 1usize
+            usize slen = i - start
+            if(slen == 0usize):
+                if(i == len):
+                    break
+                return -1
+            out_segs[count] = Span(off: start as u32, len: slen as u32)
+            count += 1
+            if(i < len):
+                i += 1usize
+        return count
+    return -1
+
+impl WebRouter:
+    pub fn WebRouter new():
+        return WebRouter(count: 0, arena: buf_empty(), entries: 0 as *mut RouteEntry, cap: 0)
+
+    pub fn int route_count(self):
+        return self.count
+
+    pub fn Result[int, WebError] add_route(inout self, int method, str pattern, int route_id):
+        if(self.count >= MAX_ROUTES_HARD):
+            return Result::[int, WebError].Err(WebError.TooManyRoutes)
+        Slice[u8] ps = pattern.as_slice()
+        if(ps.length == 0usize or ps[0usize] != 47u8 or method <= 0 or method > 7):
+            return Result::[int, WebError].Err(WebError.InvalidPattern)
+        Span[16] segs = [Span(off: 0u32, len: 0u32); 16]
+        bool[16] is_param = [false; 16]
+        int sc = 0
+        unsafe:
+            sc = raw_split_segments(ps.as_ptr(), ps.length, segs)
+        if(sc < 0):
+            return Result::[int, WebError].Err(WebError.InvalidPattern)
+        bool has_p = false
+        int pcount = 0
+        int i = 0
+        while(i < sc):
+            Span s = segs[i]
+            if(s.len > 0u32 and ps[s.off as usize] == 58u8):
+                if(s.len < 2u32):
+                    return Result::[int, WebError].Err(WebError.InvalidPattern)
+                is_param[i] = true
+                has_p = true
+                pcount += 1
+                if(pcount > MAX_ROUTE_PARAMS):
+                    return Result::[int, WebError].Err(WebError.InvalidPattern)
+            i += 1
+
+        // Duplicate-route detection (same method + equivalent segment shape).
+        int r = 0
+        while(r < self.count):
+            unsafe:
+                RouteEntry ex = *(self.entries.add(r as usize))
+                if(ex.method == method and ex.seg_count == sc):
+                    bool same = true
+                    int k = 0
+                    while(k < sc):
+                        if(ex.is_param[k] != is_param[k]):
+                            same = false
+                            break
+                        if(not is_param[k]):
+                            Span sa = ex.segs[k]
+                            Span sb = segs[k]
+                            *const u8 ap = (self.arena.ptr as *const u8).add((ex.base_off + sa.off) as usize)
+                            *const u8 bp = ps.as_ptr().add(sb.off as usize)
+                            if(not raw_eq(ap, sa.len as usize, bp, sb.len as usize)):
+                                same = false
+                                break
+                        k += 1
+                    if(same):
+                        return Result::[int, WebError].Err(WebError.DuplicateRoute)
+            r += 1
+
+        if(self.count == self.cap):
+            int new_cap = 16
+            if(self.cap > 0):
+                new_cap = self.cap * 2
+            if(new_cap > MAX_ROUTES_HARD):
+                new_cap = MAX_ROUTES_HARD
+            usize bytes = (new_cap as usize) * size_of::[RouteEntry]()
+            *mut u8 raw = mem_realloc(self.entries as *mut u8, bytes)
+            if(raw.is_null()):
+                return Result::[int, WebError].Err(WebError.OutOfMemory)
+            self.entries = raw as *mut RouteEntry
+            self.cap = new_cap
+
+        u32 base = self.arena.len as u32
+        usize prev_len = self.arena.len
+        unsafe:
+            self.arena = buf_append_bytes(self.arena, ps.as_ptr(), ps.length)
+        if(self.arena.len != prev_len + ps.length):
+            return Result::[int, WebError].Err(WebError.OutOfMemory)
+
+        RouteEntry entry = RouteEntry(
+            method: method,
+            route_id: route_id,
+            seg_count: sc,
+            has_params: has_p,
+            base_off: base,
+            segs: segs,
+            is_param: is_param
+        )
+        unsafe:
+            *(self.entries.add(self.count as usize)) = entry
+        self.count += 1
+        return Result::[int, WebError].Ok(route_id)
+
+    pub fn RouteMatch raw_match_path(self, int method, *const u8 path_ptr, usize path_len):
+        RouteMatch res = RouteMatch(
+            status: 404,
+            route_id: -1,
+            param_count: 0,
+            param_spans: [Span(off: 0u32, len: 0u32); 8],
+            allow_mask: 0u8
+        )
+        Span[16] req_segs = [Span(off: 0u32, len: 0u32); 16]
+        int req_sc = raw_split_segments(path_ptr, path_len, req_segs)
+        if(req_sc < 0):
+            res.status = 400
+            return res
+
+        int best_static_id = -1
+        int best_param_id = -1
+        int best_param_count = 0
+        Span[8] best_params = [Span(off: 0u32, len: 0u32); 8]
+        u8 allow_mask = 0u8
+
+        int r = 0
+        while(r < self.count):
+            unsafe:
+                RouteEntry en = *(self.entries.add(r as usize))
+                if(en.seg_count == req_sc):
+                    bool matched = true
+                    int pcount = 0
+                    Span[8] params = [Span(off: 0u32, len: 0u32); 8]
+                    int i = 0
+                    while(i < req_sc):
+                        Span rs = req_segs[i]
+                        if(en.is_param[i]):
+                            if(pcount < MAX_ROUTE_PARAMS):
+                                params[pcount] = rs
+                                pcount += 1
+                        else:
+                            Span es = en.segs[i]
+                            *const u8 ep = (self.arena.ptr as *const u8).add((en.base_off + es.off) as usize)
+                            *const u8 rp = path_ptr.add(rs.off as usize)
+                            if(not raw_eq(ep, es.len as usize, rp, rs.len as usize)):
+                                matched = false
+                                break
+                        i += 1
+                    if(matched):
+                        allow_mask = allow_mask | method_bit(en.method)
+                        bool method_ok = (en.method == method) or (method == METHOD_HEAD and en.method == METHOD_GET)
+                        if(method_ok):
+                            if(not en.has_params):
+                                best_static_id = en.route_id
+                            elif(best_param_id < 0):
+                                best_param_id = en.route_id
+                                best_param_count = pcount
+                                best_params = params
+            r += 1
+
+        if(best_static_id >= 0):
+            res.status = 200
+            res.route_id = best_static_id
+            res.allow_mask = allow_mask
+            return res
+        if(best_param_id >= 0):
+            res.status = 200
+            res.route_id = best_param_id
+            res.param_count = best_param_count
+            res.param_spans = best_params
+            res.allow_mask = allow_mask
+            return res
+        if(allow_mask != 0u8):
+            res.status = 405
+            res.allow_mask = allow_mask
+            return res
+        return res
+
+    pub fn RouteMatch match_path(self, int method, str path):
+        Slice[u8] ps = path.as_slice()
+        unsafe:
+            return self.raw_match_path(method, ps.as_ptr(), ps.length)
+
+pub fn bool raw_query_get(*const u8 qptr, usize qlen, str key, inout ByteBuf out_val):
+    out_val.clear()
+    Slice[u8] ks = key.as_slice()
+    if(qlen == 0usize or ks.length == 0usize or qptr.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < qlen):
+            usize pair_start = i
+            while(i < qlen and *(qptr.add(i)) != 38u8):
+                i += 1usize
+            usize pair_end = i
+            usize eq = pair_start
+            while(eq < pair_end and *(qptr.add(eq)) != 61u8):
+                eq += 1usize
+            if(raw_eq(qptr.add(pair_start), eq - pair_start, ks.as_ptr(), ks.length)):
+                if(eq < pair_end):
+                    return raw_percent_decode_strict(qptr.add(eq + 1usize), pair_end - (eq + 1usize), out_val)
+                return true
+            if(i < qlen):
+                i += 1usize
+    return false
+
+pub fn bool query_get(str query, str key, inout ByteBuf out_val):
+    Slice[u8] qs = query.as_slice()
+    unsafe:
+        return raw_query_get(qs.as_ptr(), qs.length, key, out_val)
+
+// --- Configuration ---
+
+pub struct WebConfig:
+    pub OwnedSpanBuf host
+    pub u16 port
+    pub int backlog
+    pub int max_connections
+    pub u64 max_header_bytes
+    pub u32 max_headers
+    pub u64 max_url_bytes
+    pub u64 max_body_bytes
+    pub i64 header_timeout_ms
+    pub i64 body_timeout_ms
+    pub i64 write_timeout_ms
+    pub i64 keepalive_timeout_ms
+    pub int max_requests_per_conn
+    pub i64 shutdown_grace_ms
+    pub OwnedSpanBuf public_dir
+    pub bool dev_mode
+    pub bool allow_dotfiles
+    pub bool trust_proxy_headers
+    pub bool log_requests
+
+pub fn WebConfig web_config_default(str public_dir):
+    str host_lit = "127.0.0.1"
+    Slice[u8] hs = host_lit.as_slice()
+    Slice[u8] ds = public_dir.as_slice()
+    OwnedSpanBuf host = buf_empty()
+    OwnedSpanBuf pdir = buf_empty()
+    unsafe:
+        host = buf_set_bytes(host, hs.as_ptr(), hs.length)
+        pdir = buf_set_bytes(pdir, ds.as_ptr(), ds.length)
+    return WebConfig(
+        host: host,
+        port: 8080u16,
+        backlog: 1024,
+        max_connections: 1024,
+        max_header_bytes: 16384u64,
+        max_headers: 64u32,
+        max_url_bytes: 4096u64,
+        max_body_bytes: 1048576u64,
+        header_timeout_ms: 5000i64,
+        body_timeout_ms: 15000i64,
+        write_timeout_ms: 15000i64,
+        keepalive_timeout_ms: 10000i64,
+        max_requests_per_conn: 1000,
+        shutdown_grace_ms: 5000i64,
+        public_dir: pdir,
+        dev_mode: true,
+        allow_dotfiles: false,
+        trust_proxy_headers: false,
+        log_requests: false
+    )
+
+pub fn free_web_config(inout WebConfig cfg):
+    cfg.host = buf_free_owned(cfg.host)
+    cfg.public_dir = buf_free_owned(cfg.public_dir)
+
+fn Option[u32] getenv_u32(str name):
+    ByteBuf cname = ByteBuf.new()
+    cname.push_str(name)
+    cname.push(0u8)
+    u8[64] tmp = [0u8; 64]
+    i32 n = 0
+    unsafe:
+        n = aurora_getenv_bytes(cname.as_ptr(), tmp.as_mut_ptr(), 64u64)
+    if(n <= 0):
+        return Option::[u32].None
+    u64 acc = 0u64
+    int i = 0
+    while(i < (n as int)):
+        u8 c = tmp[i]
+        if(c < 48u8 or c > 57u8):
+            return Option::[u32].None
+        u64 d = (c - 48u8) as u64
+        if(acc > (4294967295u64 - d) / 10u64):
+            return Option::[u32].None
+        acc = acc * 10u64 + d
+        i += 1
+    return Option::[u32].Some(acc as u32)
+
+fn bool getenv_into(str name, inout ByteBuf out):
+    ByteBuf cname = ByteBuf.new()
+    cname.push_str(name)
+    cname.push(0u8)
+    u8[512] tmp = [0u8; 512]
+    i32 n = 0
+    unsafe:
+        n = aurora_getenv_bytes(cname.as_ptr(), tmp.as_mut_ptr(), 512u64)
+    if(n <= 0):
+        return false
+    out.clear()
+    unsafe:
+        out.push_raw(tmp.as_ptr(), n as usize)
+    return true
+
+pub fn apply_env_overrides(inout WebConfig cfg):
+    ByteBuf tmp = ByteBuf.new()
+    if(getenv_into("AURORA_HOST", tmp)):
+        cfg.host = buf_set_bytes(cfg.host, tmp.as_ptr(), tmp.len)
+    if(getenv_into("AURORA_PUBLIC_DIR", tmp)):
+        cfg.public_dir = buf_set_bytes(cfg.public_dir, tmp.as_ptr(), tmp.len)
+    match(getenv_u32("AURORA_PORT")):
+        case Option.Some(p):
+            if(p <= 65535u32):
+                cfg.port = p as u16
+        case Option.None:
+            int _n0 = 0
+    match(getenv_u32("AURORA_MAX_CONNS")):
+        case Option.Some(mc):
+            if(mc >= 1u32 and mc <= 16384u32):
+                cfg.max_connections = mc as int
+        case Option.None:
+            int _n1 = 0
+    match(getenv_u32("AURORA_HEADER_TIMEOUT_MS")):
+        case Option.Some(t):
+            if(t >= 50u32 and t <= 120000u32):
+                cfg.header_timeout_ms = t as i64
+        case Option.None:
+            int _n2 = 0
+    match(getenv_u32("AURORA_BODY_TIMEOUT_MS")):
+        case Option.Some(t):
+            if(t >= 50u32 and t <= 120000u32):
+                cfg.body_timeout_ms = t as i64
+        case Option.None:
+            int _n3 = 0
+    match(getenv_u32("AURORA_KEEPALIVE_TIMEOUT_MS")):
+        case Option.Some(t):
+            if(t >= 50u32 and t <= 120000u32):
+                cfg.keepalive_timeout_ms = t as i64
+        case Option.None:
+            int _n4 = 0
+    match(getenv_u32("AURORA_LOG_REQUESTS")):
+        case Option.Some(v):
+            cfg.log_requests = v != 0u32
+        case Option.None:
+            int _n5 = 0
+    match(getenv_u32("AURORA_DEV_MODE")):
+        case Option.Some(v):
+            cfg.dev_mode = v != 0u32
+        case Option.None:
+            int _n6 = 0
+
+// --- Response Builder ---
+
+pub struct WebResponse:
+    pub int status
+    pub bool is_html
+    pub bool force_close
+
+impl WebResponse:
+    pub fn WebResponse new():
+        return WebResponse(status: 200, is_html: false, force_close: false)
+
+    pub fn reset(inout self):
+        self.status = 200
+        self.is_html = false
+        self.force_close = false
+
+pub fn bool resp_add_header_str(inout ByteBuf headers, str name, str value):
+    Slice[u8] ns = name.as_slice()
+    Slice[u8] vs = value.as_slice()
+    unsafe:
+        if(not raw_is_valid_header_name(ns.as_ptr(), ns.length) or not raw_is_valid_header_value(vs.as_ptr(), vs.length)):
+            return false
+        if(raw_has_crlf_or_nul(ns.as_ptr(), ns.length) or raw_has_crlf_or_nul(vs.as_ptr(), vs.length)):
+            return false
+    headers.push_slice(ns)
+    headers.push_str(": ")
+    headers.push_slice(vs)
+    headers.push_str("\r\n")
+    return not headers.oom
+
+pub fn bool resp_add_header_buf(inout ByteBuf headers, str name, ByteBuf value):
+    Slice[u8] ns = name.as_slice()
+    unsafe:
+        if(not raw_is_valid_header_name(ns.as_ptr(), ns.length)):
+            return false
+        if(raw_has_crlf_or_nul(ns.as_ptr(), ns.length)):
+            return false
+    if(not raw_is_valid_header_value(value.as_ptr(), value.len)):
+        return false
+    if(raw_has_crlf_or_nul(value.as_ptr(), value.len)):
+        return false
+    headers.push_slice(ns)
+    headers.push_str(": ")
+    headers.push_buf(value)
+    headers.push_str("\r\n")
+    return not headers.oom
+
+pub fn resp_text(inout WebResponse res, inout ByteBuf headers, inout ByteBuf body, int code, str content):
+    res.status = code
+    res.is_html = false
+    res.force_close = false
+    headers.clear()
+    body.clear()
+    resp_add_header_str(headers, "Content-Type", "text/plain; charset=utf-8")
+    body.push_str(content)
+
+pub fn resp_html(inout WebResponse res, inout ByteBuf headers, int code):
+    res.status = code
+    res.is_html = true
+    res.force_close = false
+    headers.clear()
+    resp_add_header_str(headers, "Content-Type", "text/html; charset=utf-8")
+
+pub fn resp_json(inout WebResponse res, inout ByteBuf headers, int code):
+    res.status = code
+    res.is_html = false
+    res.force_close = false
+    headers.clear()
+    resp_add_header_str(headers, "Content-Type", "application/json; charset=utf-8")
+
+pub fn resp_json_error(inout WebResponse res, inout ByteBuf headers, inout ByteBuf body, int code, str msg):
+    JsonWriter jw = JsonWriter.new()
+    body.clear()
+    jw.obj_begin(body)
+    jw.key(body, "error")
+    jw.write_str(body, msg)
+    jw.key(body, "status")
+    jw.write_i64(body, code as i64)
+    jw.obj_end(body)
+    resp_json(res, headers, code)
+
+pub fn bool resp_redirect_str(inout WebResponse res, inout ByteBuf headers, inout ByteBuf body, int code, str target):
+    Slice[u8] ts = target.as_slice()
+    unsafe:
+        if(not raw_is_safe_redirect_target(ts.as_ptr(), ts.length)):
+            resp_json_error(res, headers, body, 400, "invalid redirect target")
+            return false
+    res.status = code
+    res.is_html = false
+    res.force_close = false
+    headers.clear()
+    body.clear()
+    return resp_add_header_str(headers, "Location", target)
+
+// --- Connection Pool (Copy slots with deterministic cleanup in close_slot + WebServer.drop) ---
+
+struct ConnSlot:
+    int fd
+    int static_fd
+    u64 static_off
+    u64 static_size
+    int state
+    i64 deadline_ms
+    int reqs_served
+    bool keep_alive
+    bool is_head
+    *mut u8 parser
+    OwnedSpanBuf pending
+    OwnedSpanBuf write_buf
+    usize write_off
+    OwnedSpanBuf path_buf
+    OwnedSpanBuf query_buf
+    OwnedSpanBuf body_buf
+    int cur_method
+    int cur_route_id
+    int cur_param_count
+    Span[8] cur_param_spans
+
+fn ConnSlot make_empty_slot():
+    return ConnSlot(
+        fd: -1,
+        static_fd: -1,
+        static_off: 0u64,
+        static_size: 0u64,
+        state: CONN_FREE,
+        deadline_ms: 0i64,
+        reqs_served: 0,
+        keep_alive: false,
+        is_head: false,
+        parser: 0 as *mut u8,
+        pending: buf_empty(),
+        write_buf: buf_empty(),
+        write_off: 0usize,
+        path_buf: buf_empty(),
+        query_buf: buf_empty(),
+        body_buf: buf_empty(),
+        cur_method: METHOD_OTHER,
+        cur_route_id: -1,
+        cur_param_count: 0,
+        cur_param_spans: [Span(off: 0u32, len: 0u32); 8]
+    )
+
+fn serialize_response(inout ByteBuf out, int status, bool is_html, bool keep_alive, ByteBuf extra_headers, ByteBuf body, bool is_head):
+    out.clear()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64_dec(status as u64)
+    out.push(32u8)
+    out.push_str(status_reason(status))
+    out.push_str("\r\n")
+    if(is_html):
+        append_security_headers_html(out)
+    else:
+        append_security_headers_api(out)
+    out.push_buf(extra_headers)
+    out.push_str("Content-Length: ")
+    out.push_u64_dec(body.len as u64)
+    out.push_str("\r\nConnection: ")
+    if(keep_alive):
+        out.push_str("keep-alive\r\n\r\n")
+    else:
+        out.push_str("close\r\n\r\n")
+    if(not is_head and body.len > 0usize):
+        out.push_buf(body)
+
+fn serialize_file_headers(inout ByteBuf out, int status, str mime, str cache_ctrl, ByteBuf etag, u64 size, bool keep_alive):
+    out.clear()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64_dec(status as u64)
+    out.push(32u8)
+    out.push_str(status_reason(status))
+    out.push_str("\r\n")
+    Slice[u8] ms = mime.as_slice()
+    str html_p = "text/html"
+    Slice[u8] hp = html_p.as_slice()
+    if(ms.length >= hp.length):
+        unsafe:
+            if(raw_eq_ci(ms.as_ptr(), hp.length, hp.as_ptr(), hp.length)):
+                append_security_headers_html(out)
+            else:
+                append_security_headers_api(out)
+    else:
+        append_security_headers_api(out)
+    out.push_str("Content-Type: ")
+    out.push_str(mime)
+    out.push_str("\r\nCache-Control: ")
+    out.push_str(cache_ctrl)
+    if(etag.len > 0usize):
+        out.push_str("\r\nETag: ")
+        out.push_buf(etag)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64_dec(size)
+    out.push_str("\r\nConnection: ")
+    if(keep_alive):
+        out.push_str("keep-alive\r\n\r\n")
+    else:
+        out.push_str("close\r\n\r\n")
+
+fn serialize_error(inout ByteBuf out, int code, str message, bool keep_alive, bool is_head, ByteBuf extra_hdr):
+    ByteBuf jbuf = ByteBuf.new()
+    JsonWriter jw = JsonWriter.new()
+    jw.obj_begin(jbuf)
+    jw.key(jbuf, "error")
+    jw.write_str(jbuf, message)
+    jw.key(jbuf, "status")
+    jw.write_i64(jbuf, code as i64)
+    jw.obj_end(jbuf)
+    serialize_response(out, code, false, keep_alive, extra_hdr, jbuf, is_head)
+
+// --- WebServer Runtime ---
+
+pub struct WebServer:
+    pub WebConfig cfg
+    int listen_fd
+    int epfd
+    int sigfd
+    int root_fd
+    int active_conns
+    bool draining
+    i64 drain_deadline_ms
+    int last_route_id
+    *mut ConnSlot slots
+    int slot_count
+
+    fn drop(inout self):
+        if(not self.slots.is_null()):
+            int i = 0
+            while(i < self.slot_count):
+                unsafe:
+                    ConnSlot c = *(self.slots.add(i as usize))
+                    if(c.static_fd >= 0):
+                        aurora_close(c.static_fd)
+                    if(c.fd >= 0):
+                        aurora_close(c.fd)
+                    if(not c.parser.is_null()):
+                        aurora_http_free(c.parser)
+                    buf_free_owned(c.pending)
+                    buf_free_owned(c.write_buf)
+                    buf_free_owned(c.path_buf)
+                    buf_free_owned(c.query_buf)
+                    buf_free_owned(c.body_buf)
+                i += 1
+            mem_free(self.slots as *mut u8)
+            self.slots = 0 as *mut ConnSlot
+        self.cfg.host = buf_free_owned(self.cfg.host)
+        self.cfg.public_dir = buf_free_owned(self.cfg.public_dir)
+        unsafe:
+            if(self.listen_fd >= 0):
+                aurora_close(self.listen_fd)
+                self.listen_fd = -1
+            if(self.sigfd >= 0):
+                aurora_close(self.sigfd)
+                self.sigfd = -1
+            if(self.epfd >= 0):
+                aurora_close(self.epfd)
+                self.epfd = -1
+            if(self.root_fd >= 0):
+                aurora_close(self.root_fd)
+                self.root_fd = -1
+
+impl WebServer:
+    pub fn Result[WebServer, WebError] create(sink WebConfig cfg):
+        if(cfg.max_connections <= 0 or cfg.max_header_bytes == 0u64 or cfg.max_headers == 0u32 or cfg.max_url_bytes == 0u64):
+            free_web_config(cfg)
+            return Result::[WebServer, WebError].Err(WebError.InvalidConfig)
+        ByteBuf ip_cstr = ByteBuf.new()
+        ip_cstr.push_raw(cfg.host.ptr as *const u8, cfg.host.len)
+        ip_cstr.push(0u8)
+
+        i32 lfd = -1
+        unsafe:
+            lfd = aurora_tcp_listen(ip_cstr.as_ptr(), cfg.port, cfg.backlog, 0)
+        if(lfd < 0):
+            free_web_config(cfg)
+            return Result::[WebServer, WebError].Err(WebError.ListenFailed)
+        unsafe:
+            i32 actual_port = aurora_tcp_listen_port(lfd)
+            if(actual_port > 0):
+                cfg.port = actual_port as u16
+
+        i32 epfd = -1
+        unsafe:
+            epfd = aurora_epoll_create()
+        if(epfd < 0):
+            unsafe:
+                aurora_close(lfd)
+            free_web_config(cfg)
+            return Result::[WebServer, WebError].Err(WebError.EpollFailed)
+
+        i32 sigfd = -1
+        unsafe:
+            sigfd = aurora_signal_fd_create()
+        if(sigfd < 0):
+            unsafe:
+                aurora_close(epfd)
+                aurora_close(lfd)
+            free_web_config(cfg)
+            return Result::[WebServer, WebError].Err(WebError.SignalFdFailed)
+
+        unsafe:
+            if(aurora_epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, EPOLLIN, TAG_LISTEN) != 0):
+                aurora_close(sigfd)
+                aurora_close(epfd)
+                aurora_close(lfd)
+                free_web_config(cfg)
+                return Result::[WebServer, WebError].Err(WebError.EpollFailed)
+            if(aurora_epoll_ctl(epfd, EPOLL_CTL_ADD, sigfd, EPOLLIN, TAG_SIGNAL) != 0):
+                aurora_close(sigfd)
+                aurora_close(epfd)
+                aurora_close(lfd)
+                free_web_config(cfg)
+                return Result::[WebServer, WebError].Err(WebError.EpollFailed)
+
+        int root_fd = -1
+        if(cfg.public_dir.len > 0usize):
+            ByteBuf pub_cstr = ByteBuf.new()
+            pub_cstr.push_raw(cfg.public_dir.ptr as *const u8, cfg.public_dir.len)
+            pub_cstr.push(0u8)
+            unsafe:
+                root_fd = aurora_open_dir(pub_cstr.as_ptr())
+
+        usize total_bytes = (cfg.max_connections as usize) * size_of::[ConnSlot]()
+        *mut ConnSlot slots = 0 as *mut ConnSlot
+        *mut u8 raw = mem_realloc(0 as *mut u8, total_bytes)
+        if(raw.is_null()):
+            unsafe:
+                if(root_fd >= 0):
+                    aurora_close(root_fd)
+                aurora_close(sigfd)
+                aurora_close(epfd)
+                aurora_close(lfd)
+            free_web_config(cfg)
+            return Result::[WebServer, WebError].Err(WebError.OutOfMemory)
+        slots = raw as *mut ConnSlot
+        unsafe:
+            int i = 0
+            while(i < cfg.max_connections):
+                *(slots.add(i as usize)) = make_empty_slot()
+                i += 1
+
+        return Result::[WebServer, WebError].Ok(WebServer(
+            cfg: cfg,
+            listen_fd: lfd,
+            epfd: epfd,
+            sigfd: sigfd,
+            root_fd: root_fd,
+            active_conns: 0,
+            draining: false,
+            drain_deadline_ms: 0i64,
+            last_route_id: -1,
+            slots: slots,
+            slot_count: cfg.max_connections
+        ))
+
+    pub fn u16 bound_port(self):
+        return self.cfg.port
+
+    pub fn print_listening(self):
+        ByteBuf banner = ByteBuf.new()
+        banner.push_str("Aurora listening on http://")
+        banner.push_raw(self.cfg.host.ptr as *const u8, self.cfg.host.len)
+        banner.push(58u8)
+        banner.push_u64_dec(self.cfg.port as u64)
+        banner.push(10u8)
+        unsafe:
+            aurora_write_stderr(banner.as_ptr(), banner.len as u64)
+
+    pub fn int current_route_id(self):
+        return self.last_route_id
+
+    pub fn bool current_req_param(self, int slot, int idx, inout ByteBuf out):
+        out.clear()
+        if(slot < 0 or slot >= self.slot_count or idx < 0 or idx >= MAX_ROUTE_PARAMS):
+            return false
+        unsafe:
+            ConnSlot c = *(self.slots.add(slot as usize))
+            if(idx >= c.cur_param_count):
+                return false
+            Span sp = c.cur_param_spans[idx]
+            if((sp.off as usize) <= c.path_buf.len and (sp.len as usize) <= c.path_buf.len - (sp.off as usize)):
+                out.push_raw((c.path_buf.ptr as *const u8).add(sp.off as usize), sp.len as usize)
+                return true
+        return false
+
+    pub fn current_req_query(self, int slot, str key, inout ByteBuf out):
+        out.clear()
+        if(slot < 0 or slot >= self.slot_count):
+            return
+        unsafe:
+            ConnSlot c = *(self.slots.add(slot as usize))
+            raw_query_get(c.query_buf.ptr as *const u8, c.query_buf.len, key, out)
+
+    pub fn current_req_body(self, int slot, inout ByteBuf out):
+        out.clear()
+        if(slot < 0 or slot >= self.slot_count):
+            return
+        unsafe:
+            ConnSlot c = *(self.slots.add(slot as usize))
+            out.push_raw(c.body_buf.ptr as *const u8, c.body_buf.len)
+
+    pub fn current_req_path(self, int slot, inout ByteBuf out):
+        out.clear()
+        if(slot < 0 or slot >= self.slot_count):
+            return
+        unsafe:
+            ConnSlot c = *(self.slots.add(slot as usize))
+            out.push_raw(c.path_buf.ptr as *const u8, c.path_buf.len)
+
+    fn ConnSlot get_slot(self, int idx):
+        unsafe:
+            return *(self.slots.add(idx as usize))
+
+    fn set_slot(inout self, int idx, ConnSlot c):
+        unsafe:
+            *(self.slots.add(idx as usize)) = c
+
+    fn close_slot(inout self, int idx):
+        if(idx < 0 or idx >= self.slot_count):
+            return
+        ConnSlot c = self.get_slot(idx)
+        unsafe:
+            if(c.fd >= 0):
+                aurora_epoll_ctl(self.epfd, EPOLL_CTL_DEL, c.fd, 0u32, 0u64)
+                aurora_close(c.fd)
+                c.fd = -1
+                if(self.active_conns > 0):
+                    self.active_conns -= 1
+            if(c.static_fd >= 0):
+                aurora_close(c.static_fd)
+                c.static_fd = -1
+            if(not c.parser.is_null()):
+                aurora_http_free(c.parser)
+                c.parser = 0 as *mut u8
+        c.pending = buf_free_owned(c.pending)
+        c.write_buf = buf_free_owned(c.write_buf)
+        c.path_buf = buf_free_owned(c.path_buf)
+        c.query_buf = buf_free_owned(c.query_buf)
+        c.body_buf = buf_free_owned(c.body_buf)
+        c.write_off = 0usize
+        c.state = CONN_FREE
+        c.reqs_served = 0
+        self.set_slot(idx, c)
+
+    fn int find_free_slot(self):
+        int i = 0
+        while(i < self.slot_count):
+            ConnSlot c = self.get_slot(i)
+            if(c.state == CONN_FREE):
+                return i
+            i += 1
+        return -1
+
+    fn log_request(self, int method, *const u8 path_ptr, usize path_len, int status):
+        if(not self.cfg.log_requests):
+            return
+        ByteBuf lb = ByteBuf.new()
+        lb.push_str(method_name(method))
+        lb.push(32u8)
+        if(not path_ptr.is_null()):
+            unsafe:
+                usize i = 0usize
+                while(i < path_len):
+                    u8 ch = *(path_ptr.add(i))
+                    if(ch < 32u8 or ch == 127u8):
+                        lb.push(63u8)
+                    else:
+                        lb.push(ch)
+                    i += 1usize
+        lb.push(32u8)
+        lb.push_u64_dec(status as u64)
+        lb.push(10u8)
+        unsafe:
+            aurora_write_stderr(lb.as_ptr(), lb.len as u64)
+
+    fn start_writing(inout self, int idx, ConnSlot c_in, i64 now_ms):
+        ConnSlot c = c_in
+        c.state = CONN_WRITING
+        c.write_off = 0usize
+        c.deadline_ms = now_ms + self.cfg.write_timeout_ms
+        unsafe:
+            aurora_epoll_ctl(self.epfd, EPOLL_CTL_MOD, c.fd, EPOLLOUT | EPOLLRDHUP, idx as u64)
+        self.set_slot(idx, c)
+        self.flush_write(idx, now_ms)
+
+    fn flush_write(inout self, int idx, i64 now_ms):
+        ConnSlot c = self.get_slot(idx)
+        unsafe:
+            while(c.write_off < c.write_buf.len):
+                usize rem = c.write_buf.len - c.write_off
+                *const u8 ptr = (c.write_buf.ptr as *const u8).add(c.write_off)
+                i64 n = aurora_write(c.fd, ptr, rem as u64)
+                if(n > 0i64):
+                    c.write_off += n as usize
+                elif(is_again(n)):
+                    self.set_slot(idx, c)
+                    return
+                elif(is_intr(n)):
+                    continue
+                else:
+                    self.set_slot(idx, c)
+                    self.close_slot(idx)
+                    return
+
+            if(c.static_fd >= 0 and (not c.is_head)):
+                while(c.static_off < c.static_size):
+                    u64 rem_f = c.static_size - c.static_off
+                    i64 sf = aurora_sendfile(c.fd, c.static_fd, c.static_off, rem_f)
+                    if(sf > 0i64):
+                        c.static_off += sf as u64
+                    elif(is_again(sf)):
+                        self.set_slot(idx, c)
+                        return
+                    elif(is_intr(sf)):
+                        continue
+                    else:
+                        self.set_slot(idx, c)
+                        self.close_slot(idx)
+                        return
+
+            if(c.static_fd >= 0):
+                aurora_close(c.static_fd)
+                c.static_fd = -1
+
+            c.reqs_served += 1
+            bool can_ka = c.keep_alive and (not self.draining) and (c.reqs_served < self.cfg.max_requests_per_conn)
+            if(not can_ka):
+                aurora_shutdown_write(c.fd)
+                self.set_slot(idx, c)
+                self.close_slot(idx)
+                return
+
+            c.write_buf.len = 0usize
+            c.write_off = 0usize
+            c.path_buf.len = 0usize
+            c.query_buf.len = 0usize
+            c.body_buf.len = 0usize
+            aurora_http_reset(c.parser)
+            aurora_http_shrink_buffers(c.parser, 4096u64)
+            c.state = CONN_KEEPALIVE
+            c.deadline_ms = now_ms + self.cfg.keepalive_timeout_ms
+            aurora_epoll_ctl(self.epfd, EPOLL_CTL_MOD, c.fd, EPOLLIN | EPOLLRDHUP, idx as u64)
+        self.set_slot(idx, c)
+
+    pub fn send_response(inout self, int slot, WebResponse res, ByteBuf headers, ByteBuf body):
+        if(slot < 0 or slot >= self.slot_count):
+            return
+        i64 now_ms = 0i64
+        unsafe:
+            now_ms = aurora_monotonic_ms()
+        ConnSlot c = self.get_slot(slot)
+        bool ka = c.keep_alive and (not res.force_close) and (not self.draining) and (c.reqs_served + 1 < self.cfg.max_requests_per_conn)
+        c.keep_alive = ka
+        ByteBuf wb = ByteBuf.new()
+        serialize_response(wb, res.status, res.is_html, ka, headers, body, c.is_head)
+        c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+        self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, res.status)
+        self.start_writing(slot, c, now_ms)
+
+    fn accept_pending(inout self, i64 now_ms):
+        loop:
+            if(self.draining):
+                return
+            i32 cfd = -1
+            unsafe:
+                cfd = aurora_tcp_accept(self.listen_fd)
+            if(cfd < 0):
+                return
+            int slot = self.find_free_slot()
+            if(slot < 0):
+                ByteBuf msg = ByteBuf.new()
+                msg.push_str("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 41\r\nConnection: close\r\n\r\n\x7b\"error\":\"server overloaded\",\"status\":503\x7d")
+                unsafe:
+                    aurora_write(cfd, msg.as_ptr(), msg.len as u64)
+                    aurora_shutdown_write(cfd)
+                    aurora_close(cfd)
+                continue
+            HttpLimits lim = HttpLimits(
+                max_url_bytes: self.cfg.max_url_bytes,
+                max_header_bytes: self.cfg.max_header_bytes,
+                max_headers: self.cfg.max_headers,
+                _pad: 0u32,
+                max_body_bytes: self.cfg.max_body_bytes
+            )
+            *mut u8 p = 0 as *mut u8
+            unsafe:
+                p = aurora_http_new(addr_of(lim))
+                if(p.is_null()):
+                    aurora_close(cfd)
+                    continue
+                if(aurora_epoll_ctl(self.epfd, EPOLL_CTL_ADD, cfd, EPOLLIN | EPOLLRDHUP, slot as u64) != 0):
+                    aurora_http_free(p)
+                    aurora_close(cfd)
+                    continue
+            ConnSlot c = make_empty_slot()
+            c.fd = cfd
+            c.parser = p
+            c.state = CONN_READING
+            c.deadline_ms = now_ms + self.cfg.header_timeout_ms
+            self.active_conns += 1
+            self.set_slot(slot, c)
+
+    fn bool find_header_in_parser(self, *mut u8 parser, str name, inout ByteBuf out):
+        out.clear()
+        if(parser.is_null()):
+            return false
+        Slice[u8] target = name.as_slice()
+        unsafe:
+            u64 hlen = 0u64
+            *const u8 hptr = aurora_http_headers_buf_ptr(parser as *const u8, addr_of_mut(hlen))
+            if(hptr.is_null() or hlen == 0u64):
+                return false
+            u32 idx = 0u32
+            Span hn = Span(off: 0u32, len: 0u32)
+            Span hv = Span(off: 0u32, len: 0u32)
+            while(aurora_http_get_header(parser as *const u8, idx, addr_of_mut(hn), addr_of_mut(hv)) == 1):
+                if((hn.off as u64) + (hn.len as u64) <= hlen and (hv.off as u64) + (hv.len as u64) <= hlen):
+                    if(raw_eq_ci(hptr.add(hn.off as usize), hn.len as usize, target.as_ptr(), target.length)):
+                        out.push_raw(hptr.add(hv.off as usize), hv.len as usize)
+                        return true
+                idx += 1u32
+        return false
+
+    fn bool try_serve_static(inout self, int idx, ConnSlot c_in, i64 now_ms):
+        ConnSlot c = c_in
+        if(self.root_fd < 0):
+            return false
+        if(c.cur_method != METHOD_GET and c.cur_method != METHOD_HEAD):
+            return false
+        ByteBuf req_path = ByteBuf.new()
+        req_path.push_raw(c.path_buf.ptr as *const u8, c.path_buf.len)
+        ByteBuf rel = ByteBuf.new()
+        AssetStat st = AssetStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, inode: 0u64, dev: 0u64)
+        int sfd = open_static_asset(self.root_fd, req_path, self.cfg.allow_dotfiles, rel, st)
+        if(sfd == OPEN_NOT_FOUND):
+            return false
+        ByteBuf empty_hdr = ByteBuf.new()
+        ByteBuf wb = ByteBuf.new()
+        if(sfd == OPEN_FORBIDDEN):
+            serialize_error(wb, 403, "forbidden", false, c.is_head, empty_hdr)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            c.keep_alive = false
+            self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 403)
+            self.start_writing(idx, c, now_ms)
+            return true
+        if(sfd == OPEN_INVALID_PATH or sfd == OPEN_NOT_FILE):
+            serialize_error(wb, 400, "invalid path", false, c.is_head, empty_hdr)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            c.keep_alive = false
+            self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 400)
+            self.start_writing(idx, c, now_ms)
+            return true
+        if(sfd < 0):
+            return false
+
+        str mime = mime_for_buf(rel)
+        str cc = cache_control_for_mime(mime, self.cfg.dev_mode)
+        ByteBuf ebuf = ByteBuf.new()
+        build_etag(st, ebuf)
+        ByteBuf tbuf = ByteBuf.new()
+        bool inm = self.find_header_in_parser(c.parser, "If-None-Match", tbuf)
+        bool etag_hit = inm and etag_matches_buf(tbuf, ebuf)
+        bool ka = c.keep_alive and (not self.draining) and (c.reqs_served + 1 < self.cfg.max_requests_per_conn)
+        c.keep_alive = ka
+        if(etag_hit):
+            unsafe:
+                aurora_close(sfd)
+            ByteBuf eh = ByteBuf.new()
+            eh.push_str("ETag: ")
+            eh.push_buf(ebuf)
+            eh.push_str("\r\nCache-Control: ")
+            eh.push_str(cc)
+            eh.push_str("\r\n")
+            serialize_response(wb, 304, false, ka, eh, empty_hdr, true)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 304)
+            self.start_writing(idx, c, now_ms)
+            return true
+
+        c.static_fd = sfd
+        c.static_off = 0u64
+        c.static_size = st.size
+        serialize_file_headers(wb, 200, mime, cc, ebuf, st.size, ka)
+        c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+        self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 200)
+        self.start_writing(idx, c, now_ms)
+        return true
+
+    fn bool handle_read(inout self, int idx, inout WebRouter router, i64 now_ms):
+        ConnSlot c = self.get_slot(idx)
+        u8[16384] rbuf = [0u8; 16384]
+        ByteBuf empty_hdr = ByteBuf.new()
+        ByteBuf wb = ByteBuf.new()
+        HttpMeta meta = HttpMeta(
+            method: 0u32, http_major: 0u8, http_minor: 0u8, keep_alive: 0u8, has_body: 0u8,
+            header_count: 0u32, headers_complete: 0u32, consumed: 0u64,
+            url: Span(off: 0u32, len: 0u32), path: Span(off: 0u32, len: 0u32),
+            query: Span(off: 0u32, len: 0u32), body_len: 0u64
+        )
+        i32 prc = HTTP_INCOMPLETE
+        if(c.pending.len > 0usize):
+            unsafe:
+                prc = aurora_http_feed(c.parser, c.pending.ptr as *const u8, c.pending.len as u64, addr_of_mut(meta))
+            if(prc == HTTP_COMPLETE):
+                if((meta.consumed as usize) < c.pending.len):
+                    usize tail = c.pending.len - (meta.consumed as usize)
+                    unsafe:
+                        ByteBuf tb = ByteBuf.new()
+                        tb.push_raw((c.pending.ptr as *const u8).add(meta.consumed as usize), tail)
+                        c.pending = buf_set_bytes(c.pending, tb.as_ptr(), tb.len)
+                else:
+                    c.pending.len = 0usize
+
+        while(prc == HTTP_INCOMPLETE):
+            i64 n = 0i64
+            unsafe:
+                n = aurora_read(c.fd, rbuf.as_mut_ptr(), 16384u64)
+            if(n > 0i64):
+                if(c.state == CONN_KEEPALIVE):
+                    c.state = CONN_READING
+                    c.deadline_ms = now_ms + self.cfg.header_timeout_ms
+                unsafe:
+                    prc = aurora_http_feed(c.parser, rbuf.as_ptr(), n as u64, addr_of_mut(meta))
+                if(meta.headers_complete == 1u32 and c.state == CONN_READING):
+                    c.state = CONN_READING_BODY
+                    c.deadline_ms = now_ms + self.cfg.body_timeout_ms
+                if(prc == HTTP_COMPLETE and (meta.consumed as i64) < n):
+                    usize rem_len = (n as usize) - (meta.consumed as usize)
+                    if(rem_len > 65536usize):
+                        serialize_error(wb, 400, "pipeline buffer overflow", false, false, empty_hdr)
+                        c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+                        c.keep_alive = false
+                        self.start_writing(idx, c, now_ms)
+                        return false
+                    unsafe:
+                        c.pending = buf_append_bytes(c.pending, rbuf.as_ptr().add(meta.consumed as usize), rem_len)
+            elif(n == 0i64):
+                self.set_slot(idx, c)
+                self.close_slot(idx)
+                return false
+            elif(is_again(n)):
+                self.set_slot(idx, c)
+                return false
+            elif(is_intr(n)):
+                continue
+            else:
+                self.set_slot(idx, c)
+                self.close_slot(idx)
+                return false
+
+        if(prc < 0):
+            int err_code = 400
+            str err_msg = "bad request"
+            if(prc == HTTP_ERR_URI_TOO_LONG):
+                err_code = 414
+                err_msg = "uri too long"
+            elif(prc == HTTP_ERR_HDR_TOO_LARGE):
+                err_code = 431
+                err_msg = "request header fields too large"
+            elif(prc == HTTP_ERR_BODY_TOO_LARGE):
+                err_code = 413
+                err_msg = "payload too large"
+            elif(prc == HTTP_ERR_OOM):
+                err_code = 503
+                err_msg = "service unavailable"
+            c.keep_alive = false
+            serialize_error(wb, err_code, err_msg, false, false, empty_hdr)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            self.start_writing(idx, c, now_ms)
+            return false
+
+        c.path_buf.len = 0usize
+        c.query_buf.len = 0usize
+        c.body_buf.len = 0usize
+        unsafe:
+            u64 ulen = 0u64
+            *const u8 uptr = aurora_http_url_ptr(c.parser as *const u8, addr_of_mut(ulen))
+            if(not uptr.is_null()):
+                if((meta.path.off as u64) + (meta.path.len as u64) <= ulen):
+                    c.path_buf = buf_set_bytes(c.path_buf, uptr.add(meta.path.off as usize), meta.path.len as usize)
+                if((meta.query.off as u64) + (meta.query.len as u64) <= ulen and meta.query.len > 0u32):
+                    c.query_buf = buf_set_bytes(c.query_buf, uptr.add(meta.query.off as usize), meta.query.len as usize)
+            u64 blen = 0u64
+            *const u8 bptr = aurora_http_body_ptr(c.parser as *const u8, addr_of_mut(blen))
+            if(not bptr.is_null() and blen > 0u64):
+                c.body_buf = buf_set_bytes(c.body_buf, bptr, blen as usize)
+
+        c.cur_method = meta.method as int
+        c.is_head = c.cur_method == METHOD_HEAD
+        c.keep_alive = meta.keep_alive == 1u8
+
+        RouteMatch rm = router.raw_match_path(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len)
+        if(rm.status == 200):
+            c.cur_route_id = rm.route_id
+            c.cur_param_count = rm.param_count
+            c.cur_param_spans = rm.param_spans
+            c.state = CONN_DISPATCHING
+            self.last_route_id = rm.route_id
+            self.set_slot(idx, c)
+            return true
+        if(rm.status == 400):
+            c.keep_alive = false
+            serialize_error(wb, 400, "bad request path", false, c.is_head, empty_hdr)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 400)
+            self.start_writing(idx, c, now_ms)
+            return false
+
+        if(self.try_serve_static(idx, c, now_ms)):
+            return false
+
+        if(rm.status == 405):
+            ByteBuf allow = ByteBuf.new()
+            append_allow_header(allow, rm.allow_mask)
+            bool ka405 = c.keep_alive and (not self.draining)
+            c.keep_alive = ka405
+            serialize_error(wb, 405, "method not allowed", ka405, c.is_head, allow)
+            c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+            self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 405)
+            self.start_writing(idx, c, now_ms)
+            return false
+
+        bool ka404 = c.keep_alive and (not self.draining)
+        c.keep_alive = ka404
+        serialize_error(wb, 404, "not found", ka404, c.is_head, empty_hdr)
+        c.write_buf = buf_set_bytes(c.write_buf, wb.as_ptr(), wb.len)
+        self.log_request(c.cur_method, c.path_buf.ptr as *const u8, c.path_buf.len, 404)
+        self.start_writing(idx, c, now_ms)
+        return false
+
+    fn sweep_timeouts(inout self, i64 now_ms):
+        int i = 0
+        while(i < self.slot_count):
+            ConnSlot c = self.get_slot(i)
+            if(c.state == CONN_KEEPALIVE and self.draining):
+                self.close_slot(i)
+            elif(c.state != CONN_FREE and c.state != CONN_DISPATCHING and now_ms >= c.deadline_ms):
+                if(c.state == CONN_READING or c.state == CONN_READING_BODY):
+                    ByteBuf eh = ByteBuf.new()
+                    ByteBuf wb = ByteBuf.new()
+                    serialize_error(wb, 408, "request timeout", false, false, eh)
+                    unsafe:
+                        aurora_write(c.fd, wb.as_ptr(), wb.len as u64)
+                self.close_slot(i)
+            i += 1
+
+    fn begin_drain(inout self, i64 now_ms):
+        if(self.draining):
+            return
+        self.draining = true
+        self.drain_deadline_ms = now_ms + self.cfg.shutdown_grace_ms
+        if(self.listen_fd >= 0):
+            unsafe:
+                aurora_epoll_ctl(self.epfd, EPOLL_CTL_DEL, self.listen_fd, 0u32, 0u64)
+                aurora_close(self.listen_fd)
+            self.listen_fd = -1
+        self.sweep_timeouts(now_ms)
+
+    pub fn int next_request(inout self, inout WebRouter router):
+        EpollEvent[64] events = [EpollEvent(data: 0u64, events: 0u32, _pad: 0u32); 64]
+        loop:
+            i64 now_ms = 0i64
+            unsafe:
+                now_ms = aurora_monotonic_ms()
+
+            if(self.draining):
+                if(self.active_conns == 0 or now_ms >= self.drain_deadline_ms):
+                    int i = 0
+                    while(i < self.slot_count):
+                        self.close_slot(i)
+                        i += 1
+                    return -1
+
+            int pi = 0
+            while(pi < self.slot_count):
+                ConnSlot c = self.get_slot(pi)
+                if(c.state == CONN_KEEPALIVE and c.pending.len > 0usize and (not self.draining)):
+                    if(self.handle_read(pi, router, now_ms)):
+                        return pi
+                pi += 1
+
+            i32 n = 0
+            unsafe:
+                n = aurora_epoll_wait(self.epfd, events.as_mut_ptr(), 64, 100)
+                now_ms = aurora_monotonic_ms()
+
+            if(n > 0):
+                int ei = 0
+                while(ei < (n as int)):
+                    u64 tag = events[ei].data
+                    u32 ev = events[ei].events
+                    if(tag == TAG_SIGNAL):
+                        i32 sig = 0
+                        unsafe:
+                            sig = aurora_signal_fd_read(self.sigfd)
+                        if(sig > 0):
+                            self.begin_drain(now_ms)
+                    elif(tag == TAG_LISTEN):
+                        self.accept_pending(now_ms)
+                    else:
+                        int idx = tag as int
+                        if((ev & EPOLLERR) != 0u32 or (ev & EPOLLHUP) != 0u32):
+                            self.close_slot(idx)
+                        elif((ev & EPOLLOUT) != 0u32):
+                            self.flush_write(idx, now_ms)
+                        elif((ev & EPOLLIN) != 0u32):
+                            if(self.handle_read(idx, router, now_ms)):
+                                return idx
+                        elif((ev & EPOLLRDHUP) != 0u32):
+                            self.close_slot(idx)
+                    ei += 1
+
+            self.sweep_timeouts(now_ms)
+
+pub fn print_startup_error(str msg):
+    ByteBuf b = ByteBuf.new()
+    b.push_str("aurora error: ")
+    b.push_str(msg)
+    b.push(10u8)
+    unsafe:
+        aurora_write_stderr(b.as_ptr(), b.len as u64)
+
+pub fn int aurora_serve_static(sink WebConfig cfg):
+    WebRouter router = WebRouter.new()
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            print_startup_error("failed to bind listening socket (is the port already in use?)")
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            srv.print_listening()
+            WebResponse res = WebResponse.new()
+            ByteBuf res_hdr = ByteBuf.new()
+            ByteBuf res_body = ByteBuf.new()
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    return 0
+                resp_json_error(res, res_hdr, res_body, 404, "not found")
+                srv.send_response(slot, res, res_hdr, res_body)
+    return 0
