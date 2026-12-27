@@ -1,0 +1,24 @@
+# Optional Aurora project configuration (schema = 1).
+# Static websites (Model A) require no aurora.toml at all.
+
+schema = 1
+name = "my-aurora-app"
+model = "fullstack" # "static" | "fullstack" | "ui"
+
+[server]
+host = "127.0.0.1" # Default loopback; never bind 0.0.0.0 implicitly in dev
+port = 8080
+public_dir = "public"
+templates_dir = "templates"
+entry = "src/main.artha"
+max_connections = 1024
+max_header_bytes = 16384
+max_headers = 64
+max_url_bytes = 4096
+max_body_bytes = 1048576
+header_timeout_ms = 5000
+body_timeout_ms = 15000
+write_timeout_ms = 15000
+keepalive_timeout_ms = 10000
+max_requests_per_conn = 1000
+trust_proxy_headers = false
