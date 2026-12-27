@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/sendfile.h>
 #include <sys/signalfd.h>
@@ -248,8 +249,40 @@ int32_t aurora_open_dir(const char *path) {
         return -EINVAL;
     }
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        return fd;
+    }
+    int first_errno = errno;
+    if (path[0] == '/') {
+        return -first_errno;
+    }
+
+    /* Fall back to "<exe-dir>/<exe-name>-assets/<path>", so a binary built
+     * with `aurora build` keeps serving its static assets even when it is
+     * launched with a working directory that does not contain `path`. */
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) {
+        return -first_errno;
+    }
+    exe[n] = '\0';
+
+    char *slash = strrchr(exe, '/');
+    if (!slash) {
+        return -first_errno;
+    }
+    *slash = '\0';
+    const char *exe_name = slash + 1;
+
+    char fallback[PATH_MAX];
+    int written = snprintf(fallback, sizeof(fallback), "%s/%s-assets/%s", exe, exe_name, path);
+    if (written < 0 || (size_t)written >= sizeof(fallback)) {
+        return -first_errno;
+    }
+
+    fd = open(fallback, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        return -errno;
+        return -first_errno;
     }
     return fd;
 }

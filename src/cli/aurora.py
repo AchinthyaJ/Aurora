@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""Project Aurora CLI & build-time .aurora.html template compiler (stdlib Python 3 only).
+
+Commands:
+    aurora.py build <project_dir> [--profile=dev|release] [--sanitize] [--embed-assets]
+    aurora.py build-file <file.artha> [-o <out>] [--opt=dev|lean|o2|o3] [--verify-ir] [--sanitize]
+    aurora.py run <project_dir> [--profile=dev|release] [--port=<p>]
+    aurora.py dev <project_dir> [--port=<p>]
+    aurora.py new <target_dir> [--template=static|fullstack|ui]
+    aurora.py compile-templates <templates_dir> <out_file.artha>
+    aurora.py test
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_DIR = REPO_ROOT / "src"
+NATIVE_DIR = REPO_ROOT / "native"
+
+URL_ATTRS = frozenset({"href", "src", "action", "formaction"})
+DANGEROUS_RAW_TAGS = frozenset({"script", "style"})
+
+
+class TemplateError(Exception):
+    def __init__(self, path: Path, line: int, col: int, message: str) -> None:
+        super().__init__(f"{path}:{line}:{col}: template error: {message}")
+        self.path = path
+        self.line = line
+        self.col = col
+        self.message = message
+
+
+def find_arthac() -> str:
+    env_bin = os.environ.get("ARTHAC")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    found = shutil.which("arthac")
+    if found:
+        return found
+    for cand in (
+        Path.home() / ".local" / "bin" / "arthac",
+        REPO_ROOT.parent / "torsu" / "target" / "release" / "arthac",
+    ):
+        if cand.is_file():
+            return str(cand.resolve())
+    raise SystemExit("error: arthac not found. Run scripts/check_deps.py or set ARTHAC=/path/to/arthac.")
+
+
+def find_linker_flag() -> list[str]:
+    if shutil.which("mold"):
+        return ["-fuse-ld=mold"]
+    if shutil.which("lld"):
+        return ["-fuse-ld=lld"]
+    return []
+
+
+def llhttp_flags() -> tuple[list[str], list[str]]:
+    cf = subprocess.run(["pkg-config", "--cflags", "libllhttp"], capture_output=True, text=True, check=False)
+    lf = subprocess.run(["pkg-config", "--libs", "libllhttp"], capture_output=True, text=True, check=False)
+    if lf.returncode != 0:
+        raise SystemExit("error: libllhttp not found via pkg-config. Run scripts/check_deps.py.")
+    return cf.stdout.split(), lf.stdout.split()
+
+
+def artha_str_literal(s: str) -> str:
+    out = ['"']
+    for ch in s:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "{":
+            out.append("\\x7b")
+        elif ch == "}":
+            out.append("\\x7d")
+        elif ord(ch) < 0x20:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def detect_html_context(html_so_far: str) -> str:
+    """Determines escaping context at an interpolation site.
+
+    Returns one of: 'text', 'attr', 'url_attr', 'script', 'style', 'unquoted_attr'.
+    """
+    low = html_so_far.lower()
+    # Inside <script> or <style> raw text element?
+    last_script_open = low.rfind("<script")
+    last_script_close = low.rfind("</script")
+    if last_script_open > last_script_close:
+        gt = low.find(">", last_script_open)
+        if gt != -1:
+            return "script"
+    last_style_open = low.rfind("<style")
+    last_style_close = low.rfind("</style")
+    if last_style_open > last_style_close:
+        gt = low.find(">", last_style_open)
+        if gt != -1:
+            return "style"
+
+    # Inside an opening HTML tag?
+    last_lt = html_so_far.rfind("<")
+    last_gt = html_so_far.rfind(">")
+    if last_lt > last_gt:
+        tag_fragment = html_so_far[last_lt:]
+        # Check for double-quoted attribute value: attr="...
+        m_dq = re.search(r'([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)$', tag_fragment)
+        if m_dq:
+            attr_name = m_dq.group(1).lower()
+            if attr_name.startswith("on"):
+                return "script"
+            if attr_name == "style":
+                return "style"
+            if attr_name in URL_ATTRS:
+                return "url_attr"
+            return "attr"
+        m_sq = re.search(r"([a-zA-Z0-9_-]+)\s*=\s*'([^']*)$", tag_fragment)
+        if m_sq:
+            attr_name = m_sq.group(1).lower()
+            if attr_name.startswith("on"):
+                return "script"
+            if attr_name == "style":
+                return "style"
+            if attr_name in URL_ATTRS:
+                return "url_attr"
+            return "attr"
+        if re.search(r"=\s*$", tag_fragment):
+            return "unquoted_attr"
+        return "tag_raw"
+    return "text"
+
+
+@dataclass
+class TemplateParam:
+    artha_type: str
+    name: str
+
+
+def sanitize_ident(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+    if not s or s[0].isdigit():
+        s = "t_" + s
+    return s
+
+
+def compile_template_body(
+    path: Path,
+    body_text: str,
+    start_line: int,
+    indent: int,
+    param_types: dict[str, str],
+    out_lines: list[str],
+    html_acc: list[str],
+) -> None:
+    """Compiles HTML with {{ expr }}, {{{ expr }}}, @if(...):, @else:, @for ..., @end."""
+    lines = body_text.splitlines(keepends=True)
+    cur_indent = indent
+    block_stack: list[str] = []
+
+    def emit_raw(chunk: str) -> None:
+        if not chunk:
+            return
+        html_acc.append(chunk)
+        pad = " " * (cur_indent * 4)
+        out_lines.append(f"{pad}html_raw_trusted_str(out, {artha_str_literal(chunk)})")
+
+    for offset, raw_line in enumerate(lines):
+        lineno = start_line + offset
+        stripped = raw_line.strip()
+        if stripped.startswith("@if(") and stripped.endswith("):"):
+            cond = stripped[4:-2].strip()
+            if not cond:
+                raise TemplateError(path, lineno, 1, "empty @if condition")
+            pad = " " * (cur_indent * 4)
+            out_lines.append(f"{pad}if({cond}):")
+            cur_indent += 1
+            block_stack.append("if")
+            continue
+        if stripped == "@else:":
+            if not block_stack or block_stack[-1] != "if":
+                raise TemplateError(path, lineno, 1, "@else without matching @if")
+            cur_indent -= 1
+            pad = " " * (cur_indent * 4)
+            out_lines.append(f"{pad}else:")
+            cur_indent += 1
+            continue
+        if stripped.startswith("@for(") and stripped.endswith("):"):
+            hdr = stripped[5:-2].strip()
+            if not hdr:
+                raise TemplateError(path, lineno, 1, "empty @for header")
+            pad = " " * (cur_indent * 4)
+            out_lines.append(f"{pad}for({hdr}):")
+            cur_indent += 1
+            block_stack.append("for")
+            continue
+        if stripped == "@end":
+            if not block_stack:
+                raise TemplateError(path, lineno, 1, "unexpected @end")
+            block_stack.pop()
+            cur_indent -= 1
+            continue
+
+        # Parse inline {{ expr }} and {{{ expr }}} tokens
+        pos = 0
+        while pos < len(raw_line):
+            idx_raw = raw_line.find("{{{", pos)
+            idx_esc = raw_line.find("{{", pos)
+            if idx_raw == -1 and idx_esc == -1:
+                emit_raw(raw_line[pos:])
+                break
+            is_raw = idx_raw != -1 and (idx_esc == -1 or idx_raw <= idx_esc)
+            idx = idx_raw if is_raw else idx_esc
+            emit_raw(raw_line[pos:idx])
+            closer = "}}}" if is_raw else "}}"
+            end = raw_line.find(closer, idx + len(closer))
+            if end == -1:
+                raise TemplateError(path, lineno, idx + 1, f"unclosed '{'{{{' if is_raw else '{{'}' expression")
+            expr = raw_line[idx + len(closer) : end].strip()
+            if not expr:
+                raise TemplateError(path, lineno, idx + 1, "empty template expression")
+            ctx = detect_html_context("".join(html_acc))
+            pad = " " * (cur_indent * 4)
+            if ctx == "script":
+                raise TemplateError(
+                    path, lineno, idx + 1,
+                    "unsafe interpolation inside <script> or inline event handler; use HtmlWriter.script_json()"
+                )
+            if ctx == "style":
+                raise TemplateError(
+                    path, lineno, idx + 1,
+                    "unsafe interpolation inside <style> or style attribute; use CSS classes instead"
+                )
+            if ctx == "unquoted_attr":
+                raise TemplateError(
+                    path, lineno, idx + 1,
+                    "unquoted dynamic HTML attribute is forbidden; wrap value in double quotes"
+                )
+            if ctx == "tag_raw":
+                raise TemplateError(
+                    path, lineno, idx + 1,
+                    "dynamic tag or attribute names are forbidden in templates"
+                )
+
+            if is_raw:
+                if ctx != "text":
+                    raise TemplateError(path, lineno, idx + 1, "raw {{{ ... }}} is only allowed in HTML text context")
+                out_lines.append(f"{pad}// EXPLICIT RAW TRUST BOUNDARY from {path.name}:{lineno}")
+                out_lines.append(f"{pad}html_raw_trusted_str(out, {expr})")
+            else:
+                ptype = param_types.get(expr, "str")
+                if ctx == "url_attr":
+                    out_lines.append(f"{pad}if(not is_safe_url({expr})):")
+                    out_lines.append(f"{pad}    html_raw_trusted_str(out, \"#\")")
+                    out_lines.append(f"{pad}else:")
+                    out_lines.append(f"{pad}    write_escaped_attr(out, {expr})")
+                elif ctx == "attr":
+                    if ptype in ("int", "i64", "u64", "i32", "u32"):
+                        out_lines.append(f"{pad}html_text_i64(out, {expr} as i64)")
+                    else:
+                        out_lines.append(f"{pad}write_escaped_attr(out, {expr})")
+                else:
+                    if ptype in ("int", "i64", "u64", "i32", "u32"):
+                        out_lines.append(f"{pad}html_text_i64(out, {expr} as i64)")
+                    elif ptype == "ByteBuf":
+                        out_lines.append(f"{pad}html_text_buf(out, {expr})")
+                    else:
+                        out_lines.append(f"{pad}html_text_str(out, {expr})")
+            pos = end + len(closer)
+
+    if block_stack:
+        raise TemplateError(path, start_line + len(lines), 1, f"unclosed block(s): {', '.join(block_stack)}")
+
+
+def compile_templates_dir(templates_dir: Path, out_file: Path) -> int:
+    if not templates_dir.is_dir():
+        return 0
+    files = sorted(templates_dir.glob("*.aurora.html"))
+    if not files:
+        return 0
+
+    raw_templates: dict[str, str] = {}
+    for f in files:
+        raw_templates[f.name] = f.read_text(encoding="utf-8")
+
+    # Reject unsupported/unclosed directives before emitting code.
+    out: list[str] = [
+        "// GENERATED BY aurora.py compile-templates — DO NOT EDIT.",
+        "// Context-aware escaping enforced at build time (ADR-004).",
+        "",
+        "import aurora.security (ByteBuf, is_safe_url)",
+        "import aurora.ui (html_raw_trusted_str, html_text_str, html_text_buf, html_text_i64, write_escaped_attr)",
+        "",
+    ]
+
+    for f in files:
+        if f.name.startswith("layout"):
+            continue
+        text = raw_templates[f.name]
+        lines = text.splitlines(keepends=True)
+        params: list[TemplateParam] = []
+        layout_name: str | None = None
+        body_start_idx = 0
+
+        for idx, line in enumerate(lines):
+            st = line.strip()
+            if not st:
+                body_start_idx = idx + 1
+                continue
+            if st.startswith("@param(") and st.endswith(")"):
+                inner = st[7:-1].strip()
+                parts = inner.split()
+                if len(parts) != 2:
+                    raise TemplateError(f, idx + 1, 1, f"invalid @param syntax '{inner}'; expected '@param(type name)'")
+                params.append(TemplateParam(artha_type=parts[0], name=parts[1]))
+                body_start_idx = idx + 1
+                continue
+            if st.startswith("@layout(") and st.endswith(")"):
+                layout_name = st[8:-1].strip().strip('"').strip("'")
+                if layout_name not in raw_templates:
+                    raise TemplateError(f, idx + 1, 1, f"layout '{layout_name}' not found in {templates_dir}")
+                body_start_idx = idx + 1
+                continue
+            break
+
+        body_text = "".join(lines[body_start_idx:])
+        fn_name = "tpl_" + sanitize_ident(f.name.replace(".aurora.html", ""))
+        param_sig = ", ".join(f"{p.artha_type} {p.name}" for p in params)
+        sig = f"pub fn render_{fn_name}(inout ByteBuf out" + (f", {param_sig}" if param_sig else "") + "):"
+        out.append(sig)
+        param_map = {p.name: p.artha_type for p in params}
+        html_acc: list[str] = []
+
+        if layout_name:
+            layout_text = raw_templates[layout_name]
+            slot_marker = "{{{ content }}}"
+            if slot_marker not in layout_text:
+                raise TemplateError(templates_dir / layout_name, 1, 1, f"layout must contain '{slot_marker}'")
+            before, after = layout_text.split(slot_marker, 1)
+            compile_template_body(templates_dir / layout_name, before, 1, 1, param_map, out, html_acc)
+            compile_template_body(f, body_text, body_start_idx + 1, 1, param_map, out, html_acc)
+            compile_template_body(templates_dir / layout_name, after, 1, 1, param_map, out, html_acc)
+        else:
+            compile_template_body(f, body_text, body_start_idx + 1, 1, param_map, out, html_acc)
+        out.append("")
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text("\n".join(out), encoding="utf-8")
+    return len([f for f in files if not f.name.startswith("layout")])
+
+
+def compile_native_objs(build_dir: Path, profile: str, sanitize: bool) -> list[Path]:
+    ll_cf, _ = llhttp_flags()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    if sanitize:
+        cflags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion", "-Wshadow",
+                  "-std=c11", "-D_GNU_SOURCE", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] + ll_cf
+    elif profile == "release":
+        cflags = ["-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion", "-Wshadow",
+                  "-std=c11", "-D_GNU_SOURCE", "-fstack-protector-strong", "-fPIE"] + ll_cf
+    else:
+        cflags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion", "-Wshadow",
+                  "-std=c11", "-D_GNU_SOURCE", "-fstack-protector-strong"] + ll_cf
+
+    objs: list[Path] = []
+    for name in ("aurora_sys", "aurora_http"):
+        src = NATIVE_DIR / f"{name}.c"
+        hdr = NATIVE_DIR / f"{name}.h"
+        obj = build_dir / f"{name}.o"
+        need = not obj.exists() or obj.stat().st_mtime < max(src.stat().st_mtime, hdr.stat().st_mtime)
+        if need:
+            cmd = ["clang"] + cflags + ["-c", str(src), "-o", str(obj)]
+            res = subprocess.run(cmd, check=False)
+            if res.returncode != 0:
+                raise SystemExit(f"error: failed to compile {src}")
+        objs.append(obj)
+    return objs
+
+
+def stage_aurora_link(stage_dir: Path) -> None:
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    # Place `aurora -> <repo>/src` under `<cwd>/stdlib/` so every module and
+    # submodule resolves `import aurora.*` identically to `import artha.*`.
+    stdlib_dir = stage_dir / "stdlib"
+    stdlib_dir.mkdir(parents=True, exist_ok=True)
+    link = stdlib_dir / "aurora"
+    if link.is_symlink() or link.exists():
+        if link.is_symlink() and link.resolve() == SRC_DIR.resolve():
+            return
+        if link.is_symlink():
+            link.unlink()
+        else:
+            raise SystemExit(f"error: unexpected non-symlink at {link}")
+    link.symlink_to(SRC_DIR)
+
+
+def build_artha_binary(
+    entry: Path,
+    out_bin: Path,
+    profile: str = "dev",
+    opt_override: str | None = None,
+    verify_ir: bool = True,
+    sanitize: bool = False,
+    templates_dir: Path | None = None,
+    stage_name: str | None = None,
+) -> Path:
+    arthac = find_arthac()
+    _, ll_libs = llhttp_flags()
+    linker = find_linker_flag()
+    opt = opt_override if opt_override else ("o3" if profile == "release" else "dev")
+
+    name = stage_name or entry.stem
+    tag = "san" if sanitize else profile
+    native_build = REPO_ROOT / "build" / tag
+    native_objs = compile_native_objs(native_build, profile, sanitize)
+
+    stage_dir = REPO_ROOT / "build" / tag / "stage" / name
+    stage_aurora_link(stage_dir)
+
+    # Copy entry and sibling .artha files into stage dir (arthac canonicalizes symlinked entry paths).
+    entry_dir = entry.resolve().parent
+    for af in entry_dir.glob("*.artha"):
+        dst = stage_dir / af.name
+        if af.resolve() == dst.resolve():
+            continue
+        if dst.is_symlink() or dst.exists():
+            dst.unlink()
+        shutil.copyfile(af, dst)
+
+    if templates_dir and templates_dir.is_dir():
+        tpl_out = stage_dir / "templates_gen.artha"
+        count = compile_templates_dir(templates_dir, tpl_out)
+        if count:
+            print(f"[aurora] compiled {count} template(s) -> {tpl_out}")
+
+    staged_entry = stage_dir / entry.name
+    obj_out = stage_dir / f"{entry.stem}.o"
+
+    acmd = [arthac, str(staged_entry), "--emit-obj", f"--opt={opt}", "-o", str(obj_out)]
+    if verify_ir:
+        acmd.append("--verify-ir")
+    if sanitize:
+        acmd.append("--sanitize=address,undefined")
+
+    ares = subprocess.run(acmd, cwd=str(stage_dir), check=False)
+    if ares.returncode != 0:
+        raise SystemExit(f"error: arthac failed on {entry}")
+
+    out_bin.resolve().parent.mkdir(parents=True, exist_ok=True)
+    lcmd = ["clang"] + linker
+    if sanitize:
+        lcmd += ["-fsanitize=address,undefined"]
+    elif profile == "release":
+        lcmd += ["-pie", "-Wl,-z,relro,-z,now"]
+    lcmd += [str(obj_out)] + [str(o) for o in native_objs] + ll_libs + ["-o", str(out_bin.resolve())]
+    lres = subprocess.run(lcmd, check=False)
+    if lres.returncode != 0:
+        raise SystemExit(f"error: link failed for {out_bin}")
+    return out_bin.resolve()
+
+
+def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tuple[Path, Path]:
+    project_dir = project_dir.resolve()
+    if not project_dir.is_dir():
+        raise SystemExit(f"error: project directory '{project_dir}' not found")
+
+    entry = project_dir / "src" / "main.artha"
+    templates_dir = project_dir / "templates"
+    public_dir = project_dir / "public"
+    tag = "san" if sanitize else profile
+    out_bin = REPO_ROOT / "build" / tag / project_dir.name
+
+    # Model A (Static website): zero Artha code required!
+    if not entry.is_file():
+        if not public_dir.is_dir():
+            public_dir = project_dir
+        gen_dir = REPO_ROOT / "build" / tag / "stage" / project_dir.name
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        entry = gen_dir / "main.artha"
+        entry.write_text(
+            "import aurora.web (WebConfig, web_config_default, apply_env_overrides, aurora_serve_static)\n\n"
+            "fn int main():\n"
+            f"    WebConfig cfg = web_config_default({artha_str_literal(str(public_dir))})\n"
+            "    cfg.dev_mode = " + ("false" if profile == "release" else "true") + "\n"
+            "    apply_env_overrides(cfg)\n"
+            "    return aurora_serve_static(move cfg)\n",
+            encoding="utf-8",
+        )
+        templates_dir = None
+
+    t0 = time.monotonic()
+    bin_path = build_artha_binary(
+        entry=entry,
+        out_bin=out_bin,
+        profile=profile,
+        verify_ir=True,
+        sanitize=sanitize,
+        templates_dir=templates_dir if (templates_dir and templates_dir.is_dir()) else None,
+        stage_name=project_dir.name,
+    )
+    ms = int((time.monotonic() - t0) * 1000)
+    print(f"[aurora] built {bin_path} ({profile}{'+san' if sanitize else ''}) in {ms} ms")
+
+    # Model B/C apps reference their static dir with a relative literal
+    # (e.g. "public"), which only resolves against the process's cwd. Mirror
+    # that directory next to the binary as "<bin>-assets/public" so the
+    # native exe-relative fallback (aurora_open_dir) can still find it when
+    # the binary is launched from elsewhere.
+    if public_dir.is_dir() and public_dir != project_dir:
+        assets_public = bin_path.parent / f"{bin_path.name}-assets" / "public"
+        if assets_public.exists():
+            shutil.rmtree(assets_public)
+        shutil.copytree(public_dir, assets_public)
+
+    return bin_path, public_dir
+
+
+def cmd_new(target: Path, template: str) -> int:
+    if target.exists():
+        raise SystemExit(f"error: target '{target}' already exists")
+    (target / "public").mkdir(parents=True)
+    if template == "static":
+        (target / "public" / "index.html").write_text(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<title>Aurora Static Site</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>"
+            "<body><main><h1>Hello from Aurora</h1><p>Zero Artha code required.</p></main></body></html>\n",
+            encoding="utf-8",
+        )
+        (target / "public" / "styles.css").write_text(
+            "body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 4rem auto; padding: 0 1rem; }\n",
+            encoding="utf-8",
+        )
+    elif template == "fullstack":
+        (target / "src").mkdir()
+        (target / "templates").mkdir()
+        (target / "public" / "styles.css").write_text(
+            "body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 4rem auto; padding: 0 1rem; }\n",
+            encoding="utf-8",
+        )
+        (target / "templates" / "home.aurora.html").write_text(
+            "@param(str title)\n<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<title>{{ title }}</title><link rel=\"stylesheet\" href=\"/styles.css\"></head>"
+            "<body><main><h1>{{ title }}</h1></main></body></html>\n",
+            encoding="utf-8",
+        )
+        (target / "src" / "main.artha").write_text(
+            "import aurora.web (METHOD_GET, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides)\n"
+            "import aurora.ui (HtmlWriter)\n"
+            "import templates_gen (render_tpl_home)\n\n"
+            "const int ROUTE_HOME = 1\n\n"
+            "fn int main():\n"
+            "    WebConfig cfg = web_config_default(\"public\")\n"
+            "    apply_env_overrides(cfg)\n"
+            "    WebRouter router = WebRouter.new()\n"
+            "    match(router.add_route(METHOD_GET, \"/\", ROUTE_HOME)):\n"
+            "        case Result.Ok(_):\n"
+            "            int _ok = 0\n"
+            "        case Result.Err(_):\n"
+            "            return 1\n"
+            "    match(WebServer.create(move cfg)):\n"
+            "        case Result.Err(_):\n"
+            "            return 1\n"
+            "        case Result.Ok(srv):\n"
+            "            WebResponse res = WebResponse.new()\n"
+            "            HtmlWriter w = HtmlWriter.new()\n"
+            "            loop:\n"
+            "                int slot = srv.next_request(router)\n"
+            "                if(slot < 0):\n"
+            "                    return 0\n"
+            "                w.clear()\n"
+            "                render_tpl_home(w, \"Hello from Aurora\")\n"
+            "                res.html(200, w.buf.as_slice())\n"
+            "                srv.send_response(slot, res)\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+    else:
+        (target / "src").mkdir()
+        (target / "public" / "styles.css").write_text(
+            "body { font-family: system-ui, sans-serif; max-width: 46rem; margin: 4rem auto; padding: 0 1rem; }\n",
+            encoding="utf-8",
+        )
+        (target / "src" / "main.artha").write_text(
+            "import aurora.web (METHOD_GET, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides)\n"
+            "import aurora.ui (HtmlWriter, ui_doc_begin, ui_doc_end, ui_main_open, ui_main_close, ui_heading, ui_paragraph)\n\n"
+            "const int ROUTE_HOME = 1\n\n"
+            "fn int main():\n"
+            "    WebConfig cfg = web_config_default(\"public\")\n"
+            "    apply_env_overrides(cfg)\n"
+            "    WebRouter router = WebRouter.new()\n"
+            "    match(router.add_route(METHOD_GET, \"/\", ROUTE_HOME)):\n"
+            "        case Result.Ok(_):\n"
+            "            int _ok = 0\n"
+            "        case Result.Err(_):\n"
+            "            return 1\n"
+            "    match(WebServer.create(move cfg)):\n"
+            "        case Result.Err(_):\n"
+            "            return 1\n"
+            "        case Result.Ok(srv):\n"
+            "            WebResponse res = WebResponse.new()\n"
+            "            HtmlWriter w = HtmlWriter.new()\n"
+            "            loop:\n"
+            "                int slot = srv.next_request(router)\n"
+            "                if(slot < 0):\n"
+            "                    return 0\n"
+            "                w.clear()\n"
+            "                ui_doc_begin(w, \"en\", \"Aurora UI\", \"/styles.css\")\n"
+            "                ui_main_open(w, \"\")\n"
+            "                ui_heading(w, 1, \"\", \"Pure Artha UI\")\n"
+            "                ui_paragraph(w, \"\", \"Rendered natively with zero JS.\")\n"
+            "                ui_main_close(w)\n"
+            "                ui_doc_end(w)\n"
+            "                res.html(200, w.buf.as_slice())\n"
+            "                srv.send_response(slot, res)\n"
+            "    return 0\n",
+            encoding="utf-8",
+        )
+    print(f"[aurora] created {template} project at {target}")
+    return 0
+
+
+def snapshot_mtimes(project_dir: Path) -> str:
+    h = hashlib.sha256()
+    for p in sorted(project_dir.rglob("*")):
+        if p.is_file() and p.suffix in (".artha", ".html", ".toml"):
+            st = p.stat()
+            h.update(f"{p}:{st.st_mtime_ns}:{st.st_size}\n".encode())
+    return h.hexdigest()
+
+
+def cmd_dev(project_dir: Path, port: int) -> int:
+    project_dir = project_dir.resolve()
+    bin_path, pub_dir = build_project(project_dir, "dev")
+    env = os.environ.copy()
+    env.setdefault("AURORA_HOST", "127.0.0.1")
+    env["AURORA_PORT"] = str(port)
+    env["AURORA_PUBLIC_DIR"] = str(pub_dir)
+    proc = subprocess.Popen([str(bin_path)], cwd=str(project_dir), env=env)
+    last_sig = snapshot_mtimes(project_dir)
+    try:
+        while True:
+            time.sleep(0.5)
+            if proc.poll() is not None:
+                return proc.returncode
+            sig = snapshot_mtimes(project_dir)
+            if sig != last_sig:
+                last_sig = sig
+                print("[aurora] change detected, rebuilding...")
+                try:
+                    new_bin, pub_dir = build_project(project_dir, "dev")
+                except SystemExit:
+                    print("[aurora] rebuild failed; keeping previous server running", file=sys.stderr)
+                    continue
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                env["AURORA_PUBLIC_DIR"] = str(pub_dir)
+                proc = subprocess.Popen([str(new_bin)], cwd=str(project_dir), env=env)
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="aurora")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_build = sub.add_parser("build")
+    p_build.add_argument("project", type=Path)
+    p_build.add_argument("--profile", choices=["dev", "release"], default="dev")
+    p_build.add_argument("--sanitize", action="store_true")
+
+    p_bf = sub.add_parser("build-file")
+    p_bf.add_argument("file", type=Path)
+    p_bf.add_argument("-o", "--output", type=Path, required=True)
+    p_bf.add_argument("--opt", choices=["dev", "lean", "o2", "o3"], default="dev")
+    p_bf.add_argument("--verify-ir", action="store_true")
+    p_bf.add_argument("--sanitize", action="store_true")
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("project", type=Path)
+    p_run.add_argument("--profile", choices=["dev", "release"], default="dev")
+    p_run.add_argument("--port", type=int, default=8080)
+
+    p_dev = sub.add_parser("dev")
+    p_dev.add_argument("project", type=Path)
+    p_dev.add_argument("--port", type=int, default=8080)
+
+    p_new = sub.add_parser("new")
+    p_new.add_argument("target", type=Path)
+    p_new.add_argument("--template", choices=["static", "fullstack", "ui"], default="fullstack")
+
+    p_tpl = sub.add_parser("compile-templates")
+    p_tpl.add_argument("templates_dir", type=Path)
+    p_tpl.add_argument("out_file", type=Path)
+
+    sub.add_parser("test")
+
+    args = parser.parse_args()
+    if args.cmd == "build":
+        build_project(args.project, args.profile, args.sanitize)
+        return 0
+    if args.cmd == "build-file":
+        profile = "release" if args.opt in ("o2", "o3") else "dev"
+        build_artha_binary(args.file, args.output, profile=profile, opt_override=args.opt,
+                           verify_ir=args.verify_ir, sanitize=args.sanitize)
+        return 0
+    if args.cmd == "run":
+        bin_path, pub_dir = build_project(args.project, args.profile)
+        env = os.environ.copy()
+        env.setdefault("AURORA_HOST", "127.0.0.1")
+        env["AURORA_PORT"] = str(args.port)
+        env["AURORA_PUBLIC_DIR"] = str(pub_dir)
+        return subprocess.run([str(bin_path)], cwd=str(args.project.resolve()), env=env, check=False).returncode
+    if args.cmd == "dev":
+        return cmd_dev(args.project, args.port)
+    if args.cmd == "new":
+        return cmd_new(args.target, args.template)
+    if args.cmd == "compile-templates":
+        n = compile_templates_dir(args.templates_dir, args.out_file)
+        print(f"[aurora] compiled {n} template(s) -> {args.out_file}")
+        return 0
+    if args.cmd == "test":
+        return subprocess.run(["make", "test"], cwd=str(REPO_ROOT), check=False).returncode
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
