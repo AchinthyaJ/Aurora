@@ -478,6 +478,55 @@ def build_artha_binary(
     return out_bin.resolve()
 
 
+_ROUTE_CALL_RE = re.compile(r'\.add_route\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*"((?:[^"\\]|\\.)*)"')
+
+
+def find_static_route_literals(entry_dir: Path) -> list[tuple[str, str, Path, int]]:
+    """Statically find `router.add_route(METHOD_X, "pattern", ...)` calls in a
+    project's .artha sources, by literal method+pattern text. This is Aurora
+    AOT's build-time route-conflict check (see docs/ROADMAP.md Milestone 6):
+    it only sees calls where the method and pattern are written as literals in
+    the source, not ones built from variables or loops."""
+    found: list[tuple[str, str, Path, int]] = []
+    for af in sorted(entry_dir.glob("*.artha")):
+        text = af.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for m in _ROUTE_CALL_RE.finditer(line):
+                found.append((m.group(1), m.group(2), af, lineno))
+    return found
+
+
+def check_route_conflicts(entry_dir: Path) -> list[tuple[str, str, Path, int]]:
+    routes = find_static_route_literals(entry_dir)
+    seen: dict[tuple[str, str], tuple[Path, int]] = {}
+    conflicts: list[tuple[str, str, Path, int]] = []
+    for method, pattern, path, lineno in routes:
+        key = (method, pattern)
+        if key in seen:
+            conflicts.append((method, pattern, path, lineno))
+        else:
+            seen[key] = (path, lineno)
+    return conflicts
+
+
+def print_aot_report(entry_dir: Path, templates_compiled: int, public_dir: Path, bin_path: Path, build_ms: int) -> None:
+    """Aurora AOT build report (Milestone 6, PROPOSED): what was checked and
+    optimized at build time, not just that the build succeeded."""
+    routes = find_static_route_literals(entry_dir)
+    conflicts = check_route_conflicts(entry_dir)
+    asset_count, asset_bytes = 0, 0
+    if public_dir.is_dir():
+        for f in public_dir.rglob("*"):
+            if f.is_file():
+                asset_count += 1
+                asset_bytes += f.stat().st_size
+    bin_size = bin_path.stat().st_size if bin_path.is_file() else 0
+    print(f"[aurora:aot] build: {build_ms} ms, binary: {bin_size} bytes")
+    print(f"[aurora:aot] routes: {len(routes)} static literal(s) found, {len(conflicts)} conflict(s)")
+    print(f"[aurora:aot] templates: {templates_compiled} compiled")
+    print(f"[aurora:aot] assets: {asset_count} file(s), {asset_bytes} bytes")
+
+
 def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tuple[Path, Path]:
     project_dir = project_dir.resolve()
     if not project_dir.is_dir():
@@ -507,6 +556,12 @@ def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tu
         )
         templates_dir = None
 
+    conflicts = check_route_conflicts(entry.parent)
+    if conflicts:
+        for method, pattern, path, lineno in conflicts:
+            print(f"[aurora:aot] error: duplicate route {method} \"{pattern}\" at {path}:{lineno}")
+        raise SystemExit(f"error: {len(conflicts)} conflicting route(s); build aborted")
+
     t0 = time.monotonic()
     bin_path = build_artha_binary(
         entry=entry,
@@ -519,6 +574,8 @@ def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tu
     )
     ms = int((time.monotonic() - t0) * 1000)
     print(f"[aurora] built {bin_path} ({profile}{'+san' if sanitize else ''}) in {ms} ms")
+    templates_compiled = len(sorted(templates_dir.glob("*.aurora.html"))) if (templates_dir and templates_dir.is_dir()) else 0
+    print_aot_report(entry.parent, templates_compiled, public_dir, bin_path, ms)
 
     # Model B/C apps reference their static dir with a relative literal
     # (e.g. "public"), which only resolves against the process's cwd. Mirror
