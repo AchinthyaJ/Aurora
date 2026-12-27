@@ -1,0 +1,170 @@
+# Architectural Decision Records (`DECISIONS.md`)
+
+**Status:** All 12 decisions below were **ratified by the project owner on 2026-12-27** to unblock Milestone 1A–1F implementation. See [COMPILER.md](COMPILER.md) for the re-audit against `arthac` `foundation/v0.3` (`e329766`) and [DEPS.md](../DEPS.md) for pinned native dependencies.
+
+---
+
+- **Status:** `RATIFIED` (`libllhttp 9.3.1` selected — 2026-12-27)
+- **Context:** HTTP/1.1 parsing is notoriously subtle (request smuggling, Transfer-Encoding/Content-Length conflicts, obs-fold headers, pipelining, malformed chunk sizes, slowloris). Principle 7 forbids reinventing HTTP parsing where mature implementations exist. Meanwhile `arthac 0.2.0` has no `-l`/`-L` CLI linker flags (workaround: `--emit-obj` + external `clang`/`mold`).
+- **Options:**
+  1. **Wrap a mature C HTTP/1.1 parser (`llhttp` or `picohttpparser`) via `extern "C"`:** Battle-tested against RFC 9112 smuggling edge cases, zero-copy offset parsing (fits MVS Option B!), minimal footprint (`picohttpparser` is ~2 files; `llhttp` is a compiled FSM from Node.js).
+  2. **Pure Artha HTTP/1.1 parser:** 100% Artha, zero C dep, no extra link step — **but** violates Principle 7 and carries high security/smuggling risk and maintenance cost.
+  3. **Wrap a full Rust/C HTTP server library (e.g., `hyper`, `libmicrohttpd`, `h2o`):** Mature HTTP/1.1+2+TLS out of the box — **but** pulls a heavy foreign runtime/event loop, complicates MVS ownership, obscures Aurora's Artha-first identity, and adds binary/build overhead.
+- **Recommendation:** **Option 1 — `llhttp` (or `picohttpparser` if strictly simpler for M1, evaluating `llhttp` for full RFC 9112 state-machine coverage)** behind a thin `unsafe:` adapter in `aurora.web`, keeping HTTP framing, routing, responses, and lifecycle in Artha. Keep HTTP/2 & HTTP/3 behind a reverse proxy in production initially (see [DEPLOYMENT.md](DEPLOYMENT.md)).
+- **Trade-offs:**
+  - Option 1 requires linking a small C object/staticlib (Aurora CLI invokes `arthac --emit-obj` + `clang` until `arthac` adds `-l`/`-L` flags).
+  - `llhttp` uses callbacks — and `arthac 0.2.0` lacks `FnPtr`! With `llhttp` we either provide `#[no_mangle] extern "C"` callback trampolines (which *do* work in `arthac 0.2.0`!) or prefer `picohttpparser`'s pure non-callback pull API (`phr_parse_request` returning header `(name_ptr, name_len, value_ptr, value_len)` spans!). That makes **`picohttpparser`** notably cleaner under `arthac 0.2.0`, provided Aurora enforces strict RFC 9112 semantic validation (`Content-Length` vs `Transfer-Encoding` rejection, duplicate `Host`, token/VCHAR rules) on top of it and fuzzes it!
+- **Consequences:** All HTTP parsing edge cases are isolated in one small, fuzz-tested boundary. No custom parser exploits.
+- **Evidence needed before approval:** Side-by-side audit of `llhttp` vs `picohttpparser` RFC 9112 smuggling suite + license check (both MIT).
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — single-threaded `epoll` event loop first; multi-worker after ownership/isolation/shutdown verified
+- **Context:** `arthac 0.2.0` has **no** threads, **no** `std.sync`/atomics, **no** `Send`/`Sync`, **no** `async`/`await`, and `str` uses **non-atomic** reference counting ("Strings are single-threaded"). `artha.net` is currently blocking-only.
+- **Options:**
+  1. **Single-threaded non-blocking event loop (`epoll` on Linux) + optional multi-process prefork (`SO_REUSEPORT`):** Zero data races with `arthac`'s single-threaded `str`, bounded connection slots, deterministic per-connection state machines, trivial graceful shutdown, scales across CPU cores via worker processes (classic Nginx/Unicorn/Gunicorn model).
+  2. **Thread-per-connection (blocking sockets + `pthread`):** Simplest handler logic — **but** completely unsafe in `arthac 0.2.0` due to non-atomic `str` RC and lack of `Send`/`Sync`, plus poor memory/C10K scaling.
+  3. **M:N work-stealing async runtime (Go/Tokio style):** Maximum concurrency ergonomics for blocking handlers — **but** massively complex, requires language-level `async`/`await`, `FnPtr`/closures, atomics, `Send`/`Sync`, and violates Principle 6 right now.
+  4. **Hybrid: single-threaded `epoll` event loop per worker process for M1, designed to allow future thread-pool / `io_uring` backend once `arthac` ships `Send`/`Sync` + atomic `str`:** Same public handler contract (`Request -> Response`).
+- **Recommendation:** **Option 1 (framed as Option 4 migration path)** — non-blocking `epoll` event loop per process with `SO_REUSEPORT` prefork workers when multi-core scaling is needed. Explicitly reject blocking inside event-loop handlers.
+- **Trade-offs:** Long-running/blocking DB or CPU work inside a single-threaded event loop stalls other connections on that worker until async/non-blocking DB or worker threads exist (mitigated by prefork workers and documented clearly in [SERVER.md](SERVER.md)).
+- **Consequences:** Immediate M1 safety with zero compiler changes; clean multi-core scaling via OS processes; clean future upgrade path to `io_uring` or multi-threaded workers.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — Route-ID dispatch pre-`FnPtr`, hidden behind clean public API
+- **Context:** `arthac 0.2.0` has **no** function pointers (`FnPtr`), **no** closures/lambdas, **no** `interface` dispatch, and **no** `Map[K, V]` yet. Developers still expect ergonomic routing (`GET /users/:id` → handler).
+- **Options:**
+  1. **Compile-time / explicit `match` dispatch (M1) evolving into radix-tree route table with `FnPtr` (post-compiler support):** Zero indirect-call overhead in M1, works on `arthac 0.2.0` *today*, clean static exhaustiveness. Aurora CLI can optionally generate the dispatch function from route declarations (or developer writes a tiny `dispatch(req)` function).
+  2. **Integer Route-ID registry (`RouteTable` maps method+path → `u32` route ID, handler dispatched via `match(route_id)`):** Lets routing (static prefix/radix tree, param extraction, `404`/`405` + `Allow` header) live cleanly inside `aurora.web` with **zero `FnPtr` requirement**! Works cleanly in `arthac 0.2.0` today!
+  3. **External C trampoline table (`#[no_mangle] extern "C"` handlers stored as raw `*const u8` in C):** Bypasses `arthac`'s type system using `unsafe` — fragile, violates type safety and ergonomics.
+  4. **Wait for `arthac` `FnPtr` + `comptime`:** Blocks M1 indefinitely.
+- **Recommendation:** **Option 2 (Route-ID radix/segment router + `match(route_id)` dispatch)** for M1, with a clean path to register `FnPtr` handlers directly (Option 1/ergonomic `app.get(...)`) once `arthac` adds function pointers and/or compile-time code generation (see [COMPILER.md](COMPILER.md)).
+- **Trade-offs:** Slightly more boilerplate in M1 (register route -> handle `route_id` in `match`) than Flask/Express decorators, but 100% statically typed, zero `unsafe`, fast, and gives real `404`/`405` + path-parameter extraction immediately.
+- **Consequences:** Routing semantics (precedence, trailing slash, HEAD fallback, percent-decoding, param extraction) are finalized once and reused unchanged when `FnPtr` arrives.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — build-time compiled templates with context-aware escaping
+- **Context:** Model B needs server-side HTML templates that stay readable for HTML authors, escape by default (XSS prevention), and compile fast. `arthac 0.2.0` lacks `comptime`, standalone string interpolation, and `Map[K, V]`.
+- **Options:**
+  1. **Compiled-to-Artha template files (`.aurora.html` → generated Artha source in build dir, compiled by `arthac`):** Native speed, zero runtime template parser overhead, static type checking of template expressions, auto-escaping injected at codegen time, works with `arthac 0.2.0` today via `aurora build`/`aurora dev`.
+  2. **Runtime-interpreted template engine (Jinja2/Mustache-style AST/bytecode in Artha):** Instant reload without recompiling — **but** slower runtime, requires dynamic `Value` boxing (weak typing, extra allocations), misses compile-time variable/type errors.
+  3. **Pure HTML files with lightweight placeholder substitution (M1 fallback) before full compiled templates:** Minimal initial tooling, easy to inspect.
+  4. **Wait for `arthac` `comptime` macros:** Delays M1; `comptime` alone still benefits from a clean template grammar designed now.
+- **Recommendation:** **Option 1 (compile-time transpiled `.html` templates → typed Artha functions writing to `HtmlWriter`)** as the target design, with a tiny minimal subset in M1 (layouts/partials, `{{ expr }}` auto-escaped text, `{{{ raw }}}` explicit opt-in unsafe HTML, basic `if`/`for` blocks).
+- **Trade-offs:** Adds a small template-to-Artha build step (cacheable per file mtime/hash; decoupled from `arthac` internals). Eventually could move into general-purpose `arthac` compile-time codegen if/when `arthac` adds it.
+- **Consequences:** Zero runtime template parsing, zero dynamic `Value` boxing, strong XSS defaults, static type safety for Model B.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — streaming `HtmlWriter` components, no mandatory VDOM
+- **Context:** Developers must be able to build complete web interfaces in Artha alone, generating standard HTML/CSS (and minimal browser JS when needed) without sacrificing composability or locking out Model A/B.
+- **Options:**
+  1. **Immediate-mode streaming `HtmlWriter` functions (zero virtual DOM):** Each component is a plain Artha function taking typed props and writing escaped HTML directly into a buffered `HtmlWriter` (`u8[]`). Minimal allocations, trivial MVS compatibility (no stored views, no owning-element trees!), fast SSR.
+  2. **Retained Virtual DOM tree (`VNode[]` heap tree diffed per render):** Familiar React-like mental model — **but** requires owning-element recursive trees (`Drop`-element `Vec`/`enum` recursion), heavy heap churn on server SSR, poor fit with `arthac 0.2.0` (no recursive `Drop` arrays/vecs).
+  3. **HTML-string concatenation components:** Easy to read — **but** massive allocation overhead and easy to introduce XSS bugs when raw strings mix with user data.
+- **Recommendation:** **Option 1 — Streaming `HtmlWriter` components** (typed props + children callback/slot pattern, scoped CSS class helper optional later).
+- **Trade-offs:** No server-side VDOM diffing (server renders fresh HTML streams fast; partial updates target HTML fragments over HTTP/SSE instead of JSON VDOM diffs).
+- **Consequences:** Works smoothly with Artha MVS (`inout HtmlWriter w`), single contiguous output buffer, zero GC/VDOM overhead, shared escape engine with Model B templates.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — zero mandatory JS, optional progressive interactivity
+- **Context:** Model B and Model C apps need optional interactivity (form validation, partial DOM updates, dialogs, tabs, live counters) without forcing a giant JS SPA toolchain or requiring Artha-to-WASM right away.
+- **Options:**
+  1. **Zero JS by default + optional tiny Aurora progressive-enhancement runtime (~few KB standard JS) using declarative `data-aurora-*` attributes (HTMX/Turbo-style HTML-over-the-wire partial swaps + lightweight client actions):** Works identically in Models A, B, and C; server stays source of truth; degrades gracefully; users can still bring arbitrary vanilla JS/TS/React/Svelte for rich client islands.
+  2. **Mandatory full SPA runtime / client-side JS state framework:** Poor fit for simple Python-like apps; adds heavy JS build pipeline and hydration complexity.
+  3. **Immediate Artha-to-WASM client compilation:** Blocked — `arthac 0.2.0` targets `x86_64-unknown-linux-gnu` only (no `wasm32` target/ABI/DOM bindings).
+- **Recommendation:** **Option 1** — zero JS sent when a page doesn't need it; opt-in tiny Aurora JS script for progressive HTML fragments/events; keep `wasm32` compilation strictly `DEFERRED` as a future Model C extension.
+- **Trade-offs:** Ultra-interactive apps (e.g., canvas editors, offline-first collaborative docs) still use standard JS/TS islands (first-class under Principle 2!).
+- **Consequences:** Small payloads, instant first paint, clean CSP compliance (no `eval`/inline script requirements).
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — bounded pooled buffers + validated `(off, len)` spans
+- **Context:** Under Artha MVS (`ADR-006` Option B), non-escaping views (`Slice[T]`, `MutSlice[T]`, `Str`) **cannot be stored in structs, enums, or heap containers** (`E0410`). Also `str` is single-threaded refcounted and `Vec[T]`/`T[]` only drop `Copy` elements safely.
+- **Options:**
+  1. **Per-connection / per-request contiguous byte buffers (`u8[]`) + `Span { u32 off, u32 len }` offset handles in `Request`:** Zero per-header heap allocations, zero `E0410` conflicts, bounded max buffer size (prevents DoS memory growth!), buffers cleared & reused across keep-alive requests, safe temporary `Slice[u8]` projections created strictly inside handler scope.
+  2. **Heap-allocate an owned `str` for every header, method, path, query key/value, and cookie:** Ergonomic — **but** dozens of `malloc`/`free` calls per request, high latency & allocator contention, and `str` lacks `Drop`-element arrays (`Header[]` fails!).
+  3. **Custom slab/arena allocator inside `unsafe:`:** Potentially fastest — **but** adds complexity and unsafe surface prematurely before profiling justifies it (violates Principle 6).
+- **Recommendation:** **Option 1 — Pooled/reusable `u8[]` connection buffers + integer `(off, len)` spans** with explicit hard caps (`max_header_bytes`, `max_body_bytes`, `max_headers`). Expose safe helper methods taking `Request` and returning temporary `Slice[u8]` views within the handler call.
+- **Trade-offs:** Slightly less convenient than `req.headers["Host"]` until `str` + `Map` + `Slice` ergonomics mature, **but** dramatically faster, bounded memory, and 100% safe under `arthac 0.2.0`!
+- **Consequences:** Predictable RSS under load, zero per-request GC/fragmentation, easy DoS memory bounding.
+
+---
+
+- **Status:** `RATIFIED / DEFERRED` (2026-12-27) — SQL-first native libraries, deferred until HTTP foundation is verified
+- **Context:** Principle 7 forbids reinventing database engines. Apps will need SQLite (zero-config local/embedded apps) and PostgreSQL (production multi-node apps). `arthac 0.2.0` has no `interface`, no `Map[K, V]`, no `try`, and no `-l` CLI link flags.
+- **Options:**
+  1. **Thin, explicit parameterized-query driver layer (`aurora.data.sqlite` over `libsqlite3`, `aurora.data.pg` over `libpq`) + explicit SQL migrations, zero ORM in M1/M2:** Predictable performance, zero hidden N+1 queries, guaranteed parameterized bindings (SQLi defense), direct use of mature C client libraries.
+  2. **Full ActiveRecord/ORM right away:** Heavy reflection/codegen surface, obscures SQL, blocked by missing `interface`/`Map`/`comptime`/`Drop`-element collections.
+  3. **Custom pure-Artha SQLite/Postgres wire protocol:** Violates Principle 7 and multiplies security/bug surface.
+- **Recommendation:** **Option 1** — SQL-first parameterized API wrapping `libsqlite3` and `libpq` via thin `unsafe:` FFI modules, with optional typed row-mapping codegen later. Keep all DB work `DEFERRED` until after M1.
+- **Trade-offs:** Developers write SQL explicitly in early milestones (many performance-focused teams prefer this!). Higher-level query builder can sit cleanly *on top* later.
+- **Consequences:** Strong SQL-injection immunity by API design; mature ACID engines reused.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — convention-based projects, optional config, lightweight CLI
+- **Context:** Aurora needs zero-config static serving (`aurora dev`), single-command full-stack builds, external C library linking (workaround for missing `arthac -l/-L`), template transpilation, and reproducible builds. `arthac` has no package manager or `artha.toml` yet.
+- **Options:**
+  1. **Minimal declarative `aurora.toml` (only needed when overriding defaults; Model A needs zero config) + thin `aurora` CLI orchestrating `arthac --emit-obj`, C shim compilation, template codegen, asset hashing, and `clang`/`mold` linking:** Self-contained, transparent, zero magic, avoids touching `arthac`.
+  2. **Artha-script build files (`build.artha`):** Flexible — **but** circular bootstrap problem (requires compiling build script before building app) and weaker static tooling.
+  3. **Wait for an official Artha package manager:** Indefinitely blocks Model A/B/C usability.
+- **Recommendation:** **Option 1** — convention-over-configuration (`public/`, `templates/`, `src/main.artha`) with optional `aurora.toml` for overrides (port, host, limits, TLS/proxy hints, C deps, embed flag). Keep `aurora.toml` strictly small and versioned (`schema = 1`).
+- **Trade-offs:** Aurora CLI must be written in either Artha (preferred long-term, Principle 1) or a tiny bootstrap host tool until `arthac` gains filesystem directory traversal, subprocess exec, and file-watch APIs (`inotify`).
+- **Consequences:** Clear, reproducible builds across dev and CI without waiting on an Artha package manager.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — external assets default, optional executable embedding
+- **Context:** Web apps deploy either as a single binary + external static folder, a single self-contained binary with embedded assets, or a container behind a TLS-terminating reverse proxy. `arthac 0.2.0` has no resource embedding (`include_bytes!`).
+- **Options:**
+  1. **Default: Native binary + external `public/` directory (zero-copy `sendfile`/mmap-friendly, easy CDN offload); Optional: Link-time embedded assets (object file generated via `objcopy`/`ld -r -b binary` or generated C `const uint8_t[]` table linked by `clang`/`mold`):** Supports both deployment styles with zero `arthac` changes!
+  2. **Embedded assets mandatory in every binary:** Bloats binaries for media-heavy sites and breaks fast static asset updates/CDN sync.
+  3. **External-only assets:** Prevents single-binary appliance deployments.
+- **Recommendation:** **Option 1** — external `public/` directory by default, opt-in `--embed-assets` flag in `aurora build` via standard ELF `.rodata` asset object linking. Recommend TLS/HTTP2 termination at a battle-tested reverse proxy (`Caddy`/`Nginx`/`Envoy`) for initial production deployments (see [DEPLOYMENT.md](DEPLOYMENT.md)).
+- **Trade-offs:** Embedded assets increase compile/link time and RSS/binary size for large media; `--embed-assets` should warn on large thresholds.
+- **Consequences:** Single-binary distribution works cleanly without compiler hacks; CDN/proxy serving stays first-class.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — strict general-purpose compiler boundary
+- **Context:** Principle 1 keeps Aurora Artha-first; Principle 9 and compiler rules forbid Aurora-specific hacks inside `arthac`.
+- **Options:**
+  1. **Strict external boundary:** `arthac` remains a general-purpose compiler. Aurora calls `arthac` only via documented CLI/ABI interfaces (`--emit-obj`, `--opt=...`, `--verify-ir`, `--timings-json`). Missing compiler features are proposed generically in [COMPILER.md](COMPILER.md) with ecosystem justification.
+  2. **Add Aurora-specific pragmas/built-ins directly into `arthac`:** Shortcuts routes/templates — **but** pollutes the compiler, couples release cycles, and hurts freestanding/non-web Artha users.
+- **Recommendation:** **Option 1** — zero Aurora-specific code in `arthac`.
+- **Trade-offs:** Early milestones live with minor workarounds (Route-ID `match`, external template codegen, `--emit-obj` linking).
+- **Consequences:** Healthy separation of concerns; every compiler improvement (e.g., `FnPtr`, `-l`/`-L`, `Map`, `interface`, build caching, `comptime`) benefits games, CLIs, and systems Artha too.
+
+---
+
+- **Status:** `RATIFIED` (2026-12-27) — reproducible and equivalent benchmark contract
+- **Context:** Principle 9 forbids unverified performance claims. Comparisons across web frameworks are famously easy to skew (HTTP keep-alive vs close, debug vs release, logging on vs off, different JSON escaping, missing timeouts, single-core vs multi-core, unchecked UB parsers).
+- **Options:**
+  1. **Strict apples-to-apples benchmark contract ([BENCHMARKS.md](BENCHMARKS.md)):** Identical HTTP semantics, identical security checks (header limits, path traversal check, HTML escaping, valid JSON), fixed core count & CPU governor pinning, warmup runs, repeated trials, mandatory reporting of throughput, p50/p95/p99 latency, CPU%, peak RSS, error count, cold startup, compile time, and exact toolchain/OS/kernel versions.
+  2. **Ad-hoc single-run `wrk` headline numbers:** Easy to run — **but** statistically noisy, irreproducible, and misleading.
+- **Recommendation:** **Option 1** — automated reproducible harness with checked output parity (SHA-256 / exact status & header checks) and mandatory dual disclosure of configuration and caveats (matching `arthac`'s own ADR-015 honesty standard).
+- **Trade-offs:** More setup effort upfront before publishing numbers.
+- **Consequences:** Credible, falsifiable performance engineering; regressions caught early.
+
+---
+
+## Summary Approval Table
+
+| ADR | Topic | Decision | Status |
+|---|---|---|---|
+| ADR-001 | HTTP parser dep | `libllhttp 9.3.1` (MIT, strict RFC 9112, pull-style `native/aurora_http.c` adapter + fuzzing) | `RATIFIED` |
+| ADR-002 | Concurrency | Single-threaded `epoll` event loop initially; multi-worker after verification | `RATIFIED` |
+| ADR-003 | Routing | Route-ID dispatch (`match(route_id)`) pre-`FnPtr`, API-independent | `RATIFIED` |
+| ADR-004 | Templates | Build-time compiled `.aurora.html` → typed Artha `HtmlWriter` fns with context-aware escaping | `RATIFIED` |
+| ADR-005 | Pure Artha UI | Streaming `HtmlWriter` components (no mandatory VDOM) | `RATIFIED` |
+| ADR-006 | Interactivity | Zero mandatory JS, optional progressive interactivity | `RATIFIED` |
+| ADR-007 | Request memory | Bounded pooled `u8[]` buffers + validated `(off, len)` spans | `RATIFIED` |
+| ADR-008 | Database | SQL-first native libraries (`libsqlite3`/`libpq`), deferred post-M1 | `RATIFIED / DEFERRED` |
+| ADR-009 | Config & build | Convention-based projects, optional `aurora.toml`, lightweight CLI | `RATIFIED` |
+| ADR-010 | Deployment | External `public/` default + optional `--embed-assets` | `RATIFIED` |
+| ADR-011 | Compiler boundary | Strict general-purpose `arthac` boundary, zero web hacks | `RATIFIED` |
+| ADR-012 | Benchmarks | Reproducible and equivalent benchmark configurations | `RATIFIED` |

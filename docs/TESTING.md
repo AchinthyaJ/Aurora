@@ -1,0 +1,41 @@
+# Testing & Verification Strategy (`TESTING.md`)
+
+**Status:** `PROPOSED` (implements Principle 9: no feature may be declared implemented without verification).
+
+## 1. Testing Pyramid
+
+| Layer | Scope | Runs When | Target |
+|---|---|---|---|
+| **1. Unit tests** | Pure Artha logic: router matching, percent-decoding, MIME lookup, HTML/attr/URL escaping, `JsonWriter`/`JsonReader`, header parsing, limit math, path normalization | Every commit | Fast, deterministic, zero network |
+| **2. C FFI sanitizer tests** | HTTP parser adapter, POSIX socket/epoll/`openat` wrappers, future DB/crypto adapters compiled under **ASan + UBSan** | Every commit touching `unsafe:` / C | Zero leaks, zero UB, zero buffer overflows |
+| **3. Integration tests** | Real compiled Aurora binary started on ephemeral loopback port (`127.0.0.1:0`), exercised with real HTTP client (keep-alive, `HEAD`, `404`/`405`, JSON, static files, SSR templates, `SIGTERM` graceful drain) | Every PR / milestone | End-to-end correctness |
+| **4. Security regression suite** | Adversarial vectors: path traversal (`../`, `%2e%2e`, `%252e`, symlinks, `.env`, NUL), smuggling (`CL`+`TE`, duplicate `CL`, obs-fold), slowloris, oversized headers/URL/body, XSS payloads (text/attr/URL/`</script>`), deep JSON bombs, CRLF header injection | Every PR | 100% rejected safely, **0 server crashes (`SIGABRT`/`SIGSEGV`)** |
+| **5. Differential / RFC tests** | HTTP framing & routing edge cases checked against RFC 9112/9110 test vectors; JSON checked against JSONTestSuite (mine-field corpus) | Every parser/router change | Strict spec compliance |
+| **6. Fuzzing** | Coverage-guided fuzzing (libFuzzer / AFL++ on C shim + parser/path/JSON/template entrypoints) | Continuous / pre-release | 1M+ mutated inputs, zero crashes/hangs/leaks |
+| **7. Load & soak tests** | Sustained concurrency sweep (`c = 16..4096`), overload beyond `max_connections` (confirm `503` recovery!), slow-client mix, 10–30 min soak test checking flat RSS & open fds | Milestone gates | Zero unexpected errors, no leaks |
+| **8. Compiler verification** | Compile Aurora & test apps with `arthac --verify-ir` across `--opt=dev`, `lean`, `o2`, and `o3` | Every milestone / `arthac` upgrade | Identical outputs across opt modes |
+
+## 2. Mandatory Crash-Freedom Rule (`panic=abort`)
+
+Because `arthac 0.2.0` uses `panic=abort`, every malformed input test MUST verify that:
+- The server returns an appropriate `4xx` (or closes the socket safely on protocol error).
+- The worker process **PID remains alive** and serves a subsequent valid `/health` request with `200 OK`!
+
+## 3. Initial Milestone (M1) Acceptance Test Matrix
+
+Before Milestone 1 can be marked complete, automated tests must pass for:
+
+- [ ] **Static website (Model A):** `index.html`, CSS, JS, image/font MIME types, `ETag`/`304`, `HEAD` request, `404` on missing file.
+- [ ] **Path traversal defense:** `../`, `..%2f`, `%2e%2e/`, `%252e%252e/`, symlink outside `public/`, `.env` dotfile, NUL byte — all denied (`400`/`403`/`404`).
+- [ ] **Native Artha HTTP API & JSON:** `GET` & `POST`, dynamic route param (`:id`), `405` + `Allow` header, valid escaped JSON response, malformed JSON rejected (`400`).
+- [ ] **Basic SSR templating:** layout + variable interpolation + auto-escaping of `<script>alert(1)</script>`, `"`, `'`, `&`, and explicit raw opt-in.
+- [ ] **Limits & smuggling:** oversized header (`431`), oversized URL (`414`), oversized body (`413`), slow-header timeout, `Content-Length` + `Transfer-Encoding` conflict (`400`), CRLF response-header injection blocked.
+- [ ] **Keep-alive & concurrency:** multiple sequential requests on one socket, `Connection: close`, concurrent clients, overload shedding (`503`) past `max_connections`.
+- [ ] **Graceful shutdown:** in-flight slow response completes after `SIGTERM`, idle keep-alive closes promptly, new connections refused, exit code `0`.
+- [ ] **All optimization modes:** test suite passes under `--opt=dev --verify-ir` and `--opt=o3 --verify-ir`.
+- [ ] **Reproducible M1 benchmarks:** W1–W5, W7–W10 recorded with raw JSONL per [BENCHMARKS.md](BENCHMARKS.md).
+
+## 4. Test Harness Practicality
+
+- Integration, security, and load tests may run via a lightweight Python/Rust test runner talking real TCP/HTTP (testing Aurora from the outside as real browsers and proxies do, including raw malformed byte sequences that high-level HTTP clients refuse to send!).
+- Keep test fixtures isolated in temporary directories with ephemeral ports (`0`) so tests run in parallel without flakiness.

@@ -1,0 +1,14 @@
+# Build artifacts
+build/
+dist/
+*.o
+*.a
+*.so
+*.out
+__pycache__/
+*.pyc
+.pytest_cache/
+*.tmp
+*.log
+benchmarks/results/*.jsonl
+!benchmarks/results/.gitkeep
