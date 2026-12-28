@@ -1,6 +1,6 @@
 # Security Architecture & Threat Model (`SECURITY.md`)
 
-**Status:** `PROPOSED` (security controls are mandatory before any public/production exposure; Principle 5 & Principle 7).
+**Status:** `PARTIAL` (M1 HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers `IMPLEMENTED`; Linux OS isolation adapter in [native/aurora_shield.c](../native/aurora_shield.c) and manifest-aware `aurora audit` in [SHIELD.md](SHIELD.md); auth/sessions/CSRF middleware `DEFERRED` post-M1).
 
 ## 1. Threat Model
 

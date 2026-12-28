@@ -1,0 +1,44 @@
+schema = 1
+
+[types.Task]
+description = "Public task summary safe for web and desktop clients"
+fields.id = { type = "i64", required = true, minimum = 1 }
+fields.title = { type = "str", required = true, min_len = 1, max_len = 140 }
+fields.done = { type = "bool", required = true }
+fields.note = { type = "Option[str]", required = false, max_len = 500 }
+
+[types.CreateTaskInput]
+description = "Validated input payload for creating a task"
+fields.title = { type = "str", required = true, min_len = 1, max_len = 140 }
+fields.note = { type = "Option[str]", required = false, max_len = 500 }
+
+[types.HealthStatus]
+description = "Public health check response"
+fields.status = { type = "str", required = true, min_len = 1, max_len = 16 }
+fields.framework = { type = "str", required = true, min_len = 1, max_len = 32 }
+
+[endpoints.health]
+method = "GET"
+path = "/api/health"
+response = "HealthStatus"
+description = "Service liveness check"
+
+[endpoints.list_tasks]
+method = "GET"
+path = "/api/tasks"
+response = "Task[]"
+description = "List public tasks"
+
+[endpoints.get_task]
+method = "GET"
+path = "/api/tasks/:id"
+params.id = "i64"
+response = "Task"
+description = "Fetch a single task by ID"
+
+[endpoints.create_task]
+method = "POST"
+path = "/api/tasks"
+request = "CreateTaskInput"
+response = "Task"
+description = "Create a new validated task"

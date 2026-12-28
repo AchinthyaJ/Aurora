@@ -72,6 +72,12 @@ int32_t aurora_eq_ascii_ci(const uint8_t *a, const uint8_t *b, uint64_t n);
 int32_t aurora_write_stderr(const uint8_t *buf, uint64_t len);
 int32_t aurora_getenv_bytes(const char *name, uint8_t *out, uint64_t cap);
 
+/* OS CSPRNG bytes via getrandom(2). Returns 0 on success, negative errno on error. */
+int32_t aurora_csprng_bytes(uint8_t *out, uint64_t len);
+
+/* Constant-time byte slice equality (returns 1 if equal, 0 otherwise). */
+int32_t aurora_ct_eq(const uint8_t *a, const uint8_t *b, uint64_t len);
+
 #ifdef __cplusplus
 }
 #endif

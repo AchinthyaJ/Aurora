@@ -1,6 +1,6 @@
 # Performance Philosophy & Optimization Principles (`PERFORMANCE.md`)
 
-**Status:** `PROPOSED` (zero performance numbers claimed until measured under [BENCHMARKS.md](BENCHMARKS.md)).
+**Status:** `PARTIAL` (M1 baseline recorded in [BENCHMARKS.md](BENCHMARKS.md); AOT build-time optimization pipeline specified in [AOT.md](AOT.md); Live payload budget tracked in [LIVE.md](LIVE.md)).
 
 ## 1. Core Philosophy
 

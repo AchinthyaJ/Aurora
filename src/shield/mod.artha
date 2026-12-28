@@ -1,0 +1,54 @@
+// aurora.shield — Fail-closed Artha boundary over audited native/aurora_shield.c.
+
+import aurora.security (ByteBuf)
+
+#[repr(C)]
+pub struct ShieldCaps:
+    pub i32 landlock_abi
+    pub u8 has_openat2
+    pub u8 has_seccomp
+    pub u8 has_no_new_privs
+    pub u8 has_net_landlock
+
+#[repr(C)]
+pub struct ShieldLimits:
+    pub u64 max_request_bytes
+    pub u64 max_memory_bytes
+    pub u32 max_connections
+    pub u32 max_open_files
+    pub u32 request_timeout_ms
+    pub u32 _pad
+
+extern "C":
+    fn i32 aurora_shield_probe(*mut ShieldCaps out_caps)
+    fn i32 aurora_shield_scrub_env(*const *const u8 allowlist, usize allow_count)
+    fn i32 aurora_shield_enforce_worker(*const ShieldLimits limits, *const *const u8 ro_paths, usize ro_count, *const *const u8 rw_paths, usize rw_count, i32 deny_process, i32 strict)
+
+pub fn ShieldCaps shield_probe():
+    ShieldCaps caps = ShieldCaps(landlock_abi: 0, has_openat2: 0u8, has_seccomp: 0u8, has_no_new_privs: 0u8, has_net_landlock: 0u8)
+    unsafe:
+        aurora_shield_probe(addr_of_mut(caps))
+    return caps
+
+pub fn i32 shield_enforce_ro_worker(str ro_dir, u64 max_req_bytes, u32 max_conns, u32 max_open_files, u32 timeout_ms, bool deny_process, bool strict):
+    ByteBuf dir_c = ByteBuf.new()
+    dir_c.push_str(ro_dir)
+    dir_c.push(0u8)
+    ShieldLimits lim = ShieldLimits(
+        max_request_bytes: max_req_bytes,
+        max_memory_bytes: 0u64,
+        max_connections: max_conns,
+        max_open_files: max_open_files,
+        request_timeout_ms: timeout_ms,
+        _pad: 0u32
+    )
+    i32 deny_flag = 0
+    if(deny_process):
+        deny_flag = 1
+    i32 strict_flag = 0
+    if(strict):
+        strict_flag = 1
+    *const u8 ro_ptr = dir_c.as_ptr()
+    unsafe:
+        return aurora_shield_enforce_worker(addr_of(lim), addr_of(ro_ptr), 1usize, 0 as *const *const u8, 0usize, deny_flag, strict_flag)
+    return -1

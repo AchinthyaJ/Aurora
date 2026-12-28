@@ -1,7 +1,7 @@
 # Aurora Architecture (`ARCHITECTURE.md`)
 
-**Status:** `PROPOSED` (pending approval of ADRs in [DECISIONS.md](DECISIONS.md)).
-**Scope:** Unified architecture covering Models A (Static), B (Full-Stack), and C (Pure Artha).
+**Status:** `PARTIAL` (M1 HTTP/routing/assets/UI/security/JSON core `IMPLEMENTED`; flagship layers specified in [AOT.md](AOT.md), [CONTRACTS.md](CONTRACTS.md), [SHIELD.md](SHIELD.md), [LIVE.md](LIVE.md), and [FUSION.md](FUSION.md)).
+**Scope:** Unified architecture covering Models A (Static), B (Full-Stack), C (Pure Artha), and optional Fusion desktop (`ADR-017` `UNRESOLVED`).
 
 ## 1. High-Level Overview
 

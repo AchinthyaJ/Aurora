@@ -5,9 +5,9 @@
 
 ## 1. Phase Gate & Scope Discipline
 
-- **Current phase:** Milestone 1A–1F foundation implementation (ratified by project owner 2026-12-27; see [docs/DECISIONS.md](docs/DECISIONS.md)). Do **not** modify `arthac` without separate approval.
+- **Current phase:** Milestone 1A–1F foundation + Flagship Features `ADR-013`–`ADR-017` (ratified 2026-12-28; see [docs/DECISIONS.md](docs/DECISIONS.md)). Do **not** modify `arthac` without separate approval.
 - Never silently ratify an `UNRESOLVED` or `PROPOSED` ADR. Record owner decisions explicitly before building on them.
-- Keep Aurora strictly independent of ArthaGFX. Browsers render web UI; Aurora must not import, wrap, or depend on graphics libraries.
+- Keep Aurora strictly independent of ArthaGFX. Under `ADR-017` (ratified 2026-12-28), GTK (`gtk+-3.0`) and WebKitGTK (`webkit2gtk-4.1`) are permitted **exclusively** for the optional Linux desktop target (`--desktop`). Aurora Web (`--web`) must contain zero GTK, WebKit, or ArthaGFX linkage.
 
 ## 2. Artha Accuracy Rules (Zero Hallucinated Syntax)
 

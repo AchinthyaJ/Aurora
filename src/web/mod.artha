@@ -1105,6 +1105,14 @@ impl WebServer:
             ConnSlot c = *(self.slots.add(slot as usize))
             out.push_raw(c.path_buf.ptr as *const u8, c.path_buf.len)
 
+    pub fn bool current_req_header(self, int slot, str name, inout ByteBuf out):
+        out.clear()
+        if(slot < 0 or slot >= self.slot_count):
+            return false
+        unsafe:
+            ConnSlot c = *(self.slots.add(slot as usize))
+            return self.find_header_in_parser(c.parser, name, out)
+
     fn ConnSlot get_slot(self, int idx):
         unsafe:
             return *(self.slots.add(idx as usize))

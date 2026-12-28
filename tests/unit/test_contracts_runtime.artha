@@ -1,0 +1,88 @@
+// Compiled unit test for generated Aurora Contracts runtime validators (contracts_gen.artha).
+// Proves generated validators reject malformed, oversized, missing-required, duplicate-key,
+// unknown-extra-field, invalid-UTF-8, and wrong-type JSON inputs cleanly without aborting.
+
+import aurora.security (ByteBuf)
+import aurora.data (JsonWriter)
+import contracts_gen (validate_json_createtaskinput, validate_json_healthstatus, write_json_healthstatus)
+
+fn int fail(str msg):
+    output("FAIL: {msg}")
+    return 1
+
+fn set_str(inout ByteBuf b, str s):
+    b.clear()
+    b.push_str(s)
+
+fn int main():
+    ByteBuf b = ByteBuf.new()
+
+    // Happy paths
+    set_str(b, "\x7b\"title\":\"Ship Aurora\"\x7d")
+    if(not validate_json_createtaskinput(b, 1024usize)):
+        return fail("valid minimal CreateTaskInput")
+    set_str(b, "\x7b\"title\":\"Ship\", \"note\":\"v1\"\x7d")
+    if(not validate_json_createtaskinput(b, 1024usize)):
+        return fail("valid CreateTaskInput with note")
+    set_str(b, "\x7b\"title\":\"Ship\", \"note\":null\x7d")
+    if(not validate_json_createtaskinput(b, 1024usize)):
+        return fail("valid CreateTaskInput with null optional note")
+    set_str(b, "\x7b\"status\":\"ok\",\"framework\":\"aurora\"\x7d")
+    if(not validate_json_healthstatus(b, 1024usize)):
+        return fail("valid HealthStatus")
+
+    // Adversarial paths (MUST ALL return false without aborting!)
+    set_str(b, "")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("empty body")
+    set_str(b, "[]")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("array instead of object")
+    set_str(b, "\x7b\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("missing required title")
+    set_str(b, "\x7b\"title\":\"\"\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("empty title violates min_len=1")
+    set_str(b, "\x7b\"title\":123\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("wrong type for title")
+    set_str(b, "\x7b\"title\":\"ok\",\"extra\":1\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("unknown extra field not rejected")
+    set_str(b, "\x7b\"title\":\"a\",\"title\":\"b\"\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("duplicate field not rejected")
+    set_str(b, "\x7b\"title\":\"ok\"\x7d trailing")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("trailing garbage not rejected")
+    set_str(b, "\x7b\"title\":\"ok\"\x7d")
+    if(validate_json_createtaskinput(b, 5usize)):
+        return fail("oversized body not rejected")
+    set_str(b, "\x7b\"title\":\"unclosed")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("unclosed string not rejected")
+
+    // Invalid UTF-8 bytes
+    b.clear()
+    b.push_str("\x7b\"title\":\"")
+    b.push(255u8)
+    b.push_str("\"\x7d")
+    if(validate_json_createtaskinput(b, 1024usize)):
+        return fail("invalid utf8 not rejected")
+
+    // Serializer round-trip validates against its own validator!
+    JsonWriter jw = JsonWriter.new()
+    ByteBuf out = ByteBuf.new()
+    ByteBuf fw = ByteBuf.new()
+    ByteBuf st = ByteBuf.new()
+    set_str(fw, "aurora")
+    set_str(st, "ok")
+    write_json_healthstatus(jw, out, fw, st)
+    if(not jw.finish_ok(out)):
+        return fail("write_json_healthstatus failed")
+    if(not validate_json_healthstatus(out, 1024usize)):
+        return fail("serialized HealthStatus failed own validator")
+
+    output("[ok] generated Aurora Contracts runtime validators passed happy + adversarial tests")
+    return 0

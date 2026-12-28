@@ -382,7 +382,7 @@ def compile_native_objs(build_dir: Path, profile: str, sanitize: bool) -> list[P
                   "-std=c11", "-D_GNU_SOURCE", "-fstack-protector-strong"] + ll_cf
 
     objs: list[Path] = []
-    for name in ("aurora_sys", "aurora_http"):
+    for name in ("aurora_sys", "aurora_http", "aurora_shield"):
         src = NATIVE_DIR / f"{name}.c"
         hdr = NATIVE_DIR / f"{name}.h"
         obj = build_dir / f"{name}.o"
@@ -451,6 +451,30 @@ def build_artha_binary(
         count = compile_templates_dir(templates_dir, tpl_out)
         if count:
             print(f"[aurora] compiled {count} template(s) -> {tpl_out}")
+
+    # Stage generated Contracts & Live Artha modules when present alongside project.
+    project_root = entry.resolve().parents[1] if entry.resolve().parent.name == "src" else entry.resolve().parent
+    cdir = project_root / "contracts"
+    if cdir.is_dir() and list(cdir.glob("*.contracts.toml")):
+        from contracts import load_contracts, generate_artha_contracts
+        cset, cdiags = load_contracts(cdir)
+        if cdiags:
+            for d in cdiags:
+                print(d.format(), file=sys.stderr)
+            raise SystemExit(f"error: {len(cdiags)} contract error(s); build aborted")
+        (stage_dir / "contracts_gen.artha").write_text(generate_artha_contracts(cset), encoding="utf-8")
+    manifest_path = project_root / "aurora.toml"
+    if manifest_path.is_file():
+        from manifest import load_manifest
+        from live import load_live_spec, generate_artha_live_dispatch
+        mf = load_manifest(project_root)
+        if "live" in mf.raw:
+            lspec, lerrs = load_live_spec(mf.raw)
+            if lerrs:
+                for e in lerrs:
+                    print(f"[aurora:live] error: {e}", file=sys.stderr)
+                raise SystemExit(f"error: {len(lerrs)} live contract error(s); build aborted")
+            (stage_dir / "live_gen.artha").write_text(generate_artha_live_dispatch(lspec), encoding="utf-8")
 
     staged_entry = stage_dir / entry.name
     obj_out = stage_dir / f"{entry.stem}.o"
@@ -527,6 +551,32 @@ def print_aot_report(entry_dir: Path, templates_compiled: int, public_dir: Path,
     print(f"[aurora:aot] assets: {asset_count} file(s), {asset_bytes} bytes")
 
 
+def build_desktop_launcher(web_bin: Path, profile: str) -> Path:
+    """Builds the opt-in Linux WebKit2GTK 4.1 desktop shell (ADR-017).
+    Never called for --web builds; zero GTK/WebKit linkage touches web_bin."""
+    out_bin = web_bin.parent / f"{web_bin.name}-desktop"
+    cf = subprocess.run(["pkg-config", "--cflags", "webkit2gtk-4.1", "gtk+-3.0"], capture_output=True, text=True, check=False)
+    lf = subprocess.run(["pkg-config", "--libs", "webkit2gtk-4.1", "gtk+-3.0"], capture_output=True, text=True, check=False)
+    if lf.returncode != 0:
+        raise SystemExit("error: webkit2gtk-4.1 / gtk+-3.0 not found via pkg-config")
+    opt = "-O2" if profile == "release" else "-O1 -g"
+    cmd = (
+        ["clang"] + opt.split()
+        + ["-Wall", "-Wextra", "-Werror", "-std=c11", "-D_GNU_SOURCE",
+           "-DAURORA_FUSION_ENABLE_WEBKIT", f"-I{NATIVE_DIR}"]
+        + cf.stdout.split()
+        + [str(NATIVE_DIR / "aurora_fusion.c"), str(NATIVE_DIR / "aurora_fusion_launcher.c")]
+        + find_linker_flag()
+        + lf.stdout.split()
+        + ["-o", str(out_bin)]
+    )
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        raise SystemExit(f"error: desktop launcher build failed for {out_bin}")
+    print(f"[aurora:fusion] built desktop launcher {out_bin}")
+    return out_bin
+
+
 def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tuple[Path, Path]:
     project_dir = project_dir.resolve()
     if not project_dir.is_dir():
@@ -586,7 +636,25 @@ def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tu
         assets_public = bin_path.parent / f"{bin_path.name}-assets" / "public"
         if assets_public.exists():
             shutil.rmtree(assets_public)
-        shutil.copytree(public_dir, assets_public)
+        aot_dir = REPO_ROOT / "build" / tag / "aot" / project_dir.name
+        m_file = project_dir / "aurora.toml"
+        has_live = False
+        if m_file.is_file():
+            from manifest import load_manifest
+            mf = load_manifest(project_dir)
+            aot_dir = REPO_ROOT / "build" / tag / "aot" / mf.name
+            has_live = "live" in mf.raw
+        aot_public = aot_dir / "public"
+        src_public = aot_public if aot_public.is_dir() else public_dir
+        shutil.copytree(src_public, assets_public)
+        if has_live:
+            live_js = REPO_ROOT / "src" / "live" / "aurora-live.js"
+            if live_js.is_file():
+                shutil.copyfile(live_js, assets_public / "aurora-live.js")
+        static_pages = aot_dir / "static_pages"
+        if static_pages.is_dir():
+            for sp in sorted(static_pages.glob("*.html")):
+                shutil.copyfile(sp, assets_public / sp.name)
 
     return bin_path, public_dir
 
@@ -759,42 +827,223 @@ _AUDIT_CHECKS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
-def audit_project(project_dir: Path, profile: str) -> int:
+def audit_project(project_dir: Path, profile: str, as_json: bool = False) -> int:
+    import json as _json
+    from manifest import ManifestError, load_manifest
+    from contracts import load_contracts, validate_templates_against_contracts
+    from aot import AotError, classify_template
+    from live import load_live_spec
+
     project_dir = project_dir.resolve()
+    findings: list[dict[str, str]] = []
+    warnings: list[str] = []
+
+    def add(severity: str, category: str, message: str) -> None:
+        findings.append({"severity": severity, "category": category, "message": message})
+
+    manifest = None
+    try:
+        manifest = load_manifest(project_dir)
+    except ManifestError as exc:
+        add("high", "manifest", str(exc))
+
     entry_dir = project_dir / "src"
-    if not entry_dir.is_dir():
-        print(f"[aurora:audit] {project_dir} has no src/ (Model A static site): nothing to audit")
-        return 0
+    if entry_dir.is_dir():
+        sets_dev_mode_false = False
+        for af in sorted(entry_dir.glob("*.artha")):
+            text = af.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if re.search(r"\.dev_mode\s*=\s*false\b", line):
+                    sets_dev_mode_false = True
+                for pattern, message in _AUDIT_CHECKS:
+                    if pattern.search(line):
+                        add("medium", "web_config", f"{af.relative_to(project_dir)}:{lineno}: {message}")
+        if profile == "release" and not sets_dev_mode_false:
+            add(
+                "high",
+                "web_config",
+                "no `cfg.dev_mode = false` found for a --profile=release build: "
+                "WebConfig's default dev_mode is true, which weakens static-asset Cache-Control headers in production",
+            )
+    else:
+        warnings.append(f"{project_dir} has no src/ (Model A static site): skipping Artha source checks")
 
-    findings: list[str] = []
-    sets_dev_mode_false = False
-    for af in sorted(entry_dir.glob("*.artha")):
-        text = af.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if re.search(r"\.dev_mode\s*=\s*false\b", line):
-                sets_dev_mode_false = True
-            for pattern, message in _AUDIT_CHECKS:
-                if pattern.search(line):
-                    findings.append(f"{af.relative_to(project_dir)}:{lineno}: {message}")
+    if manifest and manifest.source_path:
+        # Shield [permissions] and [limits] checks
+        if manifest.permissions.process:
+            add("medium", "shield.permissions", "permissions.process = true enables subprocess spawning (execve/fork seccomp block disabled)")
+        for rw in manifest.permissions.filesystem_write:
+            norm_rw = rw.rstrip("/")
+            for ro in manifest.permissions.filesystem_read:
+                if norm_rw == ro.rstrip("/"):
+                    add("high", "shield.permissions", f"directory '{rw}' appears in both filesystem_read and filesystem_write; avoid writable static asset roots")
+            if norm_rw in (".", "/", "./public", "public"):
+                add("high", "shield.permissions", f"overly broad or public filesystem_write path '{rw}'")
+        for net_entry in manifest.permissions.network:
+            if "*" in net_entry:
+                add("high", "shield.permissions", f"wildcard network permission '{net_entry}' is overly broad")
+            else:
+                warnings.append(
+                    f"network rule '{net_entry}': Linux Landlock ABI v4 enforces TCP ports only, NOT DNS hostnames (egress proxy required for hostname enforcement)"
+                )
+        if manifest.limits.request_size_bytes > 50 * 1024 * 1024:
+            add("medium", "shield.limits", f"large limits.request_size ({manifest.limits.request_size_bytes} bytes) increases DoS memory risk")
+        if manifest.limits.connections > 16384:
+            add("medium", "shield.limits", f"very high limits.connections ({manifest.limits.connections}); verify OS ulimit -n and memory budget")
 
-    if profile == "release" and not sets_dev_mode_false:
-        findings.append(
-            "no `cfg.dev_mode = false` found for a --profile=release build: "
-            "WebConfig's default dev_mode is true, which weakens static-asset Cache-Control headers in production"
-        )
+        # Contracts check (includes secret/private DTO exposure check)
+        cdir = project_dir / manifest.contracts_dir
+        if cdir.is_dir():
+            cset, cdiags = load_contracts(cdir)
+            cdiags.extend(validate_templates_against_contracts(project_dir / manifest.templates_dir, cset))
+            for d in cdiags:
+                add("high", "contracts", d.format().replace("\n", " "))
+
+        # AOT staticness safety check
+        tdir = project_dir / manifest.templates_dir
+        if tdir.is_dir():
+            explicit_static = set(manifest.aot.static_pages)
+            for tf in sorted(tdir.glob("*.aurora.html")):
+                if tf.name.startswith("layout"):
+                    continue
+                try:
+                    classify_template(tf, explicit_static)
+                except AotError as exc:
+                    add("high", "aot", str(exc))
+
+        # Live action CSRF & state ownership checks
+        if "live" in manifest.raw:
+            _, live_errs = load_live_spec(manifest.raw)
+            for err in live_errs:
+                add("high", "live", err)
+
+    # Fusion desktop security checks
+    if manifest and "fusion" in manifest.raw:
+        for orig in manifest.fusion.allowed_origins:
+            if "*" in orig or orig.startswith(("javascript:", "data:", "file:")):
+                add("high", "fusion", f"unsafe fusion.allowed_origins entry '{orig}'")
+        for cap in manifest.fusion.capabilities:
+            low = cap.lower()
+            if "*" in cap or low.startswith(("shell", "exec", "system", "eval", "process.")):
+                add("high", "fusion", f"forbidden fusion capability '{cap}'")
+
+    coverage = [
+        "literal WebConfig assignments in src/*.artha",
+        "aurora.toml [permissions], [limits], [aot], [live], [fusion] policy rules",
+        "Aurora Contracts DTO secret-field leakage & template field validation",
+        "AOT @static safety against private/request-dependent templates",
+    ]
+    not_covered = [
+        "live host kernel Landlock/seccomp enforcement status (run native shield probe at runtime)",
+        "native dependency CVE vulnerability database lookup (no offline CVE feed bundled)",
+        "non-literal/dynamic Artha config, arbitrary C FFI code, and business-logic authz flaws",
+        "independent human security review (required before production-ready status)",
+    ]
+
+    if as_json:
+        print(_json.dumps({
+            "project": str(project_dir),
+            "profile": profile,
+            "findings": findings,
+            "warnings": warnings,
+            "coverage": coverage,
+            "not_covered": not_covered,
+            "certified_secure": False,
+        }, indent=2, sort_keys=True))
+        return 1 if findings else 0
 
     print(f"[aurora:audit] {project_dir} ({profile})")
     if not findings:
-        print("[aurora:audit] no issues found by this audit's checks")
+        print("[aurora:audit] no issues found by this audit's checks (NOT a security certification)")
     else:
         for f in findings:
-            print(f"[aurora:audit] finding: {f}")
-    print(f"[aurora:audit] {len(findings)} finding(s). Coverage: literal WebConfig assignments in src/*.artha only.")
-    print("[aurora:audit] NOT covered: OS-level sandboxing, native dependency CVEs, non-literal/dynamic config, request-handler logic.")
+            print(f"[aurora:audit] [{f['severity'].upper()}] [{f['category']}] {f['message']}")
+    for w in warnings:
+        print(f"[aurora:audit] [NOTE] {w}")
+    print(f"[aurora:audit] {len(findings)} finding(s), {len(warnings)} note(s).")
+    print("[aurora:audit] Covered: " + "; ".join(coverage) + ".")
+    print("[aurora:audit] NOT covered: " + "; ".join(not_covered) + ".")
     return 1 if findings else 0
 
 
+def cmd_contracts(args: argparse.Namespace) -> int:
+    from manifest import load_manifest
+    from contracts import load_contracts, validate_templates_against_contracts, write_generated_contracts
+
+    project_dir = args.project.resolve()
+    manifest = load_manifest(project_dir)
+    cset, diags = load_contracts(project_dir / manifest.contracts_dir)
+    diags.extend(validate_templates_against_contracts(project_dir / manifest.templates_dir, cset))
+    if diags:
+        for d in diags:
+            print(d.format(), file=sys.stderr)
+            print("---", file=sys.stderr)
+        print(f"[aurora:contracts] {len(diags)} error(s)", file=sys.stderr)
+        return 1
+    print(f"[aurora:contracts] OK: {len(cset.types)} type(s), {len(cset.endpoints)} endpoint(s), sha256={cset.digest()[:16]}")
+    if args.action == "generate":
+        out_dir = args.out.resolve() if args.out else (REPO_ROOT / "build" / "contracts" / manifest.name)
+        written = write_generated_contracts(cset, out_dir, title=manifest.name)
+        for p in written:
+            print(f"[aurora:contracts] generated {p}")
+    return 0
+
+
+def cmd_aot(args: argparse.Namespace) -> int:
+    from manifest import load_manifest
+    from aot import AotError, run_aot_analysis
+
+    project_dir = args.project.resolve()
+    manifest = load_manifest(project_dir)
+    out_dir = args.out.resolve() if args.out else (REPO_ROOT / "build" / "aot" / manifest.name)
+    cache_dir = project_dir / manifest.aot.cache_dir
+    t0 = time.monotonic()
+    try:
+        report = run_aot_analysis(
+            project_dir=project_dir,
+            out_dir=out_dir,
+            cache_dir=cache_dir,
+            minify=not args.no_minify and manifest.aot.minify_assets,
+            embed_assets=args.embed_assets or manifest.aot.embed_assets,
+            embed_warn_bytes=manifest.aot.embed_warn_bytes,
+            explicit_static=set(manifest.aot.static_pages),
+            templates_dir_name=manifest.templates_dir,
+            public_dir_name=manifest.public_dir,
+        )
+    except AotError as exc:
+        print(f"[aurora:aot] error: {exc}", file=sys.stderr)
+        return 1
+    report.build_duration_ms = int((time.monotonic() - t0) * 1000)
+    print(report.format_text())
+    return 0
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    from manifest import load_manifest
+    from live import generate_artha_live_dispatch, load_live_spec
+
+    project_dir = args.project.resolve()
+    manifest = load_manifest(project_dir)
+    spec, errs = load_live_spec(manifest.raw)
+    if errs:
+        for e in errs:
+            print(f"[aurora:live] error: {e}", file=sys.stderr)
+        return 1
+    js_path = REPO_ROOT / "src" / "live" / "aurora-live.js"
+    js_size = js_path.stat().st_size if js_path.is_file() else 0
+    print(f"[aurora:live] OK: {len(spec.actions)} action(s), {len(spec.state_fields)} state field(s), runtime={js_size} bytes raw")
+    if args.action == "generate":
+        out_file = args.out.resolve() if args.out else (REPO_ROOT / "build" / "live" / manifest.name / "live_gen.artha")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(generate_artha_live_dispatch(spec), encoding="utf-8")
+        print(f"[aurora:live] generated {out_file}")
+    return 0
+
+
 def main() -> int:
+    cli_dir = str(Path(__file__).resolve().parent)
+    if cli_dir not in sys.path:
+        sys.path.insert(0, cli_dir)
     parser = argparse.ArgumentParser(prog="aurora")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -802,6 +1051,11 @@ def main() -> int:
     p_build.add_argument("project", type=Path)
     p_build.add_argument("--profile", choices=["dev", "release"], default="dev")
     p_build.add_argument("--sanitize", action="store_true")
+    p_build.add_argument("--web", action="store_true", help="Build web HTTP server target (default)")
+    p_build.add_argument("--desktop", action="store_true", help="Build Linux WebKit2GTK 4.1 desktop target (ADR-017 UNRESOLVED)")
+    p_build.add_argument("--embed-assets", action="store_true", help="Generate deterministic C .rodata asset table")
+    p_build.add_argument("--aot-report", type=Path, default=None, help="Write JSON AOT report path")
+    p_build.add_argument("--no-aot", action="store_true", help="Skip AOT optimization pass")
 
     p_bf = sub.add_parser("build-file")
     p_bf.add_argument("file", type=Path)
@@ -818,6 +1072,8 @@ def main() -> int:
     p_dev = sub.add_parser("dev")
     p_dev.add_argument("project", type=Path)
     p_dev.add_argument("--port", type=int, default=8080)
+    p_dev.add_argument("--web", action="store_true")
+    p_dev.add_argument("--desktop", action="store_true")
 
     p_new = sub.add_parser("new")
     p_new.add_argument("target", type=Path)
@@ -830,12 +1086,54 @@ def main() -> int:
     p_audit = sub.add_parser("audit")
     p_audit.add_argument("project", type=Path)
     p_audit.add_argument("--profile", choices=["dev", "release"], default="release")
+    p_audit.add_argument("--json", action="store_true")
+
+    p_contracts = sub.add_parser("contracts")
+    p_contracts.add_argument("action", choices=["check", "generate"])
+    p_contracts.add_argument("project", type=Path)
+    p_contracts.add_argument("--out", type=Path, default=None)
+
+    p_aot = sub.add_parser("aot")
+    p_aot.add_argument("project", type=Path)
+    p_aot.add_argument("--out", type=Path, default=None)
+    p_aot.add_argument("--embed-assets", action="store_true")
+    p_aot.add_argument("--no-minify", action="store_true")
+
+    p_live = sub.add_parser("live")
+    p_live.add_argument("action", choices=["check", "generate"])
+    p_live.add_argument("project", type=Path)
+    p_live.add_argument("--out", type=Path, default=None)
 
     sub.add_parser("test")
 
     args = parser.parse_args()
     if args.cmd == "build":
-        build_project(args.project, args.profile, args.sanitize)
+        if args.desktop:
+            print("[aurora:fusion] building optional Linux WebKit2GTK 4.1 desktop target (ADR-017)")
+        if not args.no_aot:
+            from manifest import load_manifest
+            from aot import run_aot_analysis
+            m = load_manifest(args.project.resolve())
+            aot_out = REPO_ROOT / "build" / ("san" if args.sanitize else args.profile) / "aot" / m.name
+            report = run_aot_analysis(
+                project_dir=args.project.resolve(),
+                out_dir=aot_out,
+                cache_dir=args.project.resolve() / m.aot.cache_dir,
+                minify=m.aot.minify_assets,
+                embed_assets=args.embed_assets or m.aot.embed_assets,
+                embed_warn_bytes=m.aot.embed_warn_bytes,
+                explicit_static=set(m.aot.static_pages),
+                templates_dir_name=m.templates_dir,
+                public_dir_name=m.public_dir,
+            )
+            if args.aot_report:
+                import json as _json
+                args.aot_report.parent.mkdir(parents=True, exist_ok=True)
+                args.aot_report.write_text(_json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(report.format_text())
+        web_bin, _ = build_project(args.project, args.profile, args.sanitize)
+        if args.desktop:
+            build_desktop_launcher(web_bin, args.profile)
         return 0
     if args.cmd == "build-file":
         profile = "release" if args.opt in ("o2", "o3") else "dev"
@@ -843,7 +1141,13 @@ def main() -> int:
                            verify_ir=args.verify_ir, sanitize=args.sanitize)
         return 0
     if args.cmd == "audit":
-        return audit_project(args.project, args.profile)
+        return audit_project(args.project, args.profile, as_json=args.json)
+    if args.cmd == "contracts":
+        return cmd_contracts(args)
+    if args.cmd == "aot":
+        return cmd_aot(args)
+    if args.cmd == "live":
+        return cmd_live(args)
     if args.cmd == "run":
         bin_path, pub_dir = build_project(args.project, args.profile)
         env = os.environ.copy()

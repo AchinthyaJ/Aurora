@@ -8,6 +8,7 @@ dist/
 __pycache__/
 *.pyc
 .pytest_cache/
+.aurora-cache/
 *.tmp
 *.log
 benchmarks/results/*.jsonl

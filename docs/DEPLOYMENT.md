@@ -1,6 +1,6 @@
 # Packaging & Deployment Architecture (`DEPLOYMENT.md`)
 
-**Status:** `PROPOSED` (pending approval of `ADR-009`, `ADR-010`).
+**Status:** `PARTIAL` (external `public/` default `IMPLEMENTED`; deterministic C `.rodata` `--embed-assets` generator added via [AOT.md](AOT.md); Linux `--desktop` WebKit2GTK 4.1 target `PROPOSED` under `ADR-017` in [FUSION.md](FUSION.md)).
 
 ## 1. Deployment Artifacts
 

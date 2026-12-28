@@ -1,0 +1,18 @@
+schema = 1
+
+[types.UserPreferences]
+description = "Safe persisted desktop showcase preferences (zero secrets)"
+fields.profileName = { type = "str", required = true, min_len = 1, max_len = 28 }
+fields.selectedInstance = { type = "str", required = true, min_len = 1, max_len = 48 }
+fields.accent = { type = "str", required = true, min_len = 3, max_len = 20 }
+fields.vignette = { type = "str", required = true, min_len = 3, max_len = 16 }
+fields.greetingMode = { type = "str", required = true, min_len = 3, max_len = 16 }
+fields.reduceMotion = { type = "bool", required = true }
+
+[types.DemoInstance]
+description = "Harmless showcase instance entry (no launching or external execution)"
+fields.id = { type = "str", required = true, min_len = 1, max_len = 40 }
+fields.name = { type = "str", required = true, min_len = 1, max_len = 48 }
+fields.edition = { type = "str", required = true, min_len = 1, max_len = 32 }
+fields.version = { type = "str", required = true, min_len = 1, max_len = 24 }
+fields.summary = { type = "str", required = true, min_len = 1, max_len = 240 }

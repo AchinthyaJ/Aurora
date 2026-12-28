@@ -61,3 +61,12 @@ No Aurora-specific hacks are proposed for `arthac`. Previously tracked proposals
 | **C-15** | Parse `match(...)` as an RHS expression (HIR/AIR already supports value-producing `match`) | `PROPOSED` |
 | **C-16** | Non-blocking socket/epoll & `openat`/`O_NOFOLLOW`/`fstat`/`sendfile` stdlib primitives | `PROPOSED` |
 | **C-17** | Bulk `fread` copy in `stdlib/artha/fs.artha` (replace byte-by-byte loop) | `PROPOSED` |
+| **C-18** | General-purpose type/struct/enum metadata export (`arthac --emit-schema --format=json`) for tooling, docs, serialization, and contract verification | `PROPOSED` |
+| **C-19** | Pure, bounded `comptime` evaluation + `include_bytes` static resource embedding for build-time codegen without external wrappers | `PROPOSED` |
+
+## 5. Sandbox Audit Note (`2026-12-28`)
+
+During the flagship architecture & implementation pass, `/home/achinthyaj/.local/bin/arthac` resolved to a symlink targeting `../torsu/target/release/arthac`, which was **not mounted inside the execution sandbox**. Consequently:
+- Prebuilt Artha binaries (`build/unit/test_aurora_core_{dev,o3}`, `build/san/test_aurora_core_san`, `build/dev/*`, `build/release/*`) executed and passed all unit, sanitizer, and end-to-end integration tests.
+- Native C11 adapters (`native/aurora_http.c`, `native/aurora_sys.c`, `native/aurora_shield.c`, `native/aurora_fusion.c`) compiled with `clang -Wall -Wextra -Werror` and passed ASan/UBSan test suites directly.
+- Newly added `.artha` files or edits require re-running `make test` with `arthac` accessible on the host before marking Artha-side compilation `IMPLEMENTED`.

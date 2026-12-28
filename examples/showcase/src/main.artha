@@ -1,0 +1,516 @@
+// Aurora Flagship Showcase — unified web & desktop reference app.
+// Integrates ALL 5 approved flagship features end-to-end:
+//   1. Aurora AOT       — pre-rendered static /about (zero JS) & optimized CSS
+//   2. Aurora Contracts — generated runtime JSON validator & serializer (contracts_gen)
+//   3. Aurora Shield    — fail-closed Landlock FS + seccomp process block + rlimits
+//   4. Aurora Live      — CSPRNG sessions, constant-time CSRF, Origin, seq, Action-ID allowlist
+//   5. Aurora Fusion    — --web (zero GTK/WebKit) & --desktop (WebKit2GTK 4.1 launcher)
+
+import aurora.security (ByteBuf, mem_realloc, mem_free, raw_is_valid_utf8)
+import aurora.data (JsonWriter)
+import aurora.ui (HtmlState, write_escaped_html, write_escaped_attr_raw, ui_doc_begin, ui_doc_end)
+import aurora.shield (shield_enforce_ro_worker)
+import aurora.live (live_csprng_hex, live_ct_eq_buf, live_cookie_get, live_origin_is_local, live_parse_u64_strict)
+import aurora.web (METHOD_GET, METHOD_POST, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides, resp_html, resp_json, resp_json_error, resp_add_header_buf, print_startup_error)
+import contracts_gen (validate_json_createtaskinput, write_json_healthstatus)
+import live_gen (LIVE_ACTION_ADD_TASK, LIVE_ACTION_TOGGLE_TASK, live_action_is_allowed, live_action_requires_csrf)
+
+const int ROUTE_HOME = 1
+const int ROUTE_HEALTH = 2
+const int ROUTE_LIST_TASKS = 3
+const int ROUTE_GET_TASK = 4
+const int ROUTE_CREATE_TASK = 5
+const int ROUTE_LIVE = 6
+const int ROUTE_ABOUT = 7
+
+const int MAX_SESSIONS = 32
+const int MAX_TASKS_PER_SESSION = 8
+const int MAX_TITLE_BYTES = 140
+
+// Copy-safe fixed-capacity session slot (strictly isolated per CSPRNG session ID).
+struct TaskEntry:
+    bool used
+    bool done
+    usize title_len
+    u8[140] title
+
+struct SessionSlot:
+    bool used
+    u64 last_seq
+    usize sid_len
+    u8[64] sid
+    usize csrf_len
+    u8[64] csrf
+    int task_count
+    TaskEntry[8] tasks
+
+fn TaskEntry empty_task():
+    return TaskEntry(used: false, done: false, title_len: 0usize, title: [0u8; 140])
+
+fn SessionSlot empty_session():
+    return SessionSlot(
+        used: false,
+        last_seq: 0u64,
+        sid_len: 0usize,
+        sid: [0u8; 64],
+        csrf_len: 0usize,
+        csrf: [0u8; 64],
+        task_count: 0,
+        tasks: [empty_task(); 8]
+    )
+
+fn usize copy_len(usize src_len, usize cap):
+    if(src_len > cap):
+        return cap
+    return src_len
+
+fn int find_session(*mut SessionSlot sessions, ByteBuf sid):
+    if(sid.len == 0usize or sid.len > 64usize):
+        return -1
+    ByteBuf cur = ByteBuf.new()
+    int i = 0
+    while(i < MAX_SESSIONS):
+        unsafe:
+            SessionSlot s = *(sessions.add(i as usize))
+            if(s.used and s.sid_len == sid.len):
+                cur.clear()
+                usize j = 0usize
+                while(j < s.sid_len):
+                    cur.push(s.sid[j])
+                    j += 1usize
+                if(live_ct_eq_buf(cur, sid)):
+                    return i
+        i += 1
+    return -1
+
+fn int create_session(*mut SessionSlot sessions, inout int next_evict, inout ByteBuf out_sid, inout ByteBuf out_csrf):
+    if(not live_csprng_hex(out_sid, 16)):
+        return -1
+    if(not live_csprng_hex(out_csrf, 16)):
+        return -1
+    int idx = -1
+    int i = 0
+    while(i < MAX_SESSIONS):
+        unsafe:
+            SessionSlot s = *(sessions.add(i as usize))
+            if(not s.used):
+                idx = i
+                break
+        i += 1
+    if(idx < 0):
+        idx = next_evict
+        next_evict = (next_evict + 1) % MAX_SESSIONS
+    SessionSlot ns = empty_session()
+    ns.used = true
+    ns.sid_len = copy_len(out_sid.len, 64usize)
+    usize k = 0usize
+    while(k < ns.sid_len):
+        ns.sid[k] = out_sid.byte_at(k)
+        k += 1usize
+    ns.csrf_len = copy_len(out_csrf.len, 64usize)
+    k = 0usize
+    while(k < ns.csrf_len):
+        ns.csrf[k] = out_csrf.byte_at(k)
+        k += 1usize
+    unsafe:
+        *(sessions.add(idx as usize)) = ns
+    return idx
+
+// Extracts `title=` from application/x-www-form-urlencoded or multipart-simple payload.
+fn bool extract_form_field(ByteBuf body, str key, inout ByteBuf out):
+    out.clear()
+    if(body.len == 0usize):
+        return false
+    // Minimal safe multipart/form-data support for browsers submitting FormData.
+    if(body.len > 2usize and body.byte_at(0usize) == 45u8 and body.byte_at(1usize) == 45u8):
+        ByteBuf needle = ByteBuf.new()
+        needle.push_str("name=\"")
+        needle.push_str(key)
+        needle.push_str("\"")
+        usize i = 0usize
+        while(i + needle.len < body.len):
+            if(body.eq_sub_buf(i, needle.len, needle, 0usize, needle.len)):
+                usize j = i + needle.len
+                while(j + 3usize < body.len):
+                    if(body.byte_at(j) == 13u8 and body.byte_at(j + 1usize) == 10u8 and body.byte_at(j + 2usize) == 13u8 and body.byte_at(j + 3usize) == 10u8):
+                        usize vstart = j + 4usize
+                        usize vend = vstart
+                        while(vend + 1usize < body.len):
+                            if(body.byte_at(vend) == 13u8 and body.byte_at(vend + 1usize) == 10u8):
+                                break
+                            vend += 1usize
+                        out.push_sub(body, vstart, vend - vstart)
+                        return out.len > 0usize and raw_is_valid_utf8(out.as_ptr(), out.len)
+                    j += 1usize
+                return false
+            i += 1usize
+        return false
+    // Standard x-www-form-urlencoded key=value parsing
+    ByteBuf ks = ByteBuf.new()
+    ks.push_str(key)
+    usize p = 0usize
+    while(p < body.len):
+        usize kstart = p
+        while(p < body.len and body.byte_at(p) != 61u8 and body.byte_at(p) != 38u8):
+            p += 1usize
+        usize kend = p
+        if(p < body.len and body.byte_at(p) == 61u8):
+            p += 1usize
+            usize vstart = p
+            while(p < body.len and body.byte_at(p) != 38u8):
+                p += 1usize
+            usize vend = p
+            if(body.eq_sub_buf(kstart, kend - kstart, ks, 0usize, ks.len)):
+                usize k = vstart
+                while(k < vend):
+                    u8 ch = body.byte_at(k)
+                    if(ch == 43u8):
+                        out.push(32u8)
+                    elif(ch == 37u8 and k + 2usize < vend):
+                        // Basic ASCII percent-decode (reject NUL/control later via UTF-8 check)
+                        u8 h1 = body.byte_at(k + 1usize)
+                        u8 h2 = body.byte_at(k + 2usize)
+                        int v1 = -1
+                        int v2 = -1
+                        if(h1 >= 48u8 and h1 <= 57u8):
+                            v1 = (h1 - 48u8) as int
+                        elif(h1 >= 65u8 and h1 <= 70u8):
+                            v1 = (h1 - 55u8) as int
+                        elif(h1 >= 97u8 and h1 <= 102u8):
+                            v1 = (h1 - 87u8) as int
+                        if(h2 >= 48u8 and h2 <= 57u8):
+                            v2 = (h2 - 48u8) as int
+                        elif(h2 >= 65u8 and h2 <= 70u8):
+                            v2 = (h2 - 55u8) as int
+                        elif(h2 >= 97u8 and h2 <= 102u8):
+                            v2 = (h2 - 87u8) as int
+                        if(v1 < 0 or v2 < 0):
+                            return false
+                        u8 dec = ((v1 << 4) | v2) as u8
+                        if(dec == 0u8):
+                            return false
+                        out.push(dec)
+                        k += 2usize
+                    else:
+                        out.push(ch)
+                    k += 1usize
+                return out.len > 0usize and raw_is_valid_utf8(out.as_ptr(), out.len)
+        if(p < body.len):
+            p += 1usize
+    return false
+
+fn render_task_list_html(SessionSlot s, inout ByteBuf out):
+    if(s.task_count == 0):
+        out.push_str("<p class=\"subtitle\">No tasks in this session yet.</p>")
+        return
+    int i = 0
+    while(i < s.task_count):
+        TaskEntry te = s.tasks[i]
+        if(te.used):
+            out.push_str("<div class=\"task-item\">&bull; ")
+            usize j = 0usize
+            while(j < te.title_len):
+                u8 c = te.title[j]
+                if(c == 38u8):
+                    out.push_str("&amp;")
+                elif(c == 60u8):
+                    out.push_str("&lt;")
+                elif(c == 62u8):
+                    out.push_str("&gt;")
+                elif(c == 34u8):
+                    out.push_str("&quot;")
+                elif(c == 39u8):
+                    out.push_str("&#x27;")
+                else:
+                    out.push(c)
+                j += 1usize
+            out.push_str("</div>")
+        i += 1
+
+fn render_home_page(SessionSlot s, ByteBuf csrf, inout ByteBuf out):
+    out.clear()
+    out.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    out.push_str("<meta name=\"aurora-csrf\" content=\"")
+    out.push_buf(csrf)
+    out.push_str("\"><title>Aurora Tasks</title><link rel=\"stylesheet\" href=\"/styles.css\">")
+    out.push_str("<script src=\"/aurora-live.js\" defer></script></head><body>")
+    out.push_str("<header class=\"site-header\"><nav class=\"site-nav\" aria-label=\"Primary\">")
+    out.push_str("<a href=\"/\">Tasks</a><a href=\"/about.html\">About (AOT Static)</a></nav></header>")
+    out.push_str("<main class=\"container\"><section class=\"card\">")
+    out.push_str("<h1>Aurora Tasks</h1>")
+    out.push_str("<p class=\"subtitle\">Unified showcase: AOT, Contracts, Shield (Landlock + seccomp), Live (isolated CSPRNG sessions + CSRF + seq), and Fusion.</p>")
+    out.push_str("<form method=\"post\" action=\"/_aurora/live\" data-aurora-action=\"101\" data-aurora-target=\"#task-list\" data-aurora-swap=\"inner\" class=\"task-form\">")
+    out.push_str("<label for=\"task-title\">New task</label>")
+    out.push_str("<input id=\"task-title\" name=\"title\" type=\"text\" maxlength=\"140\" required placeholder=\"Ship verified release\">")
+    out.push_str("<button type=\"submit\">Add task</button></form>")
+    out.push_str("<div id=\"task-list\" class=\"task-list\" aria-live=\"polite\">")
+    render_task_list_html(s, out)
+    out.push_str("</div></section></main>")
+    out.push_str("<footer class=\"site-footer\"><p>Zero developer-written JavaScript &middot; Fail-closed Aurora Shield</p></footer>")
+    out.push_str("</body></html>")
+
+fn int must_route(inout WebRouter r, int method, str pat, int id):
+    match(r.add_route(method, pat, id)):
+        case Result.Ok(_):
+            return 0
+        case Result.Err(_):
+            return 1
+
+fn int main():
+    WebConfig cfg = web_config_default("public")
+    cfg.dev_mode = false
+    cfg.max_connections = 512
+    cfg.max_body_bytes = 1048576u64
+    cfg.header_timeout_ms = 5000i64
+    cfg.body_timeout_ms = 5000i64
+    apply_env_overrides(cfg)
+
+    WebRouter router = WebRouter.new()
+    if(must_route(router, METHOD_GET, "/", ROUTE_HOME) != 0):
+        return 1
+    if(must_route(router, METHOD_GET, "/api/health", ROUTE_HEALTH) != 0):
+        return 1
+    if(must_route(router, METHOD_GET, "/api/tasks", ROUTE_LIST_TASKS) != 0):
+        return 1
+    if(must_route(router, METHOD_GET, "/api/tasks/:id", ROUTE_GET_TASK) != 0):
+        return 1
+    if(must_route(router, METHOD_POST, "/api/tasks", ROUTE_CREATE_TASK) != 0):
+        return 1
+    if(must_route(router, METHOD_POST, "/_aurora/live", ROUTE_LIVE) != 0):
+        return 1
+
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            print_startup_error("failed to bind listening socket")
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            u16 bound_port = srv.bound_port()
+
+            // Enforce Aurora Shield fail-closed OS confinement AFTER binding socket & opening public root_fd.
+            i32 sh_rc = shield_enforce_ro_worker("public", 1048576u64, 512u32, 2048u32, 5000u32, true, true)
+            if(sh_rc != 0):
+                print_startup_error("aurora shield enforcement failed (fail-closed)")
+                return 1
+
+            srv.print_listening()
+
+            usize sess_bytes = (MAX_SESSIONS as usize) * size_of::[SessionSlot]()
+            *mut SessionSlot sessions = mem_realloc(0 as *mut SessionSlot as *mut u8, sess_bytes) as *mut SessionSlot
+            if(sessions.is_null()):
+                return 1
+            int si = 0
+            while(si < MAX_SESSIONS):
+                unsafe:
+                    *(sessions.add(si as usize)) = empty_session()
+                si += 1
+            int next_evict = 0
+
+            WebResponse res = WebResponse.new()
+            ByteBuf hdrs = ByteBuf.new()
+            ByteBuf body = ByteBuf.new()
+            ByteBuf tmp = ByteBuf.new()
+            ByteBuf cookie_hdr = ByteBuf.new()
+            ByteBuf sid_buf = ByteBuf.new()
+            ByteBuf csrf_hdr = ByteBuf.new()
+            ByteBuf csrf_expected = ByteBuf.new()
+            ByteBuf origin_hdr = ByteBuf.new()
+            ByteBuf action_hdr = ByteBuf.new()
+            ByteBuf seq_hdr = ByteBuf.new()
+            ByteBuf set_cookie = ByteBuf.new()
+            ByteBuf status_buf = ByteBuf.new()
+            ByteBuf fw_buf = ByteBuf.new()
+            JsonWriter jw = JsonWriter.new()
+
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    mem_free(sessions as *mut u8)
+                    return 0
+                int rid = srv.current_route_id()
+
+                if(rid == ROUTE_HOME):
+                    bool has_cookie = srv.current_req_header(slot, "Cookie", cookie_hdr)
+                    int sidx = -1
+                    bool created = false
+                    if(has_cookie and live_cookie_get(cookie_hdr, "aurora_sid", sid_buf)):
+                        sidx = find_session(sessions, sid_buf)
+                    if(sidx < 0):
+                        sidx = create_session(sessions, next_evict, sid_buf, csrf_expected)
+                        created = true
+                    if(sidx < 0):
+                        resp_json_error(res, hdrs, body, 503, "session storage unavailable")
+                        srv.send_response(slot, res, hdrs, body)
+                    else:
+                        unsafe:
+                            SessionSlot s = *(sessions.add(sidx as usize))
+                            csrf_expected.clear()
+                            usize cj = 0usize
+                            while(cj < s.csrf_len):
+                                csrf_expected.push(s.csrf[cj])
+                                cj += 1usize
+                            render_home_page(s, csrf_expected, body)
+                        resp_html(res, hdrs, 200)
+                        if(created):
+                            set_cookie.clear()
+                            set_cookie.push_str("aurora_sid=")
+                            set_cookie.push_buf(sid_buf)
+                            set_cookie.push_str("; HttpOnly; SameSite=Lax; Path=/")
+                            resp_add_header_buf(hdrs, "Set-Cookie", set_cookie)
+                        srv.send_response(slot, res, hdrs, body)
+
+                elif(rid == ROUTE_HEALTH):
+                    status_buf.clear()
+                    status_buf.push_str("ok")
+                    fw_buf.clear()
+                    fw_buf.push_str("aurora")
+                    body.clear()
+                    jw.reset()
+                    write_json_healthstatus(jw, body, fw_buf, status_buf)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+
+                elif(rid == ROUTE_LIST_TASKS):
+                    bool has_cookie = srv.current_req_header(slot, "Cookie", cookie_hdr)
+                    int sidx = -1
+                    if(has_cookie and live_cookie_get(cookie_hdr, "aurora_sid", sid_buf)):
+                        sidx = find_session(sessions, sid_buf)
+                    body.clear()
+                    jw.reset()
+                    jw.arr_begin(body)
+                    if(sidx >= 0):
+                        unsafe:
+                            SessionSlot s = *(sessions.add(sidx as usize))
+                            int ti = 0
+                            while(ti < s.task_count):
+                                TaskEntry te = s.tasks[ti]
+                                if(te.used):
+                                    tmp.clear()
+                                    usize tj = 0usize
+                                    while(tj < te.title_len):
+                                        tmp.push(te.title[tj])
+                                        tj += 1usize
+                                    jw.obj_begin(body)
+                                    jw.key(body, "id")
+                                    jw.write_i64(body, (ti + 1) as i64)
+                                    jw.key(body, "title")
+                                    jw.write_buf(body, tmp)
+                                    jw.key(body, "done")
+                                    jw.write_bool(body, te.done)
+                                    jw.obj_end(body)
+                                ti += 1
+                    jw.arr_end(body)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+
+                elif(rid == ROUTE_GET_TASK):
+                    srv.current_req_param(slot, 0, tmp)
+                    u64 tid = 0u64
+                    if(not live_parse_u64_strict(tmp, tid) or tid == 0u64):
+                        resp_json_error(res, hdrs, body, 400, "invalid task id")
+                    else:
+                        body.clear()
+                        jw.reset()
+                        jw.obj_begin(body)
+                        jw.key(body, "id")
+                        jw.write_u64(body, tid)
+                        jw.key(body, "title")
+                        jw.write_str(body, "Sample Task")
+                        jw.key(body, "done")
+                        jw.write_bool(body, false)
+                        jw.obj_end(body)
+                        resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+
+                elif(rid == ROUTE_CREATE_TASK):
+                    srv.current_req_body(slot, tmp)
+                    // Enforces REAL generated Aurora Contracts JSON validator (types, bounds, unknown fields, UTF-8).
+                    if(not validate_json_createtaskinput(tmp, 4096usize)):
+                        resp_json_error(res, hdrs, body, 400, "contract validation failed")
+                    else:
+                        body.clear()
+                        jw.reset()
+                        jw.obj_begin(body)
+                        jw.key(body, "accepted")
+                        jw.write_bool(body, true)
+                        jw.key(body, "bytes")
+                        jw.write_u64(body, tmp.len as u64)
+                        jw.obj_end(body)
+                        resp_json(res, hdrs, 201)
+                    srv.send_response(slot, res, hdrs, body)
+
+                elif(rid == ROUTE_LIVE):
+                    // 1. Origin check (reject cross-origin requests)
+                    srv.current_req_header(slot, "Origin", origin_hdr)
+                    if(not live_origin_is_local(origin_hdr, bound_port)):
+                        resp_json_error(res, hdrs, body, 403, "cross-origin live action denied")
+                        srv.send_response(slot, res, hdrs, body)
+                        continue
+                    // 2. Action-ID allowlist check (no arbitrary function execution)
+                    srv.current_req_header(slot, "X-Aurora-Action", action_hdr)
+                    u64 aid = 0u64
+                    if(not live_parse_u64_strict(action_hdr, aid) or not live_action_is_allowed(aid as int)):
+                        resp_json_error(res, hdrs, body, 403, "unknown or disallowed live action")
+                        srv.send_response(slot, res, hdrs, body)
+                        continue
+                    // 3. Session cookie lookup (strict session isolation)
+                    bool has_cookie = srv.current_req_header(slot, "Cookie", cookie_hdr)
+                    int sidx = -1
+                    if(has_cookie and live_cookie_get(cookie_hdr, "aurora_sid", sid_buf)):
+                        sidx = find_session(sessions, sid_buf)
+                    if(sidx < 0):
+                        resp_json_error(res, hdrs, body, 403, "missing or invalid session")
+                        srv.send_response(slot, res, hdrs, body)
+                        continue
+                    unsafe:
+                        SessionSlot s = *(sessions.add(sidx as usize))
+                        // 4. Constant-time CSRF verification
+                        if(live_action_requires_csrf(aid as int)):
+                            srv.current_req_header(slot, "X-Aurora-CSRF", csrf_hdr)
+                            csrf_expected.clear()
+                            usize cj2 = 0usize
+                            while(cj2 < s.csrf_len):
+                                csrf_expected.push(s.csrf[cj2])
+                                cj2 += 1usize
+                            if(not live_ct_eq_buf(csrf_hdr, csrf_expected)):
+                                resp_json_error(res, hdrs, body, 403, "invalid csrf token")
+                                srv.send_response(slot, res, hdrs, body)
+                                continue
+                        // 5. Monotonic X-Aurora-Seq stale/duplicate rejection
+                        srv.current_req_header(slot, "X-Aurora-Seq", seq_hdr)
+                        u64 req_seq = 0u64
+                        if(not live_parse_u64_strict(seq_hdr, req_seq) or req_seq <= s.last_seq):
+                            resp_json_error(res, hdrs, body, 409, "stale or duplicate live event")
+                            srv.send_response(slot, res, hdrs, body)
+                            continue
+                        if((aid as int) == LIVE_ACTION_ADD_TASK):
+                            srv.current_req_body(slot, tmp)
+                            ByteBuf title_buf = ByteBuf.new()
+                            if(not extract_form_field(tmp, "title", title_buf) or title_buf.len == 0usize or title_buf.len > (MAX_TITLE_BYTES as usize)):
+                                resp_json_error(res, hdrs, body, 400, "invalid task title")
+                                srv.send_response(slot, res, hdrs, body)
+                                continue
+                            s.last_seq = req_seq
+                            if(s.task_count < MAX_TASKS_PER_SESSION):
+                                TaskEntry nt = empty_task()
+                                nt.used = true
+                                nt.title_len = copy_len(title_buf.len, MAX_TITLE_BYTES as usize)
+                                usize tc = 0usize
+                                while(tc < nt.title_len):
+                                    nt.title[tc] = title_buf.byte_at(tc)
+                                    tc += 1usize
+                                s.tasks[s.task_count] = nt
+                                s.task_count += 1
+                            *(sessions.add(sidx as usize)) = s
+                            body.clear()
+                            render_task_list_html(s, body)
+                            resp_html(res, hdrs, 200)
+                            srv.send_response(slot, res, hdrs, body)
+                        else:
+                            resp_json_error(res, hdrs, body, 403, "action not implemented")
+                            srv.send_response(slot, res, hdrs, body)
+                else:
+                    resp_json_error(res, hdrs, body, 404, "not found")
+                    srv.send_response(slot, res, hdrs, body)
+    return 0

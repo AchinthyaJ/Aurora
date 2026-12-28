@@ -1,0 +1,57 @@
+# Aurora Fusion — Fugo Desktop Showcase configuration
+# Demonstrates Aurora Fusion (borderless WebKit2GTK + aurora:// zero-port asset loading),
+# Aurora Contracts (validated preference & instance DTOs), Aurora AOT (CSS optimization),
+# and Aurora Shield (strict CSP, IPC allowlist, zero shell/FS/HTTP exposure).
+
+schema = 1
+name = "fugo-desktop"
+model = "fullstack"
+
+[server]
+public_dir = "public"
+entry = "src/main.artha"
+
+[permissions]
+filesystem_read = ["./public"]
+filesystem_write = []
+network = []
+process = false
+environment = ["HOME", "XDG_CONFIG_HOME", "WAYLAND_DISPLAY", "DISPLAY", "AURORA_FUSION_PERF", "AURORA_FUSION_AUTO_CLOSE_MS", "AURORA_FUSION_ASSETS_DIR"]
+
+[limits]
+request_size = "1MB"
+request_timeout = "5s"
+connections = 64
+memory_mb = 512
+max_open_files = 1024
+
+[aot]
+enabled = true
+minify_assets = true
+embed_assets = false
+cache_dir = ".aurora-cache"
+
+[contracts]
+dir = "contracts"
+
+[fusion]
+title = "Fugo"
+width = 1280
+height = 720
+resizable = true
+allowed_origins = ["aurora://app"]
+capabilities = [
+    "window.minimize",
+    "window.toggle_maximize",
+    "window.toggle_fullscreen",
+    "window.close",
+    "window.begin_drag",
+    "window.get_state",
+    "app.ready",
+    "app.get_info",
+    "settings.load",
+    "settings.save",
+    "dialog.alert"
+]
+icon = "public/assets/fugo-icon.svg"
+desktop_id = "fugo-desktop"

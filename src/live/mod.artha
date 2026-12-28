@@ -1,0 +1,94 @@
+// aurora.live — OS CSPRNG tokens, constant-time compare, Origin/cookie/seq helpers.
+// Zero custom crypto, zero global mutable state, zero aborting int(s).
+
+import aurora.security (ByteBuf, raw_eq, raw_eq_ci)
+
+extern "C":
+    fn i32 aurora_csprng_bytes(*mut u8 out, u64 len)
+    fn i32 aurora_ct_eq(*const u8 a, *const u8 b, u64 len)
+
+pub fn bool live_csprng_hex(inout ByteBuf out, int num_bytes):
+    out.clear()
+    if(num_bytes <= 0 or num_bytes > 64):
+        return false
+    u8[64] raw = [0u8; 64]
+    i32 rc = -1
+    unsafe:
+        rc = aurora_csprng_bytes(raw.as_mut_ptr(), num_bytes as u64)
+    if(rc != 0):
+        return false
+    int i = 0
+    while(i < num_bytes):
+        out.push_hex_lower(raw[i])
+        i += 1
+    return not out.oom
+
+pub fn bool live_ct_eq_buf(ByteBuf a, ByteBuf b):
+    if(a.len != b.len):
+        return false
+    if(a.len == 0usize):
+        return true
+    unsafe:
+        return aurora_ct_eq(a.as_ptr(), b.as_ptr(), a.len as u64) == 1
+    return false
+
+pub fn bool live_parse_u64_strict(ByteBuf b, inout u64 out_val):
+    out_val = 0u64
+    if(b.len == 0usize or b.len > 20usize):
+        return false
+    u64 acc = 0u64
+    usize i = 0usize
+    while(i < b.len):
+        u8 c = b.byte_at(i)
+        if(c < 48u8 or c > 57u8):
+            return false
+        u64 d = (c - 48u8) as u64
+        if(acc > (18446744073709551615u64 - d) / 10u64):
+            return false
+        acc = acc * 10u64 + d
+        i += 1usize
+    out_val = acc
+    return true
+
+pub fn bool live_cookie_get(ByteBuf cookie_hdr, str name, inout ByteBuf out_val):
+    out_val.clear()
+    Slice[u8] ns = name.as_slice()
+    if(cookie_hdr.len == 0usize or ns.length == 0usize):
+        return false
+    usize i = 0usize
+    while(i < cookie_hdr.len):
+        while(i < cookie_hdr.len and (cookie_hdr.byte_at(i) == 32u8 or cookie_hdr.byte_at(i) == 9u8 or cookie_hdr.byte_at(i) == 59u8)):
+            i += 1usize
+        usize kstart = i
+        while(i < cookie_hdr.len and cookie_hdr.byte_at(i) != 61u8 and cookie_hdr.byte_at(i) != 59u8):
+            i += 1usize
+        usize kend = i
+        if(i < cookie_hdr.len and cookie_hdr.byte_at(i) == 61u8):
+            i += 1usize
+            usize vstart = i
+            while(i < cookie_hdr.len and cookie_hdr.byte_at(i) != 59u8):
+                i += 1usize
+            usize vend = i
+            while(vend > vstart and (cookie_hdr.byte_at(vend - 1usize) == 32u8 or cookie_hdr.byte_at(vend - 1usize) == 9u8)):
+                vend -= 1usize
+            if(kend > kstart):
+                unsafe:
+                    if(raw_eq(cookie_hdr.as_ptr().add(kstart), kend - kstart, ns.as_ptr(), ns.length)):
+                        out_val.push_sub(cookie_hdr, vstart, vend - vstart)
+                        return not out_val.oom
+    return false
+
+pub fn bool live_origin_is_local(ByteBuf origin, u16 port):
+    if(origin.len == 0usize):
+        return true
+    ByteBuf exp1 = ByteBuf.new()
+    exp1.push_str("http://127.0.0.1:")
+    exp1.push_u64_dec(port as u64)
+    if(origin.eq_buf(exp1)):
+        return true
+    ByteBuf exp2 = ByteBuf.new()
+    exp2.push_str("http://localhost:")
+    exp2.push_u64_dec(port as u64)
+    if(origin.eq_buf(exp2)):
+        return true
+    return false

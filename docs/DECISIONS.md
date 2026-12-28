@@ -168,3 +168,32 @@
 | ADR-010 | Deployment | External `public/` default + optional `--embed-assets` | `RATIFIED` |
 | ADR-011 | Compiler boundary | Strict general-purpose `arthac` boundary, zero web hacks | `RATIFIED` |
 | ADR-012 | Benchmarks | Reproducible and equivalent benchmark configurations | `RATIFIED` |
+| ADR-013 | Aurora AOT | Build-time static/dynamic/interactive classification, route-table & template codegen, deterministic cache, optional `.rodata` embedding ([AOT.md](AOT.md)) | `RATIFIED` (2026-12-28) |
+| ADR-014 | Aurora Contracts | Explicit public contract DTOs (`contracts/*.contracts.toml`) + functional runtime validation codegen until upstream `arthac --emit-schema` (`C-18`) ([CONTRACTS.md](CONTRACTS.md)) | `RATIFIED` (2026-12-28) |
+| ADR-015 | Aurora Shield | Three-layer enforcement (build-time, runtime limits, Linux Landlock/seccomp/`rlimit`/env scrub adapter, fail-closed) + honest `aurora audit` ([SHIELD.md](SHIELD.md)) | `RATIFIED` (2026-12-28) |
+| ADR-016 | Aurora Live | Action-ID `match(...)` dispatch + explicit state ownership contracts + CSRF/session/seq-guarded minimal CSP-clean runtime ([LIVE.md](LIVE.md)) | `RATIFIED` (2026-12-28) |
+| ADR-017 | Aurora Fusion | Opt-in Linux `webkit2gtk-4.1`/`gtk+-3.0` desktop shell with typed IPC bridge — Aurora Web MUST contain zero GTK/WebKit/ArthaGFX linkage ([FUSION.md](FUSION.md)) | `RATIFIED` (2026-12-28) |
+
+---
+
+## Flagship Feature ADRs (`RATIFIED` — 2026-12-28)
+
+### ADR-013 — Aurora AOT Build-Time Optimization
+- **Status:** `RATIFIED` (2026-12-28, subject to semantic-equivalence verification and disabling unsafe minification transforms).
+- **Decision:** Keep ahead-of-time optimization (route-table generation, duplicate/shadow detection, template compilation, `STATIC`/`DYNAMIC`/`INTERACTIVE` classification, conservative semantic-preserving asset optimization, SHA-256 build caching, optional C `.rodata` embedding, optimization reporting) inside external Aurora build tooling (`src/cli/aot.py`) without modifying `arthac`. Never pre-render auth/session/request-dependent content. Default conservatively to `DYNAMIC`.
+
+### ADR-014 — Aurora Contracts Full-Stack Validation
+- **Status:** `RATIFIED` (2026-12-28, subject to functional generated runtime validators compiled & tested in Artha).
+- **Decision:** Avoid hand-rolling a fragile duplicate Artha parser in Python. Define explicit public DTO contracts (`contracts/*.contracts.toml`) as the build-time schema source until upstream `arthac` ships general-purpose `--emit-schema` (`C-18`). Validate templates, props, route params, and response DTOs (forbidding automatic secret-field leakage), and deterministically emit JSON Schema 2020-12, OpenAPI 3.1.0, TypeScript definitions/clients, and functional `arthac 0.2.0` `JsonWriter`/request-body validators.
+
+### ADR-015 — Aurora Shield Multi-Layer Security Enforcement
+- **Status:** `RATIFIED` (2026-12-28, subject to full process-creation syscall coverage, explicit port-vs-hostname distinction, in-worker negative tests, and fail-closed enforcement).
+- **Decision:** Enforce declared `[permissions]` and `[limits]` across three explicitly distinguished layers: build-time checks (`aurora audit`), framework runtime limits (`libllhttp` + `openat`/`O_NOFOLLOW` + timeouts + `503`), and Linux OS isolation (`native/aurora_shield.c`: Landlock LSM, seccomp-bpf blocking `execve`/`execveat`/`fork`/`vfork`/`clone`/`clone3` when `process = false`, `rlimit`, env allowlist scrub). Fail closed whenever required enforcement cannot be applied. Refuse to advertise DNS hostname filtering as kernel-enforced when only TCP port rules are available.
+
+### ADR-016 — Aurora Live Progressive Interactivity
+- **Status:** `RATIFIED` (2026-12-28, subject to explicit state ownership contracts with zero variable-name heuristics and verified server-side CSRF/session/auth/stale-seq enforcement).
+- **Decision:** Model interactive components with ordinary Artha functions and static integer Action-ID `match(...)` dispatch (no closures, decorators, or `FnPtr` required). Require explicit structured state-ownership contracts (`scope`, `visibility`, `mutability`, `requires_auth`), CSPRNG sessions, constant-time CSRF tokens, `Origin` checks, monotonic sequence guards, and zero JS on static pages. Ship a minimal CSP-clean runtime (`src/live/aurora-live.js`, < 4 KiB raw) with no VDOM.
+
+### ADR-017 — Aurora Fusion Desktop WebView Dependency
+- **Status:** `RATIFIED` (2026-12-28, explicitly approved by project owner).
+- **Decision:** GTK (`gtk+-3.0`) and WebKitGTK (`webkit2gtk-4.1`) dependencies are permitted **exclusively** for the optional Linux desktop target (`--desktop`). Aurora Web (`--web`) MUST contain zero GTK, WebKit, or ArthaGFX linkage (verified via `ldd`). Enforce strict exact-origin navigation allowlists (rejecting `userinfo@`, mismatched ports, popups, `file:`/`javascript:`/`data:`), disabled release devtools, hardened WebKit settings, Shield policy inheritance, and a payload-bounded typed IPC capability bridge (no shell execution, no unauthenticated local HTTP port).

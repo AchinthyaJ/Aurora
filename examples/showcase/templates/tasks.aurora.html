@@ -1,0 +1,15 @@
+@layout("layout.aurora.html")
+@param(str heading)
+@param(Task task)
+<section class="card">
+  <h1>{{ heading }}</h1>
+  <p class="subtitle">Typed against <code>contracts/tasks.contracts.toml</code> with progressive enhancement.</p>
+  <form method="post" action="/_aurora/live" data-aurora-action="101" data-aurora-target="#task-list" data-aurora-swap="inner" class="task-form">
+    <label for="task-title">New task</label>
+    <input id="task-title" name="title" type="text" maxlength="140" required placeholder="Ship verified release">
+    <button type="submit">Add task</button>
+  </form>
+  <div id="task-list" class="task-list" aria-live="polite">
+    <div class="task-item">{{ task.title }}</div>
+  </div>
+</section>

@@ -1,0 +1,81 @@
+# Aurora Flagship Showcase — unified web & desktop reference project
+# Demonstrates: AOT, Contracts, Shield, Live, and Fusion from one shared codebase.
+
+schema = 1
+name = "aurora-showcase"
+model = "fullstack"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+public_dir = "public"
+templates_dir = "templates"
+entry = "src/main.artha"
+
+[permissions]
+filesystem_read = ["./public"]
+filesystem_write = []
+network = []
+process = false
+environment = ["AURORA_HOST", "AURORA_PORT", "AURORA_DEV_MODE"]
+
+[limits]
+request_size = "1MB"
+request_timeout = "5s"
+connections = 512
+memory_mb = 256
+max_open_files = 2048
+
+[aot]
+enabled = true
+minify_assets = true
+embed_assets = false
+static_pages = ["about.aurora.html"]
+cache_dir = ".aurora-cache"
+
+[contracts]
+dir = "contracts"
+
+[live.state.task_draft]
+scope = "BROWSER"
+visibility = "public"
+mutability = "read_write"
+requires_auth = false
+
+[live.state.active_filter]
+scope = "COMPONENT"
+visibility = "public"
+mutability = "read_write"
+requires_auth = false
+
+[live.state.viewer_tasks]
+scope = "SESSION"
+visibility = "private"
+mutability = "read_write"
+requires_auth = false
+
+[live.actions.add_task]
+id = 101
+mutates = true
+csrf_required = true
+requires_auth = false
+scope = "SESSION"
+target = "#task-list"
+swap = "inner"
+
+[live.actions.toggle_task]
+id = 102
+mutates = true
+csrf_required = true
+requires_auth = false
+scope = "SESSION"
+target = "#task-list"
+swap = "inner"
+
+[fusion]
+title = "Aurora Tasks"
+width = 1024
+height = 720
+resizable = true
+allowed_origins = ["http://127.0.0.1"]
+capabilities = ["dialog.alert"]

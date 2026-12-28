@@ -1,6 +1,6 @@
 # Testing & Verification Strategy (`TESTING.md`)
 
-**Status:** `PROPOSED` (implements Principle 9: no feature may be declared implemented without verification).
+**Status:** `PARTIAL` (M1 native ASan/UBSan, unit `dev`/`o3`/`san`, and end-to-end integration suites `IMPLEMENTED` and passing; Shield/Fusion native tests & flagship tooling tests added; 30-min soak & independent human security review remain required before production-ready status).
 
 ## 1. Testing Pyramid
 

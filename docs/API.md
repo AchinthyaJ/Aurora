@@ -1,6 +1,6 @@
 # Public API Specification (`API.md`)
 
-**Status:** `PROPOSED` (depends on approval of [DECISIONS.md](DECISIONS.md) ADR-001 through ADR-010).
+**Status:** `PARTIAL` (M1 `aurora.web`, `aurora.assets`, `aurora.ui`, `aurora.security`, `aurora.data` JSON `IMPLEMENTED`; flagship CLI commands `aurora contracts`, `aurora audit`, `aurora build --web|--desktop|--embed-assets|--aot-report` documented in [AOT.md](AOT.md), [CONTRACTS.md](CONTRACTS.md), [SHIELD.md](SHIELD.md), [LIVE.md](LIVE.md), and [FUSION.md](FUSION.md)).
 **Syntax honesty note:** Sketches marked **`arthac 0.2.0`-compatible shape** follow verified Artha v0.2 syntax (`:` indentation, type-first declarations, explicit `match`, no `FnPtr`/`Map`/`interface`/`try`, no stored `Slice[T]` inside structs). Sketches marked **`Future API pseudocode`** show the ergonomics Aurora aims for once `arthac` ships C-02/C-04/C-06/C-07 from [COMPILER.md](COMPILER.md).
 
 ## 1. Model A — Static Website (Zero Artha Code)

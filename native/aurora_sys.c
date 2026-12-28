@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -481,4 +482,31 @@ int32_t aurora_getenv_bytes(const char *name, uint8_t *out, uint64_t cap) {
     }
     memcpy(out, val, n);
     return (int32_t)n;
+}
+
+int32_t aurora_csprng_bytes(uint8_t *out, uint64_t len) {
+    if (!out && len > 0) return -EINVAL;
+    if (len == 0) return 0;
+    uint64_t off = 0;
+    while (off < len) {
+        size_t chunk = (size_t)(len - off);
+        ssize_t n = getrandom(out + off, chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (n == 0) return -EIO;
+        off += (uint64_t)n;
+    }
+    return 0;
+}
+
+int32_t aurora_ct_eq(const uint8_t *a, const uint8_t *b, uint64_t len) {
+    if (len == 0) return 1;
+    if (!a || !b) return 0;
+    volatile uint8_t diff = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0 ? 1 : 0;
 }

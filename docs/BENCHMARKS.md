@@ -1,6 +1,40 @@
 # Reproducible Benchmark Methodology (`BENCHMARKS.md`)
 
-**Status:** `PROPOSED` (pending approval of `ADR-012`). **No benchmark measurements exist yet.**
+**Status:** `IMPLEMENTED` (`ADR-012` ratified 2026-12-27; baseline M1 run recorded in [benchmarks/results/latest.jsonl](../benchmarks/results/latest.jsonl)). Hardware-pinned multi-trial Rust/Go/Nginx baselines remain `DEFERRED`.
+
+## 0. Recorded Baseline (Fresh Rebuild, 2026-12-28, Linux 7.3.4-1-cachyos x86_64, 12 CPUs)
+
+> **Toolchain:** `arthac 0.2.0 (llvm-23.1.5-c-api)` commit `e3297665ec7951b42582a6f85c7161fbb7311246`, `clang 23.1.5`, `mold`, `libllhttp 9.3.1`, `python3 3.14.10`.
+> **Caveats:** Single-trial dev-machine run (not yet `taskset`-pinned or multi-trial rotated). Note that both Aurora and the Python 3 stdlib `ThreadingHTTPServer` baseline ran ~3× faster than the earlier 2026-12-27 snapshot due to host CPU load/clock state; both sides were measured back-to-back in the same run with identical status, security headers, and body bytes. Raw artifact: [benchmarks/results/latest.jsonl](../benchmarks/results/latest.jsonl).
+
+- **Fresh release binary sizes:** `static-site` `106,040 B`, `fullstack-app` `130,032 B`, `artha-ui-app` `144,392 B`, `bench_app` `131,312 B`, `showcase` (`--web`, zero GTK/WebKit) `311,688 B`, `showcase-desktop` (`--desktop` WebKit2GTK 4.1 shell) `29,400 B`
+- **Cold startup (20 trials, `bench_app /health`):** median **`1.63 ms`** (min `1.44 ms`, max `2.30 ms`)
+- **RSS (`bench_app`):** idle **`2,396 KiB`**, post-load **`2,560 KiB`**
+- **Aurora Live JS payload (`src/live/aurora-live.js`):** **`3,310 B` raw / `1,272 B` gzip** (`0 B` on static pages)
+
+| Workload | Aurora req/s | Aurora p50 (µs) | Aurora p95 (µs) | Aurora p99 (µs) | Python stdlib req/s | Python p50 (µs) | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `/plaintext` (`c=16`, 8,000 req) | 52,038.8 | 246.7 | 666.6 | 925.7 | 7,825.8 | 1,820.1 | 0 |
+| `/json` (`c=16`, 8,000 req) | 44,909.1 | 286.3 | 767.8 | 1,129.6 | 7,146.8 | 2,020.9 | 0 |
+| `/users/42/posts/99` (50+ routes) | 46,029.8 | 283.6 | 746.5 | 1,011.8 | 6,940.0 | 2,097.8 | 0 |
+| `/ssr` (50 escaped rows) | 34,954.3 | 445.7 | 512.6 | 593.3 | 5,382.2 | 2,659.2 | 0 |
+| `/small_1k.css` | 39,435.1 | 351.1 | 773.4 | 1,020.3 | 5,459.5 | 2,659.7 | 0 |
+| `/medium_64k.js` | 20,619.7 | 644.4 | 1,503.1 | 2,224.6 | 3,824.8 | 3,807.1 | 0 |
+| `/large_1m.bin` (`c=4`, 200 req) | 784.3 | 4,556.6 | 7,649.9 | 9,817.5 | n/a | n/a | 0 |
+
+## 0b. Aurora Fusion — Fugo Desktop Showcase (`examples/fugo-desktop`, 2026-12-28)
+
+- **Native binary:** `63 KiB` (`build/release/fugo-desktop`, compiled by `arthac 0.2.0 --opt=o3 --verify-ir` + `aurora_fusion.c` + `aurora_sys.c` + `mold`)
+- **Frontend assets (AOT-optimized):** `592,578 B` total (`bg-sunset.jpg` `540 KiB`, `index.html` `13 KiB`, `app.css` `16 KiB`, `app.js` `15 KiB`, `fugo-icon.svg` `588 B`)
+- **Open TCP ports:** **`0`** (local assets served via confined `aurora://app` custom URI scheme)
+- **100-cycle startup/shutdown reliability (Wayland):** **`100/100` succeeded, `0` failures, `0` orphaned processes**, total `52.8 s`
+  - `gtk_init`: min `31.36 ms`, median **`37.49 ms`**, p95 `48.02 ms`, max `51.38 ms`
+  - `webview_init`: min `96.65 ms`, median **`111.28 ms`**, p95 `136.61 ms`, max `140.94 ms`
+  - `load_committed`: min `218.05 ms`, median **`251.44 ms`**, p95 `299.66 ms`, max `332.68 ms`
+  - **`app_ready` (first interactive frame):** min `282.30 ms`, median **`322.53 ms`**, p95 `387.89 ms`, max `414.08 ms` (target `< 500 ms`)
+- **X11 / XWayland single run:** `app_ready` **`362.51 ms`**, `borderless_active=1`, `0` open TCP ports
+- **Whole process-tree RSS (3 processes, incl. WebKit):** **`490,860–534,856 KiB`** (`479.4–522.3 MiB`): host `~194–203 MiB` (incl. mapped GTK/WebKit shared libs), `WebKitNetworkProcess` `~70 MiB`, `WebKitWebProcess` `~227–260 MiB`
+- **Steady idle CPU (3 s, whole tree):** **`8.33%` of 1 core** (honest note: above ideal `< 1%` target; suspect WebKitGTK compositor/blur overhead — profile before optimizing)
 
 ## 1. Benchmark Contract (Apples-to-Apples Rules)
 

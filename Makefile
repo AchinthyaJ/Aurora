@@ -24,9 +24,9 @@ SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 BUILD_DIR := build/$(PROFILE)
 SAN_DIR := build/san
 
-NATIVE_SRCS := native/aurora_sys.c native/aurora_http.c
-NATIVE_OBJS := $(BUILD_DIR)/aurora_sys.o $(BUILD_DIR)/aurora_http.o
-NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_http.o
+NATIVE_SRCS := native/aurora_sys.c native/aurora_http.c native/aurora_shield.c
+NATIVE_OBJS := $(BUILD_DIR)/aurora_sys.o $(BUILD_DIR)/aurora_http.o $(BUILD_DIR)/aurora_shield.o
+NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_http.o $(SAN_DIR)/aurora_shield.o
 
 .PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san examples test-integration test bench ci clean
 
@@ -47,7 +47,11 @@ build-native: $(NATIVE_OBJS)
 
 build-native-san: $(NATIVE_SAN_OBJS)
 
-test-native: build-native-san
+$(SAN_DIR)/aurora_fusion.o: native/aurora_fusion.c native/aurora_fusion.h
+	@mkdir -p $(SAN_DIR)
+	$(CC) -O1 -g -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -std=c11 -D_GNU_SOURCE $(SAN_FLAGS) -c $< -o $@
+
+test-native: build-native-san $(SAN_DIR)/aurora_shield.o $(SAN_DIR)/aurora_fusion.o
 	@mkdir -p $(SAN_DIR)
 	$(CC) -O1 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -Inative $(SAN_FLAGS) $(LLHTTP_CFLAGS) \
 		tests/native/test_http_parser.c $(SAN_DIR)/aurora_http.o $(SAN_DIR)/aurora_sys.o \
@@ -57,6 +61,14 @@ test-native: build-native-san
 		tests/native/test_sys_confinement.c $(SAN_DIR)/aurora_sys.o \
 		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_sys_confinement
 	$(SAN_DIR)/test_sys_confinement
+	$(CC) -O1 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -Inative $(SAN_FLAGS) \
+		tests/native/test_shield.c $(SAN_DIR)/aurora_shield.o \
+		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_shield
+	$(SAN_DIR)/test_shield
+	$(CC) -O1 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -Inative $(SAN_FLAGS) \
+		tests/native/test_fusion_policy.c $(SAN_DIR)/aurora_fusion.o \
+		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_fusion_policy
+	$(SAN_DIR)/test_fusion_policy
 
 test-unit: build-native
 	@mkdir -p build/unit
