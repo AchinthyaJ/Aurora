@@ -1,0 +1,55 @@
+{
+  "bundle": {
+    "bytes": 66578,
+    "bytes_per_record": 332.9,
+    "records_in_bundle": 200,
+    "shutdown_and_write_ms": 58.799
+  },
+  "direct": {
+    "mean_ms": 0.129,
+    "p50_ms": 0.111,
+    "p95_ms": 0.213,
+    "p99_ms": 0.26,
+    "requests": 500,
+    "throughput_rps": 7717.8
+  },
+  "environment": {
+    "app": "examples/static-site",
+    "arthac": "0.2.0",
+    "cpus": 12,
+    "method": "sequential keep-alive GET /",
+    "n": 500,
+    "platform": "Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44",
+    "profile": "release",
+    "python": "3.14.10"
+  },
+  "overhead": {
+    "proxy_hop_p50_ms": 0.486,
+    "recording_p50_ms": 0.078,
+    "recording_p99_ms": 0.062
+  },
+  "proxy_off": {
+    "mean_ms": 0.622,
+    "p50_ms": 0.597,
+    "p95_ms": 0.84,
+    "p99_ms": 0.93,
+    "requests": 500,
+    "throughput_rps": 1604.2
+  },
+  "proxy_record": {
+    "mean_ms": 0.691,
+    "p50_ms": 0.675,
+    "p95_ms": 0.892,
+    "p99_ms": 0.992,
+    "requests": 500,
+    "throughput_rps": 1446.0
+  },
+  "replay_small_bundle": {
+    "max_wall_ms": 122.2,
+    "median_wall_ms": 98.7,
+    "min_wall_ms": 95.5,
+    "note": "startup + 3 requests; build excluded; result MATCHED",
+    "requests": 3,
+    "runs": 5
+  }
+}

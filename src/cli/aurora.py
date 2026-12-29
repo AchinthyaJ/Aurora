@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+AURORA_VERSION = "0.2.0"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -1040,6 +1043,45 @@ def cmd_live(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_replay(args) -> int:
+    import replay as rp
+    try:
+        if args.replay_cmd == "inspect":
+            payload, data = rp.load_bundle(args.bundle)
+            print(rp.inspect_text(payload, len(data)))
+            return 0
+        if args.replay_cmd == "record":
+            policy = rp.Policy(
+                sensitive_names=rp.sensitive_names_for_project(args.project.resolve()),
+                query_allow=frozenset(x.strip().lower() for x in args.query_allow.split(",") if x.strip()),
+                record_bodies=args.record_bodies,
+            )
+            ring = rp.Ring(args.max_records, args.max_bytes)
+            manifest_name = args.project.resolve().name
+            print(f"[aurora:replay] recording {args.listen} -> {args.upstream} "
+                  f"({'recording' if not args.record_off else 'pass-through, recorder disabled'}); Ctrl-C writes {args.out}")
+            n = rp.record_session(
+                listen=args.listen, upstream=args.upstream, out=None if args.record_off else args.out,
+                project_dir=args.project.resolve(), policy=policy, name=manifest_name, profile=args.profile,
+                ring=ring, recording=not args.record_off, aurora_version=AURORA_VERSION,
+            )
+            print(f"[aurora:replay] wrote {args.out} with {n} record(s)" if not args.record_off else "[aurora:replay] recorder disabled; nothing written")
+            return 0
+        if args.replay_cmd == "run":
+            report = rp.run_replay(bundle_path=args.bundle, project_dir=args.project.resolve(), profile=args.profile,
+                                   build=lambda d, prof: build_project(d, prof), allow_build_drift=args.allow_build_drift)
+            text = json.dumps(report, indent=2, sort_keys=True)
+            if args.report:
+                args.report.parent.mkdir(parents=True, exist_ok=True)
+                args.report.write_text(text + "\n", encoding="utf-8")
+            print(text)
+            return rp.exit_code_for(report["result"])
+    except rp.ReplayError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+    return 3
+
+
 def main() -> int:
     cli_dir = str(Path(__file__).resolve().parent)
     if cli_dir not in sys.path:
@@ -1104,7 +1146,33 @@ def main() -> int:
     p_live.add_argument("project", type=Path)
     p_live.add_argument("--out", type=Path, default=None)
 
-    sub.add_parser("test")
+    p_replay = sub.add_parser("replay")
+    rsub = p_replay.add_subparsers(dest="replay_cmd", required=True)
+    p_rrec = rsub.add_parser("record")
+    p_rrec.add_argument("--project", type=Path, required=True)
+    p_rrec.add_argument("--listen", default="127.0.0.1:9090")
+    p_rrec.add_argument("--upstream", default="127.0.0.1:8080")
+    p_rrec.add_argument("--out", type=Path, default=Path("aurora-replay.aurora"))
+    p_rrec.add_argument("--profile", choices=["dev", "release"], default="dev")
+    p_rrec.add_argument("--max-records", type=int, default=200)
+    p_rrec.add_argument("--max-bytes", type=int, default=8 * 1024 * 1024)
+    p_rrec.add_argument("--query-allow", default="", help="comma-separated query names whose values may be recorded")
+    p_rrec.add_argument("--record-bodies", action="store_true", help="opt in to recording JSON bodies (keys redacted)")
+    p_rrec.add_argument("--record-off", action="store_true", help="pass-through proxy with the recorder disabled")
+    p_rinsp = rsub.add_parser("inspect")
+    p_rinsp.add_argument("bundle", type=Path)
+    p_rrun = rsub.add_parser("run")
+    p_rrun.add_argument("bundle", type=Path)
+    p_rrun.add_argument("--project", type=Path, required=True)
+    p_rrun.add_argument("--profile", choices=["dev", "release"], default="dev")
+    p_rrun.add_argument("--allow-build-drift", action="store_true")
+    p_rrun.add_argument("--report", type=Path, default=None)
+
+    p_test = sub.add_parser("test")
+    p_test.add_argument("--from-replay", type=Path, default=None, help="generate a regression test from a replay bundle")
+    p_test.add_argument("--project", type=Path, default=None)
+    p_test.add_argument("--out", type=Path, default=Path("tests/regression"))
+    p_test.add_argument("--expect", choices=["reproduce", "fixed"], default="reproduce")
 
     args = parser.parse_args()
     if args.cmd == "build":
@@ -1165,7 +1233,22 @@ def main() -> int:
         n = compile_templates_dir(args.templates_dir, args.out_file)
         print(f"[aurora] compiled {n} template(s) -> {args.out_file}")
         return 0
+    if args.cmd == "replay":
+        return cmd_replay(args)
     if args.cmd == "test":
+        if args.from_replay is not None:
+            import replay as rp
+            if args.project is None:
+                raise SystemExit("error: --from-replay requires --project")
+            try:
+                path = rp.generate_regression_test(bundle_path=args.from_replay, project_dir=args.project.resolve(),
+                                                   out_dir=args.out, expect=args.expect,
+                                                   aurora_script=Path(__file__).resolve())
+            except rp.ReplayError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 3
+            print(f"[aurora:replay] wrote regression test {path}")
+            return 0
         return subprocess.run(["make", "test"], cwd=str(REPO_ROOT), check=False).returncode
     return 1
 

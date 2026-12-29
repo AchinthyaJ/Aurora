@@ -173,6 +173,7 @@
 | ADR-015 | Aurora Shield | Three-layer enforcement (build-time, runtime limits, Linux Landlock/seccomp/`rlimit`/env scrub adapter, fail-closed) + honest `aurora audit` ([SHIELD.md](SHIELD.md)) | `RATIFIED` (2026-12-28) |
 | ADR-016 | Aurora Live | Action-ID `match(...)` dispatch + explicit state ownership contracts + CSRF/session/seq-guarded minimal CSP-clean runtime ([LIVE.md](LIVE.md)) | `RATIFIED` (2026-12-28) |
 | ADR-017 | Aurora Fusion | Opt-in Linux `webkit2gtk-4.1`/`gtk+-3.0` desktop shell with typed IPC bridge — Aurora Web MUST contain zero GTK/WebKit/ArthaGFX linkage ([FUSION.md](FUSION.md)) | `RATIFIED` (2026-12-28) |
+| ADR-018 | Aurora Replay | Opt-in HTTP-boundary record of redacted request/response metadata into a checksummed, non-executable bundle; trusted local sequential replay in an isolated network namespace with MATCHED/DIVERGED/INCONCLUSIVE results; `aurora replay inspect` and `aurora test --from-replay` ([REPLAY.md](REPLAY.md)) | `RATIFIED` (2026-12-29) |
 
 ---
 
@@ -197,3 +198,20 @@
 ### ADR-017 — Aurora Fusion Desktop WebView Dependency
 - **Status:** `RATIFIED` (2026-12-28, explicitly approved by project owner).
 - **Decision:** GTK (`gtk+-3.0`) and WebKitGTK (`webkit2gtk-4.1`) dependencies are permitted **exclusively** for the optional Linux desktop target (`--desktop`). Aurora Web (`--web`) MUST contain zero GTK, WebKit, or ArthaGFX linkage (verified via `ldd`). Enforce strict exact-origin navigation allowlists (rejecting `userinfo@`, mismatched ports, popups, `file:`/`javascript:`/`data:`), disabled release devtools, hardened WebKit settings, Shield policy inheritance, and a payload-bounded typed IPC capability bridge (no shell execution, no unauthenticated local HTTP port).
+
+### ADR-018 — Aurora Replay Record and Reproduce
+- **Status:** `RATIFIED` (2026-12-29, by project owner, with amendments recorded below).
+- **Decision:** Aurora Replay records HTTP requests and responses at the HTTP boundary, opt-in only, into a single replay bundle. Recording uses allowlist-based capture with schema-aware redaction, driven by explicit sensitive-field metadata from Aurora Contracts and Shield. Bodies (request and response) are excluded by default. Replay is performed by a trusted local runner, sequentially, in an isolated network namespace with isolated test storage and no production credentials. Replay blocks when that isolation cannot be established. Results are `MATCHED`, `DIVERGED` or `INCONCLUSIVE`; missing or redacted inputs are always reported explicitly.
+- **Amendments (owner, 2026-12-29):**
+  1. Initial scope is HTTP only. Replay runner is trusted and local. Bodies excluded by default. Controlled nondeterminism capture (clock observations only). Bounded 200-request ring with a separate total-byte limit. Automatic crash exports disabled by default.
+  2. Allowlist capture and schema-aware redaction of headers, URLs, query parameters, bodies and configuration, using Contracts and Shield sensitive-field metadata.
+  3. Never persist unredacted sensitive data, including in temporary files. Cryptographic secrets and security-sensitive random values are never captured.
+  4. Bundles are untrusted input. They contain no executable code. SHA-256 detects corruption only and does not establish authenticity.
+  5. Replay requires isolated storage, no production credentials, mocked or unreachable external services and enforced network restriction. Replay is blocked when these cannot be established.
+  6. Sequential replay only. No claim of deterministic reproduction of concurrency, external dependencies or arbitrary application logic.
+  7. MATCHED, DIVERGED and INCONCLUSIVE are distinct. Missing or redacted inputs are reported explicitly.
+  8. `aurora replay inspect <bundle>` shows bundle contents and the redaction report before any sharing.
+  9. `aurora test --from-replay <bundle>` generates a reproducible regression test.
+  10. Overhead (recording, replay startup, bundle size, disabled-recorder cost) is measured and reported; no zero-overhead claim without evidence.
+  11. Required test classes: round-trip, adversarial parsing, privacy, isolation, resource bounds and regression.
+

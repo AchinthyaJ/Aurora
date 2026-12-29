@@ -1,70 +1,126 @@
 # Aurora Replay — Record, Ship and Reproduce Bugs (`REPLAY.md`)
 
-**Status:** `PROPOSED` (not ratified). Owner decisions in §5 are required before implementation, per `AGENTS.md` §1 ("never silently ratify an `PROPOSED` ADR"). Proposed ADR: `ADR-018`.
+**Status:** `RATIFIED` as [ADR-018](DECISIONS.md) (2026-12-29, owner amendments applied). Implementation status per component is in §9.
 
 ## 1. Problem
 
-A user hits a bug that the developer cannot reproduce. The developer's machine has a dependency, environment, or data the user lacks, or the reverse. Today the developer has to guess, or ask the user for details that are slow to collect and often incomplete or private.
+A user hits a bug the developer cannot reproduce, because the developer's machine has a dependency, environment, or data the user lacks, or the reverse. Today the developer must guess or ask the user for details that are slow to collect, incomplete, or private.
 
-## 2. Goal
+## 2. Goal and scope
 
-Aurora Replay records the request and input stream that triggered a bug, together with the build identity needed to interpret it, and packages it into a single **replay bundle**. The developer runs the bundle on their own machine and sees the same requests produced against the same build, with the same responses.
+Aurora Replay records the HTTP requests and responses that led to a bug, with secrets redacted, into one checksummed **replay bundle**. A developer inspects the bundle, then replays it on their own machine against the same build. The replay reports whether the recorded behaviour was reproduced.
 
-Non-goals for the first version:
-- Recording or replaying native code paths outside the HTTP boundary (no syscall or memory-level recording).
-- Full determinism of arbitrary application logic. Only nondeterministic inputs that Aurora controls are captured (§4.3).
-- Replay of Fusion desktop IPC or Live WebSocket-style state (later phase).
+Scope (ADR-018 amendment 1 and 6):
+- HTTP only. Live actions and Fusion IPC are out of scope for this version.
+- Sequential replay only. No claim of reproducing concurrency, external services, or arbitrary application logic.
+- Replay runner is trusted and local. The bundle is untrusted data.
 
-## 3. What the bundle contains
+## 3. Bundle format (v1)
 
-| Part | Content | Why |
+```
+"AURREPL1" (8 bytes) | payload length, u32 big-endian | canonical JSON payload | SHA-256 of all preceding bytes (32 bytes)
+```
+
+- The payload is canonical JSON (sorted keys, compact, ASCII, no NaN or Infinity). It contains no code.
+- Reader limits: file ≤ 16 MiB, ≤ 1000 records, strings bounded per field, duplicate keys rejected, unknown keys rejected, unknown format versions rejected.
+- SHA-256 detects corruption only. It does not establish authenticity.
+
+Payload sections: `build` (name, project fingerprint, Aurora version), `recorder` (ring limits, evictions, oversize drops, body opt-in, query allowlist), `clock` (`monotonic_ms` offsets, origin), `random` (always `not_captured`), `config`, `redaction` (policy, sensitive names, removed header names, redacted query names, body exclusion count, redacted body keys, path segments redacted), and `records`.
+
+Each record: `seq`, `t_ms`, `method`, `path`, `query` (name/value pairs, values redacted unless allowlisted), `headers` (allowlisted only), `request_body` and `response.body` (state `none`, `excluded` or `recorded`, with length), `response.status`, `response.headers` (allowlisted), and `complete` (false when a session input was removed, so replay cannot faithfully reproduce it).
+
+## 4. Capture
+
+- `aurora replay record --project DIR --listen 127.0.0.1:9090 --upstream 127.0.0.1:8080 --out bug.aurora`
+- The recorder is an out-of-process loopback proxy written with the Python standard library (`http.server` and `http.client`). It does not modify the served app and has no code in the server's request path unless it is started. We use no hand-written HTTP parser (`AGENTS.md` §4).
+- `--record-off` runs the same proxy as a pass-through with recording disabled. It is used to measure the cost of the proxy hop.
+- Redaction happens before a record enters the ring. The recorder accepts only records built by `redact_exchange`, so unredacted data has no path to disk, including temporary files.
+- Bounded ring: default 200 records and 8 MiB. Oldest records are evicted first. A single record larger than the byte limit is dropped and counted. Evictions make the bundle partial, and replay reports that.
+- Stop with SIGINT or SIGTERM. The bundle is written atomically (0600 temp file, fsync, rename).
+- Request bodies over 1 MiB and upstream responses over 16 MiB are refused by the proxy.
+- Crash exports: none. Automatic crash export is disabled, as the owner decided.
+
+## 5. Redaction (allowlist, schema-aware)
+
+| Area | Rule |
+|---|---|
+| Request headers | Only `accept`, `accept-language`, `cache-control`, `content-length`, `content-type`, `if-modified-since`, `if-none-match`, `user-agent` are kept. Values that look like tokens are removed. `cookie`, `authorization`, `origin`, `referer`, `x-api-key`, `x-csrf-token` and similar mark the record incomplete. |
+| Response headers | Only `allow`, `cache-control`, `content-type`, `etag`, `location` are kept. |
+| Query | Only names listed in `--query-allow` keep their values. Others are recorded as `[REDACTED]`, and the record is incomplete. Token-like values are always removed. |
+| Path | Segments of 32 or more token characters are replaced with `[REDACTED]`. |
+| Bodies | Excluded by default: the record stores only the length. With `--record-bodies`, only JSON bodies up to 64 KiB are recorded, with any key matching a sensitive name replaced at every depth. Other content types stay excluded. |
+| Sensitive names | Contracts: fields marked `secret` or `private`, plus the built-in sensitive name patterns (password, secret, api_key, token hashes and similar). Shield: `[shield] sensitive_fields = [...]` in `aurora.toml`. This is the declaration point on the Shield side. Shield's manifest had no such field before this change, so it is new. |
+| Cryptographic secrets and random values | Never captured. The bundle records `random: not_captured`. The reader rejects any other value. |
+| Config | Name and profile only. |
+
+## 6. Inspection
+
+`aurora replay inspect bug.aurora` verifies the checksum and prints the build fingerprint, the recorder limits and evictions, the redaction report (names only, never values), and each record with its completeness. Nothing is executed. Share a bundle only after reading this output.
+
+## 7. Replay and results
+
+`aurora replay run bug.aurora --project DIR [--profile dev|release] [--allow-build-drift] [--report FILE]`
+
+1. The bundle is verified (§3).
+2. The project fingerprint must match the bundle's. A mismatch is refused unless `--allow-build-drift` is given, and the drift is then reported.
+3. Isolation must be available: a fresh user and network namespace (`unshare -rn`) with loopback up. If it is not available, replay is refused and nothing runs.
+4. The project is built. The app runs inside the namespace with a scrubbed environment (`PATH`, `LANG`, and `HOME`/`TMPDIR`/`XDG_*` pointing to a private temporary directory), and `AURORA_HOST=127.0.0.1` on port 8080. The runner first checks that a connection to an external address fails. If it succeeds, replay is refused.
+5. Requests are sent sequentially to loopback. Recorded query values that were redacted are not sent, and their records are incomplete.
+6. Each record is compared on status and content type only, because bodies are not recorded by default.
+
+Per-record and overall results:
+- **MATCHED**: every record reproduced its recorded status and content type, and every record was complete.
+- **DIVERGED**: at least one complete record produced a different status, or the request failed.
+- **INCONCLUSIVE**: at least one record had incomplete inputs, or the bundle is partial (evictions). A divergence on an incomplete record is reported as INCONCLUSIVE with a note. Missing or redacted inputs are always named in the report.
+
+Exit codes: MATCHED 0, DIVERGED 1, INCONCLUSIVE 2, refused or error 3.
+
+The temporary storage directory is removed after the run.
+
+## 8. Regression tests
+
+`aurora test --from-replay bug.aurora --project DIR [--out tests/regression] [--expect reproduce|fixed]`
+
+Generates `test_replay_<sha>.py` and `fixtures/<sha>.aurora`. The generated test checks the fixture's SHA-256 and runs `aurora replay run` on it. `--expect reproduce` requires MATCHED, which means the bug still reproduces. `--expect fixed` requires DIVERGED, which means the behaviour changed from the recorded (buggy) behaviour. The generated file contains no timestamps, so regenerating from the same bundle gives identical bytes.
+
+## 9. Implementation status
+
+| Component | Status | Where |
 |---|---|---|
-| Header | Aurora version, `arthac` version and commit, `--profile`, target triple, build hash of the app binary | Detect "this bundle belongs to a different build" before replaying |
-| Request log | Ordered HTTP requests: method, path, query, selected headers, body, arrival offset | Reproduces the input stream |
-| Response log | Status, selected headers, body hash (and body if small) | Lets replay report divergence |
-| Captured nondeterminism | Clock readings and random seeds that Aurora's runtime hands out during the recorded session | Keeps replay from diverging on time or randomness |
-| Config snapshot | Effective `aurora.toml` values with secrets removed | Same configuration on replay |
-| Redaction report | List of fields removed or hashed, and why | Lets the reporter see exactly what left their machine |
+| Bundle format, strict reader, checksum | `IMPLEMENTED` | `src/cli/replay.py` |
+| Allowlist redaction, sensitive names from Contracts and Shield | `IMPLEMENTED` | `src/cli/replay.py` |
+| Out-of-process recording proxy, bounded ring, atomic write | `IMPLEMENTED` | `src/cli/replay.py`, `aurora replay record` |
+| Inspect | `IMPLEMENTED` | `aurora replay inspect` |
+| Isolated sequential replay with MATCHED/DIVERGED/INCONCLUSIVE | `IMPLEMENTED` | `aurora replay run` |
+| Regression test generation | `IMPLEMENTED` | `aurora test --from-replay` |
+| Clock capture | `PARTIAL`: records the proxy's monotonic offsets only. The app's runtime clock is not controlled, so time-dependent responses can diverge. | |
+| Mocked external services | `MISSING`: external connections are refused by the namespace, but the app is not given mocks. Responses that need external services will diverge or fail. | |
+| Native (C/Artha) recording hook | `MISSING`: not needed for the proxy; a hook in the HTTP parser would remove the proxy hop. | |
+| Bodies for non-JSON content types | `MISSING`, excluded by design. | |
 
-Format: one file, length-prefixed binary with a fixed header and a SHA-256 over the body. The reader rejects unknown major versions and oversized sections, consistent with `AGENTS.md` §4 (bounded parsing).
+Required tests (`tests/unit/test_replay.py`, run by `make test-replay`, which `make test` includes): 24 cases covering round-trip; adversarial parsing (bad magic, truncation, length and checksum mismatch, duplicate keys, NaN, schema violations, record and size limits, unknown versions); privacy (cookie, authorization, token query and path values, JSON body keys, Contracts and Shield names, inspect output); isolation (refusal without namespaces, refusal on build drift); resource bounds (ring count and byte limits, oversize drop, loopback-only listen, body limits); result classification; end-to-end MATCHED, DIVERGED, and regression generation with a tampered-fixture refusal.
 
-## 4. Design
+## 10. Measurements
 
-### 4.1 Capture
-- Recording is opt-in per run (`aurora run --record=<file>`), off by default, so release builds pay nothing unless asked.
-- Capture happens at the HTTP parser boundary in `native/aurora_http.c`, after the request has been validated and before dispatch. Requests that fail validation are recorded as rejected, since malformed input is often the bug.
-- A bounded ring buffer holds the most recent N requests (default 200, configurable) so a long-running server cannot grow without bound. The recorder can be dumped on demand or on crash.
+Measured by `benchmarks/replay_overhead.py` (results in `benchmarks/results/replay_overhead.json`). Environment: Linux 7.3.4 x86_64, 12 CPUs, Python 3.14.10, `examples/static-site` built `--profile=release`, arthac 0.2.0. Method: sequential keep-alive `GET /`, n = 500 after 50 warm-up requests. These are numbers for the Python dev proxy, not for the Aurora server itself.
 
-### 4.2 Redaction (before anything is written)
-- Headers `Authorization`, `Cookie`, `Set-Cookie`, and any name matching a configured secret list are removed.
-- Bodies are not captured by default for `application/x-www-form-urlencoded` and `multipart/form-data`. The user must opt in with `--record-bodies`.
-- Shield's secret declarations (from `src/shield`) define additional fields to remove.
-- The redaction report is written into the bundle so the reporter can review it before sharing.
+| Path | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (req/s) |
+|---|---|---|---|---|
+| direct (no proxy) | 0.111 | 0.213 | 0.260 | 7718 |
+| proxy, recorder off | 0.597 | 0.840 | 0.930 | 1604 |
+| proxy, recording on | 0.675 | 0.892 | 0.992 | 1446 |
 
-### 4.3 Replay
-- `aurora replay <bundle>` builds the app from the same source and checks that the build hash matches the header. A mismatch is a hard error unless `--allow-build-drift` is given, and the drift is then printed in the report.
-- The runtime is started with the captured clock and random seed. The requests are replayed in order at their recorded offsets (or as fast as possible with `--fast`).
-- Each response is compared with the recorded one. Mismatches are reported with the request index, the differing fields, and a diff of small bodies.
-- Replay runs against a local listener on loopback only, with no outbound network access, so it cannot touch real services.
+- **Disabled-recorder cost.** A deployment without the proxy has zero added code in its request path, which is the same as the direct row. Running through the pass-through proxy costs about 0.49 ms at p50. Recording on top adds about 0.08 ms at p50 and about 0.06 ms at p99 over the pass-through proxy.
+- **Bundle size.** 200 records (ring limit) took 66,578 bytes, about 333 bytes per record, with bodies excluded. Stopping the recorder and writing the bundle took about 59 ms.
+- **Replay startup.** Median 98.7 ms wall time (min 95.5, max 122.2) over 5 runs for a 3-request bundle, with the build excluded. This includes starting the app and the namespace.
 
-### 4.4 "Compiled" replay
-The bundle is data, and the replay runner is the app's own compiled binary plus the `aurora replay` subcommand. A standalone runner (a small binary that embeds the bundle and the app) is possible, but it is a second artifact to build and secure. This proposal uses the first option (`aurora replay` inside the same build) unless the owner decides otherwise (§5, decision D2).
+An earlier run had a ~42 ms per-request stall from Nagle's algorithm interacting with delayed ACKs. It was fixed by setting `TCP_NODELAY` on both sides of the proxy. The numbers above are from the fixed proxy.
 
-## 5. Owner decisions required
+No zero-overhead claim is made. Measurements are from one machine and one example app.
 
-- **D1 — Capture scope:** HTTP boundary only (this proposal), or also Live actions and Fusion IPC in phase 1?
-- **D2 — Replay artifact:** (a) `aurora replay <bundle>` using the same build (proposed), or (b) a standalone runner binary that embeds the bundle and app, shippable to the developer as a single file.
-- **D3 — Bodies by default:** keep bodies out unless `--record-bodies` is given (proposed), or include bodies and redact only known secret fields?
-- **D4 — Clock and randomness:** capture and replay the runtime's clock and seed (proposed), or record them as observations only and report divergence?
-- **D5 — Retention:** the ring buffer size default (proposed 200 requests), and whether crash dumps are written automatically.
+## 11. Limits to state when sharing a bundle
 
-## 6. Verification plan (once decisions are made)
-
-- Round-trip test: record a fixed request sequence against the example apps, replay it, and require byte-identical responses.
-- Adversarial tests: truncated bundle, bad checksum, oversized section, unknown version, build-hash mismatch, redaction of `Authorization` and `Cookie`, and a request body that is not valid UTF-8.
-- Replay must not open outbound connections (verified in tests with a sandboxed network namespace).
-- Results recorded in `docs/BENCHMARKS.md` style if any overhead number is claimed (`AGENTS.md` §5). No overhead claim is made until measured.
-
-## 7. Status of work
-
-- Nothing implemented. Existing capabilities used as hook points: HTTP parser in `native/aurora_http.c`, request dispatch in `src/web/mod.artha`, Shield policy in `src/shield/mod.artha`.
+- Only the sequence of HTTP requests and their status and content types is reproduced. Timing, concurrency, and external services are not.
+- Bodies are excluded by default. A bug that depends on a body will show as INCONCLUSIVE unless the reporter opted in.
+- Cookies and authorization are never recorded. Any request that carried them is INCONCLUSIVE on replay.
+- The redaction report lists names of removed fields, never their values. Review it before sending a bundle.
