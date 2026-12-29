@@ -23,7 +23,9 @@ SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_DIMENSION = 4096
 MAX_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_BYTES = 64 * 1024 * 1024          # decompressed scanline bytes; bounds zlib expansion
-ALLOWED_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"pHYs", b"tRNS"})
+# bKGD is a background colour hint (no text or metadata). WebKit snapshots carry it, so it is allowed;
+# text and metadata chunks (tEXt, zTXt, iTXt, eXIf, tIME, ...) stay refused.
+ALLOWED_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"pHYs", b"tRNS", b"bKGD"})
 
 # color type -> (channels, allowed bit depths)
 _COLOR = {0: (1, (8, 16)), 2: (3, (8, 16)), 3: (1, (8,)), 4: (2, (8, 16)), 6: (4, (8, 16))}

@@ -1,4 +1,5 @@
 #include "aurora_fusion.h"
+#include "aurora_replay_ui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -422,7 +423,133 @@ typedef struct {
     double t_load_finished_ms;
     double t_app_ready_ms;
     uint8_t perf_emitted;
+    /* Replay (ADR-020). replay_cfg is NULL unless Replay is compiled in and enabled. */
+    const AuroraReplayConfig *replay_cfg;
+    AuroraReplaySession replay;
+    GtkWidget *replay_label;
+    guint replay_tick_id;
 } FusionRuntime;
+
+/* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
+
+static void replay_update_label(FusionRuntime *rt) {
+    if (!rt->replay_label) return;
+    if (!rt->replay.recording) {
+        gtk_widget_set_visible(rt->replay_label, FALSE);
+        return;
+    }
+    double secs = 0.0;
+    if (rt->replay.started_ms > 0.0) {
+        secs = (aurora_fusion_monotonic_ms() - rt->replay.started_ms) / 1000.0;
+    }
+    unsigned total = (unsigned)secs;
+    char text[160];
+    snprintf(text, sizeof(text), "REC %02u:%02u  events %u  screenshots %u   F10 capture",
+             (total / 60u) % 100u, total % 60u, rt->replay.events, rt->replay.shots);
+    gtk_label_set_text(GTK_LABEL(rt->replay_label), text);
+    gtk_widget_set_visible(rt->replay_label, TRUE);
+}
+
+static gboolean replay_tick(gpointer user_data) {
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    replay_update_label(rt);
+    if (!rt->replay.recording) {
+        rt->replay_tick_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void replay_start(FusionRuntime *rt) {
+    if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) {
+        fprintf(stderr, "[aurora:replay] could not start a recording session (directory or permissions)\n");
+        return;
+    }
+    aurora_replay_event(&rt->replay, "recording", "STARTED", "user started recording");
+    replay_update_label(rt);
+    if (rt->replay_tick_id == 0) {
+        rt->replay_tick_id = g_timeout_add_seconds(1, replay_tick, rt);
+    }
+}
+
+static void replay_stop(FusionRuntime *rt, const char *reason) {
+    if (!rt->replay.recording) return;
+    aurora_replay_event(&rt->replay, "recording", "COMPLETED", reason);
+    aurora_replay_session_stop(&rt->replay);
+    replay_update_label(rt);
+    if (rt->replay_tick_id != 0) {
+        g_source_remove(rt->replay_tick_id);
+        rt->replay_tick_id = 0;
+    }
+    fprintf(stderr, "[aurora:replay] recording stopped; review pending in %s\n", rt->replay.dir);
+}
+
+static cairo_status_t replay_png_writer(void *closure, const unsigned char *data, unsigned int length) {
+    GByteArray *buf = (GByteArray *)closure;
+    if (buf->len + length > AURORA_REPLAY_MAX_PNG_BYTES) {
+        return CAIRO_STATUS_WRITE_ERROR;   /* bounded: a larger image is never stored */
+    }
+    g_byte_array_append(buf, data, length);
+    return CAIRO_STATUS_SUCCESS;
+}
+
+static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpointer user_data) {
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    GError *err = NULL;
+    cairo_surface_t *surface = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(source), result, &err);
+    if (!surface) {
+        aurora_replay_event(&rt->replay, "screenshot", "FAILED", "webview snapshot unavailable");
+        if (err) g_error_free(err);
+        replay_update_label(rt);
+        return;
+    }
+    GByteArray *png = g_byte_array_new();
+    cairo_status_t cs = cairo_surface_write_to_png_stream(surface, replay_png_writer, png);
+    cairo_surface_destroy(surface);
+    if (cs != CAIRO_STATUS_SUCCESS || png->len == 0) {
+        aurora_replay_event(&rt->replay, "screenshot", "FAILED", "image too large or not encodable");
+        rt->replay.refused_shots++;
+    } else {
+        int32_t rc = aurora_replay_store_shot(rt->replay_cfg, &rt->replay, png->data, png->len);
+        if (rc == AURORA_REPLAY_OK) {
+            aurora_replay_event(&rt->replay, "screenshot", "COMPLETED", "screenshot of the application window stored");
+        } else {
+            aurora_replay_event(&rt->replay, "screenshot", "FAILED", "refused by the sanitiser; nothing stored");
+        }
+    }
+    g_byte_array_free(png, TRUE);
+    replay_update_label(rt);
+}
+
+static gboolean on_replay_key_press(GtkWidget *widget, GdkEventKey *event, gpointer user_data) {
+    (void)widget;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    int32_t action = AURORA_REPLAY_ACTION_NONE;
+    if (aurora_replay_match(rt->replay_cfg, event->keyval, event->state, &action) != AURORA_REPLAY_OK) {
+        return FALSE;
+    }
+    if (action == AURORA_REPLAY_ACTION_TOGGLE) {
+        if (rt->replay.recording) replay_stop(rt, "user stopped recording");
+        else replay_start(rt);
+        return TRUE;
+    }
+    if (action == AURORA_REPLAY_ACTION_SHOT && rt->replay.recording) {
+        webkit_web_view_get_snapshot(rt->webview, WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_NONE,
+                                     NULL, on_replay_snapshot_ready, rt);
+        return TRUE;
+    }
+    return FALSE;   /* not ours: the page receives the key as usual */
+}
+
+static void on_replay_window_destroy(GtkWidget *widget, gpointer user_data) {
+    (void)widget;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (rt->replay.recording) {
+        aurora_replay_event(&rt->replay, "application_shutdown", "INTERRUPTED",
+                            "window closed during recording; kept for review");
+        replay_stop(rt, "recording ended with the window");
+    }
+}
 
 static void emit_perf_json(FusionRuntime *rt) {
     if (!rt->opts || !rt->opts->perf_log || rt->perf_emitted) return;
@@ -765,7 +892,8 @@ static gboolean on_auto_close_timer(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts) {
+int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts,
+                                    const AuroraReplayConfig *replay) {
     double t_start = aurora_fusion_monotonic_ms();
     int32_t vc = aurora_fusion_validate_config(cfg);
     if (vc != AURORA_FUSION_OK) {
@@ -883,7 +1011,26 @@ int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDe
     g_signal_connect(window, "configure-event", G_CALLBACK(on_configure_event), &rt);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
-    gtk_container_add(GTK_CONTAINER(window), webview);
+    if (replay && replay->enabled) {
+        /* Replay is active only when the build enabled it. The indicator is a child of the web view overlay. */
+        rt.replay_cfg = replay;
+        GtkWidget *overlay = gtk_overlay_new();
+        gtk_container_add(GTK_CONTAINER(overlay), webview);
+        GtkWidget *label = gtk_label_new("");
+        gtk_widget_set_halign(label, GTK_ALIGN_END);
+        gtk_widget_set_valign(label, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(label, 8);
+        gtk_widget_set_margin_end(label, 8);
+        gtk_widget_set_can_focus(label, FALSE);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), label);
+        gtk_widget_set_no_show_all(label, TRUE);
+        rt.replay_label = label;
+        g_signal_connect(window, "key-press-event", G_CALLBACK(on_replay_key_press), &rt);
+        g_signal_connect(window, "destroy", G_CALLBACK(on_replay_window_destroy), &rt);
+        gtk_container_add(GTK_CONTAINER(window), overlay);
+    } else {
+        gtk_container_add(GTK_CONTAINER(window), webview);
+    }
     if (opts && opts->start_fullscreen) {
         gtk_window_fullscreen(GTK_WINDOW(window));
     }
@@ -900,6 +1047,10 @@ int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDe
     if (timer_id > 0) {
         g_source_remove(timer_id);
     }
+    if (rt.replay_tick_id != 0) {
+        g_source_remove(rt.replay_tick_id);
+        rt.replay_tick_id = 0;
+    }
     if (assets_root_fd >= 0) {
         close(assets_root_fd);
     }
@@ -909,11 +1060,23 @@ int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDe
     return AURORA_FUSION_OK;
 }
 
+int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts) {
+    return aurora_fusion_run_recording(cfg, opts, NULL);
+}
+
 int32_t aurora_fusion_run(const AuroraFusionConfig *cfg) {
     return aurora_fusion_run_v2(cfg, NULL);
 }
 
 #else
+
+int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts,
+                                    const AuroraReplayConfig *replay) {
+    (void)cfg;
+    (void)opts;
+    (void)replay;
+    return AURORA_FUSION_ERR_UNSUPPORTED;
+}
 
 int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts) {
     (void)cfg;

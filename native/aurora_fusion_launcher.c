@@ -6,6 +6,7 @@
  */
 
 #include "aurora_fusion.h"
+#include "aurora_replay_generated.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -14,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -42,6 +45,40 @@ static int find_sibling_web_bin(char *out, size_t cap) {
     if (base_len + 1 > cap) return -1;
     memcpy(out, self_path, base_len);
     out[base_len] = '\0';
+    return 0;
+}
+
+/* Creates dir if needed with the given mode and requires it to be a real directory owned by us. */
+static int ensure_owned_dir(const char *path, mode_t mode) {
+    struct stat st;
+    if (mkdir(path, mode) != 0 && errno != EEXIST) return -1;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if (st.st_uid != getuid()) return -1;
+    return 0;
+}
+
+/* Replay session root: $XDG_STATE_HOME/aurora/replay, else $HOME/.local/state/aurora/replay. Returns 0 on success. */
+static int replay_session_root(char *out, size_t cap) {
+    const char *state = getenv("XDG_STATE_HOME");
+    const char *home = getenv("HOME");
+    char base[PATH_MAX];
+    if (state && state[0] == '/') {
+        snprintf(base, sizeof(base), "%s", state);
+    } else if (home && home[0] == '/') {
+        snprintf(base, sizeof(base), "%s/.local/state", home);
+    } else {
+        return -1;
+    }
+    char aurora_dir[PATH_MAX], replay_dir[PATH_MAX];
+    snprintf(aurora_dir, sizeof(aurora_dir), "%s/aurora", base);
+    snprintf(replay_dir, sizeof(replay_dir), "%s/replay", aurora_dir);
+    if (ensure_owned_dir(base, 0755) != 0) return -1;
+    if (ensure_owned_dir(aurora_dir, 0755) != 0) return -1;
+    if (ensure_owned_dir(replay_dir, 0700) != 0) return -1;
+    struct stat rst;
+    if (lstat(replay_dir, &rst) != 0 || (rst.st_mode & 077) != 0) return -1;   /* recordings: owner only */
+    if (strlen(replay_dir) + 1 > cap) return -1;
+    memcpy(out, replay_dir, strlen(replay_dir) + 1);
     return 0;
 }
 
@@ -150,7 +187,20 @@ int main(void) {
         .allowed_capability_count = 1,
     };
 
-    int32_t rc = aurora_fusion_run(&cfg);
+    /* Replay (ADR-020): compiled in always, active only when aurora.toml enables it. A missing or unsafe
+     * session root turns Replay off for this run and is reported; the application still starts. */
+    AuroraReplayConfig replay = aurora_replay_gen;
+    char replay_root[PATH_MAX];
+    int32_t rc;
+    if (replay.enabled && replay_session_root(replay_root, sizeof(replay_root)) == 0) {
+        replay.session_root = replay_root;
+        rc = aurora_fusion_run_recording(&cfg, NULL, &replay);
+    } else {
+        if (replay.enabled) {
+            fprintf(stderr, "[aurora:replay] disabled for this run: no private session directory available\n");
+        }
+        rc = aurora_fusion_run_recording(&cfg, NULL, NULL);
+    }
     kill(pid, SIGTERM);
     waitpid(pid, NULL, 0);
     return rc == AURORA_FUSION_OK ? 0 : 1;

@@ -157,8 +157,7 @@ static int run_sanitiser(const AuroraReplayConfig *cfg, const uint8_t *png, size
     if (pid == 0) {
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        /* stderr is inherited: the helper prints only short refusal reasons, never image bytes. */
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
         execl(cfg->helper_python, cfg->helper_python, "-I", cfg->helper_script,
               "mask", "--regions", cfg->regions_json, (char *)NULL);

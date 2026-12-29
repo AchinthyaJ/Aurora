@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "aurora_replay_ui.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -96,6 +98,11 @@ double aurora_fusion_monotonic_ms(void);
  * -DAURORA_FUSION_ENABLE_WEBKIT. Returns AURORA_FUSION_ERR_UNSUPPORTED otherwise. */
 int32_t aurora_fusion_run(const AuroraFusionConfig *cfg);
 int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts);
+
+/* Same window as run_v2, with Aurora Replay (ADR-020) enabled when replay != NULL and replay->enabled.
+ * Shortcuts only work while this window has focus. Compiled out when AURORA_FUSION_ENABLE_WEBKIT is off. */
+int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts,
+                                    const AuroraReplayConfig *replay);
 
 #ifdef __cplusplus
 }

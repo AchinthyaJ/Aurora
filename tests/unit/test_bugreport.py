@@ -588,6 +588,18 @@ def test_existing_replay_bundles_still_validate() -> None:
 
 # --- Sanitiser helper (the native host's only path for screenshot bytes) ---------------------
 
+def test_bkgd_colour_hint_is_accepted_but_text_chunks_are_not() -> None:
+    base = _png(8, 8)
+    with_bkgd = _chunk_insert_before_iend(base, b"bKGD", b"\x00\x00")
+    pngsafe.validate(with_bkgd)
+    assert pngsafe.validate(with_bkgd).width == 8
+    try:
+        pngsafe.validate(_chunk_insert_before_iend(base, b"tEXt", b"k\x00v"))
+        raise AssertionError("tEXt must be refused")
+    except pngsafe.PngError as exc:
+        assert "not allowed" in str(exc)
+
+
 def _helper(args: list[str], data: bytes) -> tuple[int, bytes, str]:
     import subprocess
     r = subprocess.run([sys.executable, str(CLI_DIR / "replay_capture.py"), *args], input=data,

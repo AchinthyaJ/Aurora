@@ -204,14 +204,18 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Recording state machine (`IDLE`, `RECORDING`, `REVIEW`, `CLOSED`) | `IMPLEMENTED` | Recording needs `start()`; cancel and delete remove everything. |
 | Bounded events (1000) and indicator data | `IMPLEMENTED` | Drops are counted. |
 | Bounded screenshot store (count, bytes, dimensions, per-session total) | `IMPLEMENTED` | Private directory, `0700`/`0600` on POSIX. |
-| Strict PNG validation (`pngsafe.py`) | `IMPLEMENTED` | Chunk CRCs, chunk allowlist (text chunks refused), IHDR combinations, exact decompressed size (bounded zlib), filter bytes, trailing data, truncation at every cut. Pure Python. |
+| Strict PNG validation (`pngsafe.py`) | `IMPLEMENTED` | Chunk CRCs, chunk allowlist (text and metadata chunks refused; `bKGD`, a background colour hint that WebKit writes, is allowed), IHDR combinations, exact decompressed size (bounded zlib), filter bytes, trailing data, truncation at every cut. Pure Python. |
 | Review: preview, delete one screenshot | `IMPLEMENTED` | Review only after stopping. |
 | `AURBUG1` container and strict reader | `IMPLEMENTED` | Adversarial tests in `test_bugreport.py`. |
 | Offline, escaped `report.html` (CSP `default-src 'none'`) | `IMPLEMENTED` | Descriptions and names are escaped. |
-| Sensitive-region masking | `IMPLEMENTED` (limited) | Rectangles are blanked on decoded pixels, then re-encoded and re-decoded to prove every masked pixel is blank. Supported: non-interlaced colour types 0, 2, 4, 6 at 8 or 16 bits. Palette, interlaced and sub-byte images are refused (fail closed). |
-| Native shortcut registration in Fusion (GTK key handler) | `DEFERRED` | Requires `native/aurora_fusion.c` changes and a GUI test. |
-| Native window screenshot (WebKit snapshot) | `DEFERRED` | Linux API present (`webkit_web_view_get_snapshot`, verified in the installed library), not wired. |
-| Recording indicator and report dialog (GUI) | `DEFERRED` | |
+| Sensitive-region masking | `IMPLEMENTED` (limited) | Rectangles are blanked on decoded pixels, then re-encoded and re-decoded to prove every masked pixel is blank. Supported: non-interlaced colour types 0, 2, 4, 6 at 8 or 16 bits. Palette, interlaced and sub-byte images are refused (fail closed). Region coordinates are in pixels of the captured page image, not the screen. Verified live: a 40×20 region at the top-left of a real capture was blanked. |
+| Native recording core (`native/aurora_replay_ui.c`, GTK-free) | `IMPLEMENTED` | Shortcut matching (Caps Lock ignored, disabled config inert), owner-only session directories, fixed-vocabulary event lines, screenshots only through the sanitiser. Tested plain and under ASan/UBSan: `make test-native-replay`. |
+| Screenshot sanitiser helper (`src/cli/replay_capture.py`) | `IMPLEMENTED` | Reads a PNG on stdin, writes a validated, masked PNG on stdout, or refuses with status 2 and no output. Tested through real subprocess pipes. |
+| Native shortcuts in Fusion (window key handler, not global) | `PARTIAL` | Default `Shift+Super+F6` toggles recording and `F10` captures while the Fusion window has focus. Verified live under Hyprland (Wayland). Not done: runtime remapping (the config key is validated but the shortcut is fixed at build time from `aurora.toml`), non-US keyboard layouts. |
+| Native window screenshot (WebKit snapshot) | `PARTIAL` | `webkit_web_view_get_snapshot` of the visible page, sanitised and stored `0600`. Verified live: a real capture was masked and stored. Refused images leave no file. Not done: benchmarks of capture cost. |
+| Recording indicator (in-window label) | `PARTIAL` | Overlay label showing elapsed time, events, screenshots. Verified by screenshot. Excluded from captures (the page snapshot does not include the overlay). The report review and export dialog is `DEFERRED`. |
+| Live recording to review hand-off | `PARTIAL` | Stopping recording writes a completed event and keeps the directory for review. Window close during recording is recorded as `INTERRUPTED`. Not done: the Python finalise/export step is not yet called from the host. |
+| Report review dialog and export from the host | `DEFERRED` | |
 | Crash and startup recovery | `DEFERRED` | |
 | Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
 | `reproduce.artha` harness generation | `DEFERRED` | |
