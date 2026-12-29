@@ -21,6 +21,10 @@ Copy the entire output directory, including the sibling assets folder and WebVie
 
 ## Project contract
 
+The optional `[fusion.windows]` table accepts boolean `borderless` and `rounded_corners` flags and paired integer `min_width` and `min_height` values. Fugo uses its own title bar and a 960 by 580 minimum. Other projects retain native window decorations by default.
+
+When you specify `fusion.allowed_origins`, each mode requires its own entry. Use `http://127.0.0.1` to enable the optional backend mode. The running host restricts navigation to the actual port reported by the child. Local mode requires one of the two local origins below.
+
 - Provide an `index.html` in `server.public_dir` (default `public`). Use relative asset URLs so Linux and Windows can load the same files. Packaging rejects linked files and directories, parent traversal and files larger than 16 MiB. Treat the installed asset directory as trusted application code.
 - The launcher reads build-time values for the Fusion title, dimensions, resizability, desktop ID and capabilities. Names and IDs accept 1–48 ASCII letters, digits, underscores or hyphens, excluding reserved Windows device names. Give each application a distinct ID.
 - WebView2 maps the packaged directory to `https://app.aurora.invalid/index.html` without opening a TCP port. An explicit `fusion.allowed_origins` must include `aurora://app` or `https://app.aurora.invalid`. The launcher allows only the mapped origin in local mode. Supply a Content Security Policy in HTML as Fugo does. The Linux response-header override and SVG window icon are unavailable on Windows.

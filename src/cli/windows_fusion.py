@@ -59,9 +59,24 @@ def compiler_env():
 
 def config_header(manifest):
     f = manifest.fusion
-    if "allowed_origins" in manifest.raw.get("fusion", {}) and not any(
-            origin in ("aurora://app", "https://app.aurora.invalid") for origin in f.allowed_origins):
-        raise ValueError("fusion.allowed_origins must allow the local app origin")
+    fusion = manifest.raw.get("fusion", {})
+    options = fusion.get("windows", {})
+    if not isinstance(options, dict):
+        raise ValueError("fusion.windows must be a table")
+    width, height = options.get("min_width", 0), options.get("min_height", 0)
+    borderless = options.get("borderless", False)
+    rounded = options.get("rounded_corners", False)
+    if type(borderless) is not bool or type(rounded) is not bool:
+        raise ValueError("Windows decoration flags must be booleans")
+    if (type(width) is not int or type(height) is not int or
+            not (0 <= width <= f.width and 0 <= height <= f.height) or bool(width) != bool(height)):
+        raise ValueError("set both Windows minimum dimensions within the initial window size")
+    implicit = "allowed_origins" not in fusion
+    local = implicit or any(origin in ("aurora://app", "https://app.aurora.invalid")
+                            for origin in f.allowed_origins)
+    backend = implicit or "http://127.0.0.1" in f.allowed_origins
+    if not (local or backend):
+        raise ValueError("fusion.allowed_origins must allow local assets or loopback")
     app_id = f.desktop_id or manifest.name
     for name in (manifest.name, app_id):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", name) or re.fullmatch(
@@ -82,6 +97,12 @@ def config_header(manifest):
 #define FUSION_WIDTH {f.width}
 #define FUSION_HEIGHT {f.height}
 #define FUSION_RESIZABLE {int(f.resizable)}
+#define FUSION_MIN_WIDTH {width}
+#define FUSION_MIN_HEIGHT {height}
+#define FUSION_BORDERLESS {int(borderless)}
+#define FUSION_ROUNDED {int(rounded)}
+#define FUSION_LOCAL {int(local)}
+#define FUSION_BACKEND {int(backend)}
 static const char *const fusion_caps[] = {{{caps}nullptr}};
 """
 

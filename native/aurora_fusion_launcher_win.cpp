@@ -512,6 +512,10 @@ int wmain(int argc, wchar_t **argv) {
     if (!parse_args(argc, argv, &cli)) {
         return 1;
     }
+    if (!(cli.backend_mode ? FUSION_BACKEND : FUSION_LOCAL)) {
+        std::fprintf(stderr, "[aurora:fusion] selected mode denied by fusion.allowed_origins\n");
+        return 1;
+    }
 
     std::wstring base_path;
     if (!resolve_base_path(base_path)) {
@@ -583,6 +587,10 @@ int wmain(int argc, wchar_t **argv) {
     cfg.allowed_capability_count = cap_count;
 
     AuroraFusionDesktopOpts opts{};
+    opts.min_width = FUSION_MIN_WIDTH;
+    opts.min_height = FUSION_MIN_HEIGHT;
+    opts.borderless = FUSION_BORDERLESS;
+    opts.rounded_corners = FUSION_ROUNDED;
     opts.assets_dir = cli.backend_mode ? nullptr : assets_dir_utf8.c_str();
     opts.app_id = FUSION_APP_ID;
     opts.auto_close_ms = cli.auto_close_ms;

@@ -55,3 +55,9 @@ capabilities = [
 ]
 icon = "public/assets/fugo-icon.svg"
 desktop_id = "fugo-desktop"
+
+[fusion.windows]
+min_width = 960
+min_height = 580
+borderless = true
+rounded_corners = true

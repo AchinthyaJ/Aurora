@@ -57,6 +57,12 @@ class PackagingTests(unittest.TestCase):
         m.fusion.allowed_origins = []
         with self.assertRaises(ValueError):
             config_header(m)
+        m.fusion.allowed_origins = ["http://127.0.0.1"]
+        self.assertIn("FUSION_LOCAL 0", config_header(m))
+        self.assertIn("FUSION_BACKEND 1", config_header(m))
+        m.raw["fusion"]["windows"] = {"min_width": 500}
+        with self.assertRaises(ValueError):
+            config_header(m)
 
     def test_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -86,6 +92,7 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             events = [json.loads(line) for line in result.stderr.splitlines() if line.startswith("{")]
             self.assertTrue(any(e.get("app_ready_ms", -1) >= 0 for e in events), result.stderr)
+            self.assertEqual(events[0]["borderless_active"], 1)
             self.check_settings_ipc(exe)
 
     def check_settings_ipc(self, exe):
