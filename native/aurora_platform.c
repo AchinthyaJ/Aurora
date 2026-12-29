@@ -34,13 +34,13 @@ int32_t aurora_platform_check_target(const char *triple) {
 
 static const char *reason_for(const char *triple) {
     if (triple_is(triple, AURORA_PLATFORM_TRIPLE_WINDOWS_X86_64)) {
-        return "Windows x86-64 (WebView2): arthac can emit COFF objects with --target, but no "
-               "Win32 link step or WebView2 adapter exists yet; adapter DEFERRED (docs/CROSS_PLATFORM.md).";
+        return "Windows x86-64 (WebView2): arthac 0.2.0 has no PE/COFF target and no "
+               "Win32 linker path; adapter DEFERRED (docs/CROSS_PLATFORM.md section 2.2).";
     }
     if (triple_is(triple, AURORA_PLATFORM_TRIPLE_MACOS_ARM64)
         || triple_is(triple, AURORA_PLATFORM_TRIPLE_MACOS_X86_64)) {
-        return "macOS (WKWebView): arthac can emit Mach-O objects with --target, but no "
-               "Apple link step or WKWebView adapter exists yet; adapter DEFERRED (docs/CROSS_PLATFORM.md).";
+        return "macOS (WKWebView): arthac 0.2.0 has no Mach-O target and no AArch64 or "
+               "Apple linker path; adapter DEFERRED (docs/CROSS_PLATFORM.md section 2.2).";
     }
     if (triple_is(triple, AURORA_PLATFORM_TRIPLE_LINUX_X86_64)) {
         return "Linux x86-64 target has no desktop adapter on this host "
