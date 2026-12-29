@@ -385,7 +385,7 @@ def compile_native_objs(build_dir: Path, profile: str, sanitize: bool) -> list[P
                   "-std=c11", "-D_GNU_SOURCE", "-fstack-protector-strong"] + ll_cf
 
     objs: list[Path] = []
-    for name in ("aurora_sys", "aurora_http", "aurora_shield"):
+    for name in ("aurora_sys", "aurora_net", "aurora_http", "aurora_shield"):  # aurora_net: web listener only
         src = NATIVE_DIR / f"{name}.c"
         hdr = NATIVE_DIR / f"{name}.h"
         obj = build_dir / f"{name}.o"
@@ -556,6 +556,18 @@ def print_aot_report(entry_dir: Path, templates_compiled: int, public_dir: Path,
 
 _GDK_MODS = {"Ctrl": "GDK_CONTROL_MASK", "Alt": "GDK_MOD1_MASK", "Shift": "GDK_SHIFT_MASK", "Super": "GDK_SUPER_MASK"}
 
+# Capabilities the Fusion host implements (native/aurora_fusion.c). Anything else in [fusion] is refused.
+KNOWN_FUSION_CAPABILITIES = frozenset({
+    "window.minimize", "window.toggle_maximize", "window.toggle_fullscreen", "window.close",
+    "window.begin_drag", "window.get_state", "app.ready", "app.get_info",
+    "settings.load", "settings.save", "dialog.alert",
+})
+
+# The desktop host serves exactly one origin, through the in-process zero-port aurora:// scheme (ADR-017).
+# No TCP listener is created, and no other origin is accepted.
+FUSION_ORIGIN = "aurora://app"
+FUSION_START_URL = "aurora://app/index.html"
+
 
 def _gdk_key(key: str) -> str:
     import re as _re
@@ -571,77 +583,114 @@ def _gdk_mods(shortcut) -> str:
     return "(" + " | ".join(names) + ")" if names else "0"
 
 
-# Capabilities the Fusion host implements (native/aurora_fusion.c). Anything else in [fusion] is refused.
-KNOWN_FUSION_CAPABILITIES = frozenset({
-    "window.minimize", "window.toggle_maximize", "window.toggle_fullscreen", "window.close",
-    "window.begin_drag", "window.get_state", "app.ready", "app.get_info",
-    "settings.load", "settings.save", "dialog.alert",
-})
-
-
 def _c_string(value: str, label: str, limit: int) -> str:
     if not value or len(value) > limit or not all(0x20 <= ord(c) < 0x7F for c in value) or any(c in '"\\' for c in value):
         raise SystemExit(f"error: [fusion] {label} must be printable ASCII, at most {limit} characters, without quotes or backslashes")
     return '"' + value + '"'
 
 
-def _fusion_window_lines(raw: dict) -> list[str]:
-    """Window settings for the desktop launcher, from [fusion]. Validated and fail-closed (ADR-017)."""
+def _bool_setting(fusion: dict, key: str, default: bool) -> int:
+    value = fusion.get(key, default)
+    if type(value) is not bool:
+        raise SystemExit(f"error: [fusion] {key} must be true or false")
+    return 1 if value else 0
+
+
+def _int_setting(fusion: dict, key: str, default: int, low: int, high: int) -> int:
+    value = fusion.get(key, default)
+    if type(value) is not int or not (low <= value <= high):
+        raise SystemExit(f"error: [fusion] {key} must be an integer from {low} to {high}")
+    return value
+
+
+def fusion_settings(raw: dict, project: Path) -> dict:
+    """Validated desktop window settings from [fusion] in aurora.toml. Fail-closed (ADR-017)."""
+    import re as _re
     fusion = raw.get("fusion", {}) or {}
-    title = str(fusion.get("title", raw.get("name", "Aurora App")))
-    width = fusion.get("width", 1024)
-    height = fusion.get("height", 720)
-    if type(width) is not int or type(height) is not int or not (320 <= width <= 8192) or not (240 <= height <= 8192):
-        raise SystemExit("error: [fusion] width and height must be integers between 320..8192 and 240..8192")
+    if not isinstance(fusion, dict):
+        raise SystemExit("error: [fusion] must be a table")
     caps = fusion.get("capabilities", ["dialog.alert"])
     if not isinstance(caps, list) or any(not isinstance(c, str) for c in caps):
         raise SystemExit("error: [fusion] capabilities must be a list of strings")
     unknown = sorted(set(caps) - KNOWN_FUSION_CAPABILITIES)
     if unknown:
         raise SystemExit(f"error: [fusion] unknown capabilities: {', '.join(unknown)}")
-    cap_items = ", ".join(_c_string(c, "capability", 64) for c in sorted(set(caps))) or "NULL"
-    return [
-        f"#define AURORA_GEN_TITLE {_c_string(title, 'title', 80)}",
-        f"#define AURORA_GEN_WIDTH {width}",
-        f"#define AURORA_GEN_HEIGHT {height}",
-        f"#define AURORA_GEN_RESIZABLE {1 if fusion.get('resizable', True) else 0}",
-        f"static const char *const aurora_gen_caps[] = {{{cap_items}}};",
-        f"#define AURORA_GEN_CAP_COUNT {len(set(caps))}u",
-    ]
+    origins = fusion.get("allowed_origins", [FUSION_ORIGIN])
+    if origins != [FUSION_ORIGIN]:
+        raise SystemExit(f'error: [fusion] allowed_origins must be ["{FUSION_ORIGIN}"]: the desktop host serves only the zero-port origin')
+    app_id = str(fusion.get("desktop_id", project.name))
+    if not _re.fullmatch(r"[A-Za-z0-9_-]{1,48}", app_id):
+        raise SystemExit("error: [fusion] desktop_id must match [A-Za-z0-9_-]{1,48}")
+    icon = str(fusion.get("icon", ""))
+    icon_rel = ""
+    if icon:
+        if not icon.startswith("public/") or ".." in icon.split("/") or icon.startswith("/"):
+            raise SystemExit("error: [fusion] icon must be a file under public/ with no '..' segments")
+        icon_rel = icon[len("public/"):]
+    return {
+        "title": str(fusion.get("title", raw.get("name", project.name))),
+        "width": _int_setting(fusion, "width", 1024, 320, 8192),
+        "height": _int_setting(fusion, "height", 720, 240, 8192),
+        "min_width": _int_setting(fusion, "min_width", 0, 0, 8192),
+        "min_height": _int_setting(fusion, "min_height", 0, 0, 8192),
+        "resizable": _bool_setting(fusion, "resizable", True),
+        "borderless": _bool_setting(fusion, "borderless", False),
+        "rounded_corners": _bool_setting(fusion, "rounded_corners", False),
+        "start_fullscreen": _bool_setting(fusion, "start_fullscreen", False),
+        "caps": sorted(set(caps)),
+        "app_id": app_id,
+        "icon_rel": icon_rel,
+    }
 
 
-def write_replay_config_header(project: Path, out_dir: Path) -> Path:
-    """Writes aurora_replay_generated.h from the validated [replay] table and the [fusion] window settings.
-    Always written, so the launcher compiles the same way with or without Replay; enabled = 0 keeps it inactive (ADR-020)."""
+def write_generated_header(project: Path, out_dir: Path, assets_rel: str) -> Path:
+    """Writes aurora_generated.h: window settings from [fusion] and the Replay config from [replay].
+    Replay stays inactive unless enabled (ADR-020). Regions are escaped, never dropped."""
     import recording
     from manifest import load_manifest
     raw = load_manifest(project).raw
     cfg = recording.load_config(raw.get("replay"))
+    fs = fusion_settings(raw, project)
     helper_script = REPO_ROOT / "src" / "cli" / "replay_capture.py"
     python = shutil.which("python3") or sys.executable
-    for label, value in (("helper script", str(helper_script)), ("helper python", python)):
-        if any(c in value for c in '"\\') or not value.startswith("/") or any(ord(c) < 0x20 for c in value):
-            raise SystemExit(f"error: {label} path cannot be embedded safely: {value!r}")
-    # Regions were validated as integer rectangles; escape the JSON for a C string literal. Never drop them:
-    # silently removing a requested mask would be a fail-open.
+    for label, value in (("helper script", str(helper_script)), ("helper python", python), ("assets path", assets_rel)):
+        if any(c in value for c in '"\\') or not value.startswith("/") and label != "assets path" or any(ord(c) < 0x20 for c in value):
+            raise SystemExit(f"error: {label} cannot be embedded safely: {value!r}")
     regions = json.dumps(cfg.sensitive_regions, sort_keys=True, separators=(",", ":"))
     regions_c = regions.replace("\\", "\\\\").replace('"', '\\"')
+    icon_define = _c_string(fs["icon_rel"], "icon", 200) if fs["icon_rel"] else "NULL"
+    cap_items = ", ".join(_c_string(c, "capability", 64) for c in fs["caps"]) or "NULL"
     out_dir.mkdir(parents=True, exist_ok=True)
-    header = out_dir / "aurora_replay_generated.h"
+    header = out_dir / "aurora_generated.h"
     header.write_text(
-        "/* Generated by aurora build from [replay] in aurora.toml. Do not edit. */\n"
-        "#ifndef AURORA_REPLAY_GENERATED_H\n#define AURORA_REPLAY_GENERATED_H\n"
+        "/* Generated by aurora build from aurora.toml ([fusion], [replay]). Do not edit. */\n"
+        "#ifndef AURORA_GENERATED_H\n#define AURORA_GENERATED_H\n"
         "#include <gdk/gdk.h>\n#include <gdk/gdkkeysyms.h>\n#include \"aurora_replay_ui.h\"\n"
-        + "\n".join(_fusion_window_lines(raw)) + "\n"
+        f"#define AURORA_GEN_TITLE {_c_string(fs['title'], 'title', 80)}\n"
+        f"#define AURORA_GEN_WIDTH {fs['width']}\n"
+        f"#define AURORA_GEN_HEIGHT {fs['height']}\n"
+        f"#define AURORA_GEN_MIN_WIDTH {fs['min_width']}\n"
+        f"#define AURORA_GEN_MIN_HEIGHT {fs['min_height']}\n"
+        f"#define AURORA_GEN_RESIZABLE {fs['resizable']}\n"
+        f"#define AURORA_GEN_BORDERLESS {fs['borderless']}\n"
+        f"#define AURORA_GEN_ROUNDED_CORNERS {fs['rounded_corners']}\n"
+        f"#define AURORA_GEN_START_FULLSCREEN {fs['start_fullscreen']}\n"
+        f"#define AURORA_GEN_APP_ID {_c_string(fs['app_id'], 'desktop_id', 48)}\n"
+        f"#define AURORA_GEN_ORIGIN {_c_string(FUSION_ORIGIN, 'origin', 64)}\n"
+        f"#define AURORA_GEN_START_URL {_c_string(FUSION_START_URL, 'start_url', 128)}\n"
+        f"#define AURORA_GEN_ASSETS_REL {_c_string(assets_rel, 'assets path', 200)}\n"
+        f"#define AURORA_GEN_ICON_REL {icon_define}\n"
+        f"static const char *const aurora_gen_caps[] = {{{cap_items}}};\n"
+        f"#define AURORA_GEN_CAP_COUNT {len(fs['caps'])}u\n"
         f"#define AURORA_REPLAY_GEN_ENABLED {1 if cfg.enabled else 0}\n"
-        f"static const AuroraReplayConfig aurora_replay_gen = {{\n"
+        "static const AuroraReplayConfig aurora_replay_gen = {\n"
         f"    .enabled = {1 if cfg.enabled else 0},\n"
         f"    .debug_keyval = {_gdk_key(cfg.debug_shortcut.key)},\n"
         f"    .debug_mods = {_gdk_mods(cfg.debug_shortcut)},\n"
         f"    .shot_keyval = {_gdk_key(cfg.screenshot_shortcut.key)},\n"
         f"    .shot_mods = {_gdk_mods(cfg.screenshot_shortcut)},\n"
-        f"    .relevant_mods = GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SHIFT_MASK | GDK_SUPER_MASK,\n"
-        f"    .session_root = NULL,\n"
+        "    .relevant_mods = GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SHIFT_MASK | GDK_SUPER_MASK,\n"
+        "    .session_root = NULL,\n"
         f"    .helper_python = \"{python}\",\n"
         f"    .helper_script = \"{helper_script}\",\n"
         f"    .regions_json = \"{regions_c}\",\n"
@@ -650,12 +699,17 @@ def write_replay_config_header(project: Path, out_dir: Path) -> Path:
     return header
 
 
-def build_desktop_launcher(web_bin: Path, profile: str, project: Path) -> Path:
-    """Builds the opt-in Linux WebKit2GTK 4.1 desktop shell (ADR-017).
-    Never called for --web builds; zero GTK/WebKit linkage touches web_bin."""
-    out_bin = web_bin.parent / f"{web_bin.name}-desktop"
-    gen_dir = web_bin.parent / "replay-generated"
-    write_replay_config_header(project, gen_dir)
+def build_desktop_app(web_bin: Path, profile: str, project: Path) -> Path:
+    """Builds the Aurora Fusion desktop app (ADR-017, zero-port): one native binary that opens the window
+    in-process and serves the app's AOT-built assets through aurora://. It has no TCP listener and no
+    web-backend dependency. The web binary is not spawned, and it is not required to run."""
+    name = web_bin.name
+    assets_dir = web_bin.parent / f"{name}-assets" / "public"
+    if not assets_dir.is_dir():
+        raise SystemExit(f"error: AOT assets missing at {assets_dir}; the desktop build uses the same assets as the web build")
+    out_bin = web_bin.parent / f"{name}-desktop"
+    gen_dir = web_bin.parent / "desktop-generated" / name
+    write_generated_header(project, gen_dir, f"{name}-assets/public")
     cf = subprocess.run(["pkg-config", "--cflags", "webkit2gtk-4.1", "gtk+-3.0"], capture_output=True, text=True, check=False)
     lf = subprocess.run(["pkg-config", "--libs", "webkit2gtk-4.1", "gtk+-3.0"], capture_output=True, text=True, check=False)
     if lf.returncode != 0:
@@ -664,10 +718,9 @@ def build_desktop_launcher(web_bin: Path, profile: str, project: Path) -> Path:
     cmd = (
         ["clang"] + opt.split()
         + ["-Wall", "-Wextra", "-Werror", "-std=c11", "-D_GNU_SOURCE",
-           "-DAURORA_FUSION_ENABLE_WEBKIT", f"-I{NATIVE_DIR}"]
+           "-DAURORA_FUSION_ENABLE_WEBKIT", f"-I{NATIVE_DIR}", f"-I{gen_dir}"]
         + cf.stdout.split()
-        + [f"-I{gen_dir}"]
-        + [str(NATIVE_DIR / "aurora_fusion.c"), str(NATIVE_DIR / "aurora_fusion_launcher.c"),
+        + [str(NATIVE_DIR / "aurora_fusion.c"), str(NATIVE_DIR / "aurora_fusion_desktop.c"),
            str(NATIVE_DIR / "aurora_sys.c"), str(NATIVE_DIR / "aurora_replay_ui.c")]
         + find_linker_flag()
         + lf.stdout.split()
@@ -675,9 +728,10 @@ def build_desktop_launcher(web_bin: Path, profile: str, project: Path) -> Path:
     )
     res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
-        raise SystemExit(f"error: desktop launcher build failed for {out_bin}")
-    print(f"[aurora:fusion] built desktop launcher {out_bin}")
+        raise SystemExit(f"error: desktop build failed for {out_bin}")
+    print(f"[aurora:fusion] built desktop app {out_bin}")
     return out_bin
+
 
 
 def build_project(project_dir: Path, profile: str, sanitize: bool = False) -> tuple[Path, Path]:
@@ -1388,7 +1442,7 @@ def main() -> int:
             print(report.format_text())
         web_bin, _ = build_project(args.project, args.profile, args.sanitize)
         if args.desktop:
-            build_desktop_launcher(web_bin, args.profile, args.project.resolve())
+            build_desktop_app(web_bin, args.profile, args.project.resolve())
         return 0
     if args.cmd == "build-file":
         profile = "release" if args.opt in ("o2", "o3") else "dev"

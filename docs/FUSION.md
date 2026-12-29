@@ -3,7 +3,7 @@
 **Status:** `PARTIAL` (**`ADR-017` ratified 2026-12-28** — GTK/WebKitGTK permitted exclusively for `--desktop`; Aurora Web verified zero GTK/WebKit/ArthaGFX linkage via `ldd`). Linux `webkit2gtk-4.1` shell (`native/aurora_fusion.{h,c}`, `native/aurora_fusion_launcher.c`) compiles `-Wall -Wextra -Werror`, passes ASan/UBSan policy tests, and was executed and visually inspected on Wayland (`29,400 B` launcher + `311,688 B` paired backend).
 **ADR:** `ADR-017` (`RATIFIED`, see [DECISIONS.md](DECISIONS.md)).
 
-> **Status note (2026-12-29, option A):** the desktop path is now a launcher over a loopback backend, not the in-process `aurora://` window. `examples/fugo-desktop` was changed accordingly: its `main` serves `public/` and calls no Fusion code, so the web binary links without WebKit. The page's asset URLs are now relative paths. Borderless and rounded-corner window options, and the minimum-size and fullscreen options, are not applied by the launcher. The conflict with ADR-017's "no unauthenticated local HTTP port" sentence is recorded in [DECISIONS.md](DECISIONS.md) and needs an owner decision. The zero-port `aurora://` code path still exists in `aurora_fusion.c` and is still covered by `make test-native`.
+> **Status note (2026-12-29):** the loopback-launcher model was rejected by the owner and is being replaced. Target: a shared application core with two transports. Aurora Web uses HTTP/HTTPS (web-only, no GTK/WebKit). Aurora Fusion uses the in-process `aurora://` resource transport and typed IPC, with no TCP listener. Implementation status is tracked in the commit history and in `docs/REPLAY.md` §13.
 
 ## 1. Unified Architecture
 

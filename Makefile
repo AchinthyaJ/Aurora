@@ -24,9 +24,9 @@ SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 BUILD_DIR := build/$(PROFILE)
 SAN_DIR := build/san
 
-NATIVE_SRCS := native/aurora_sys.c native/aurora_http.c native/aurora_shield.c
-NATIVE_OBJS := $(BUILD_DIR)/aurora_sys.o $(BUILD_DIR)/aurora_http.o $(BUILD_DIR)/aurora_shield.o
-NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_http.o $(SAN_DIR)/aurora_shield.o
+NATIVE_SRCS := native/aurora_sys.c native/aurora_net.c native/aurora_http.c native/aurora_shield.c
+NATIVE_OBJS := $(BUILD_DIR)/aurora_sys.o $(BUILD_DIR)/aurora_net.o $(BUILD_DIR)/aurora_http.o $(BUILD_DIR)/aurora_shield.o
+NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_net.o $(SAN_DIR)/aurora_http.o $(SAN_DIR)/aurora_shield.o
 
 .PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-native-replay examples test-integration test bench ci clean
 

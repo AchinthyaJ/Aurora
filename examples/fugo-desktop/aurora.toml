@@ -1,5 +1,5 @@
 # Aurora Fusion — Fugo Desktop Showcase configuration
-# Demonstrates Aurora Fusion (WebKit2GTK desktop launcher over a loopback origin),
+# Demonstrates Aurora Fusion (borderless WebKit2GTK + aurora:// zero-port asset loading),
 # Aurora Contracts (validated preference & instance DTOs), Aurora AOT (CSS optimization),
 # and Aurora Shield (strict CSP, IPC allowlist, zero shell/FS/HTTP exposure).
 
@@ -38,8 +38,13 @@ dir = "contracts"
 title = "Fugo"
 width = 1280
 height = 720
+min_width = 960
+min_height = 580
 resizable = true
-allowed_origins = ["http://127.0.0.1"]
+borderless = true
+rounded_corners = true
+start_fullscreen = false
+allowed_origins = ["aurora://app"]
 capabilities = [
     "window.minimize",
     "window.toggle_maximize",
