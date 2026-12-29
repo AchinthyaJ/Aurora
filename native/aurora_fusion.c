@@ -1,12 +1,17 @@
 #include "aurora_fusion.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#else
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,6 +23,7 @@ double aurora_fusion_monotonic_ms(void) {
     }
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
+#endif
 
 static int ascii_starts_with_ci(const char *s, const char *prefix) {
     while (*prefix) {
@@ -245,6 +251,8 @@ int32_t aurora_fusion_settings_validate_json(const char *json, size_t len) {
     }
     return AURORA_FUSION_OK;
 }
+
+#ifndef _WIN32
 
 static int32_t resolve_settings_dir(const char *app_id, char *out_dir, size_t cap) {
     if (aurora_fusion_validate_app_id(app_id) != AURORA_FUSION_OK || !out_dir || cap < 32) {
@@ -926,3 +934,5 @@ int32_t aurora_fusion_run(const AuroraFusionConfig *cfg) {
 }
 
 #endif /* AURORA_FUSION_ENABLE_WEBKIT */
+
+#endif /* !_WIN32 */

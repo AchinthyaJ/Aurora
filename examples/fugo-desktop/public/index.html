@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; connect-src 'none'; frame-src 'none'">
   <title>Fugo</title>
-  <link rel="stylesheet" href="aurora://app/styles/app.css">
-  <script src="aurora://app/scripts/app.js" defer></script>
+  <link rel="stylesheet" href="styles/app.css">
+  <script src="scripts/app.js" defer></script>
 </head>
 <body data-accent="emerald" data-vignette="balanced">
   <div class="window-shell" id="window-shell">
@@ -16,7 +17,7 @@
     <!-- Floating custom titlebar & translucent navigation -->
     <header class="topbar" data-fusion-drag>
       <div class="brand" data-fusion-drag>
-        <img src="aurora://app/assets/fugo-icon.svg" alt="" class="brand-mark" width="22" height="22">
+        <img src="assets/fugo-icon.svg" alt="" class="brand-mark" width="22" height="22">
         <span class="brand-name">FUGO</span>
       </div>
 
@@ -85,7 +86,7 @@
           </div>
 
           <p class="hero-note" id="hero-note">
-            Demonstration showcase running natively on Aurora Fusion (<code>aurora://app</code>, zero open TCP ports).<br>
+            Demonstration showcase running natively on Aurora Fusion (local assets, zero open TCP ports).<br>
             No external game processes, authentication, or downloads are performed.
           </p>
 

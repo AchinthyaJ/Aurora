@@ -1052,7 +1052,7 @@ def main() -> int:
     p_build.add_argument("--profile", choices=["dev", "release"], default="dev")
     p_build.add_argument("--sanitize", action="store_true")
     p_build.add_argument("--web", action="store_true", help="Build web HTTP server target (default)")
-    p_build.add_argument("--desktop", action="store_true", help="Build Linux WebKit2GTK 4.1 desktop target (ADR-017 UNRESOLVED)")
+    p_build.add_argument("--desktop", action="store_true", help="Build Linux WebKitGTK or Windows WebView2 desktop target")
     p_build.add_argument("--embed-assets", action="store_true", help="Generate deterministic C .rodata asset table")
     p_build.add_argument("--aot-report", type=Path, default=None, help="Write JSON AOT report path")
     p_build.add_argument("--no-aot", action="store_true", help="Skip AOT optimization pass")
@@ -1107,6 +1107,18 @@ def main() -> int:
     sub.add_parser("test")
 
     args = parser.parse_args()
+    if sys.platform == "win32" and args.cmd in ("build", "dev") and args.desktop:
+        from windows_fusion import build
+        from manifest import ManifestError
+        if args.web or (args.cmd == "build" and (args.sanitize or args.embed_assets or args.aot_report)):
+            parser.error("Windows desktop packages public assets only. Web, sanitizers and AOT outputs are unavailable.")
+        try:
+            launcher = build(args.project, getattr(args, "profile", "dev"))
+            if args.cmd == "dev":
+                return subprocess.run([launcher]).returncode
+            return 0
+        except (OSError, ValueError, ManifestError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"error: Windows desktop build failed: {exc}") from exc
     if args.cmd == "build":
         if args.desktop:
             print("[aurora:fusion] building optional Linux WebKit2GTK 4.1 desktop target (ADR-017)")

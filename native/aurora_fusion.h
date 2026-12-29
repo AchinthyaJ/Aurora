@@ -74,10 +74,10 @@ const char *aurora_fusion_mime_for_path(const char *rel_path);
  * non-objects, unbalanced braces/strings, and payloads > AURORA_FUSION_MAX_SETTINGS_BYTES). */
 int32_t aurora_fusion_settings_validate_json(const char *json, size_t len);
 
-/* Resolves isolated settings path ($XDG_CONFIG_HOME/aurora/<app_id>/settings.json). */
+/* Resolves isolated settings path (under XDG_CONFIG_HOME or Windows LOCALAPPDATA). */
 int32_t aurora_fusion_settings_path(const char *app_id, char *out_path, size_t cap);
 
-/* Safely loads persisted settings (O_NOFOLLOW, regular-file check, size cap).
+/* Safely loads persisted settings (reject links, regular-file check, size cap).
  * If missing or corrupted, copies fallback_json into out_buf and returns AURORA_FUSION_OK
  * (sets *out_recovered = 1 when recovery occurred). */
 int32_t aurora_fusion_settings_load_safe(const char *app_id,
@@ -86,14 +86,14 @@ int32_t aurora_fusion_settings_load_safe(const char *app_id,
                                          size_t out_cap,
                                          int32_t *out_recovered);
 
-/* Atomically writes validated settings JSON (0600 temp file + fsync + rename). */
+/* Atomically writes validated settings JSON (private temp file, flush, replace). */
 int32_t aurora_fusion_settings_save_atomic(const char *app_id, const char *json, size_t len);
 
 /* Monotonic timestamp helper (milliseconds) for startup-stage instrumentation. */
 double aurora_fusion_monotonic_ms(void);
 
-/* Launches a hardened Linux WebKit2GTK 4.1 desktop window when built with
- * -DAURORA_FUSION_ENABLE_WEBKIT. Returns AURORA_FUSION_ERR_UNSUPPORTED otherwise. */
+/* Linux uses WebKit2GTK with AURORA_FUSION_ENABLE_WEBKIT. Windows links the
+ * separate WebView2 host and maps assets_dir to https://app.aurora.invalid/. */
 int32_t aurora_fusion_run(const AuroraFusionConfig *cfg);
 int32_t aurora_fusion_run_v2(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts);
 
