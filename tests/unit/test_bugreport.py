@@ -22,13 +22,27 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 import bugreport as br  # noqa: E402
+import pngsafe  # noqa: E402
 import recording as rec  # noqa: E402
 import replay as rp  # noqa: E402
 
 
 def _png(w: int = 16, h: int = 12) -> bytes:
-    """A PNG header with IHDR dimensions. Only the header is checked; pixel data is never decoded."""
-    return rec.PNG_SIGNATURE + b"\x00\x00\x00\x0dIHDR" + w.to_bytes(4, "big") + h.to_bytes(4, "big") + b"\x08\x06\x00\x00\x00" + b"\x00" * 16
+    """A real, valid RGBA8 PNG with a non-blank pattern."""
+    rgba = bytes(b for y in range(h) for x in range(w) for b in ((x * 13) & 0xFF, (y * 29) & 0xFF, (x ^ y) & 0xFF, 0xFF))
+    return pngsafe.encode_rgba8(w, h, rgba)
+
+
+def _png_raw(w: int, h: int, idat_raw: bytes, *, color_type: int = 6, depth: int = 8,
+             extra: list[tuple[bytes, bytes]] | None = None, trailing: bytes = b"") -> bytes:
+    """Builds a PNG around arbitrary (possibly malicious) scanline bytes, with correct CRCs."""
+    ihdr = (w).to_bytes(4, "big") + h.to_bytes(4, "big") + bytes([depth, color_type, 0, 0, 0])
+    chunks = [(b"IHDR", ihdr), (b"IDAT", __import__("zlib").compress(idat_raw))]
+    chunks[1:1] = []
+    for ctype, payload in (extra or []):
+        chunks.insert(1, (ctype, payload))
+    body = pngsafe.SIGNATURE + b"".join(pngsafe._chunk(c, p) for c, p in chunks)
+    return body + pngsafe._chunk(b"IEND", b"") + trailing
 
 
 def _cfg(**over) -> rec.ReplayUiConfig:
@@ -111,10 +125,9 @@ def test_shortcut_conflicts_are_refused() -> None:
     _must_raise(lambda: rec.load_config({"enabled": True, "debug_shortcut": "Super+Shift+"}), "invalid shortcut")
 
 
-def test_sensitive_regions_fail_closed_while_screenshots_enabled() -> None:
+def test_sensitive_regions_are_accepted_when_masking_applies() -> None:
     region = {"x": 0, "y": 0, "w": 10, "h": 10}
-    _must_raise(lambda: rec.load_config({"enabled": True, "sensitive_regions": [region]}), "fail closed")
-    cfg = rec.load_config({"enabled": True, "capture_screenshots": False, "sensitive_regions": [region]})
+    cfg = rec.load_config({"enabled": True, "sensitive_regions": [region]})
     assert cfg.sensitive_regions == [region]
 
 
@@ -228,25 +241,26 @@ def test_screenshot_must_be_png_with_sane_dimensions() -> None:
     s = rec.RecordingSession(_cfg())
     s.start()
     _must_raise(lambda: s.add_screenshot(b"GIF89a" + b"\x00" * 40), "not a PNG")
-    _must_raise(lambda: s.add_screenshot(_png(0, 10)), "outside the allowed range")
-    _must_raise(lambda: s.add_screenshot(_png(rec.MAX_SCREENSHOT_DIMENSION + 1, 10)), "outside the allowed range")
+    _must_raise(lambda: s.add_screenshot(_png_raw(0, 1, b"\x00\x00\x00\x00\x00")), "outside the allowed range")
+    _must_raise(lambda: s.add_screenshot(_png_raw(pngsafe.MAX_DIMENSION + 1, 1, b"\x00" * 5)), "outside the allowed range")
     assert s.screenshot_paths() == []
     s.cancel()
 
 
-def test_screenshot_byte_limits(monkeypatch=None) -> None:
+def test_screenshot_byte_limits() -> None:
     s = rec.RecordingSession(_cfg())
     s.start()
     big = _png() + b"\x00" * rec.MAX_SCREENSHOT_BYTES
     _must_raise(lambda: s.add_screenshot(big), "exceeds")
     s.cancel()
+    one = _png()
     old_total = rec.MAX_SCREENSHOT_TOTAL_BYTES
-    rec.MAX_SCREENSHOT_TOTAL_BYTES = 200
+    rec.MAX_SCREENSHOT_TOTAL_BYTES = len(one) + 10
     try:
         s = rec.RecordingSession(_cfg())
         s.start()
-        s.add_screenshot(_png() + b"\x00" * 100)
-        _must_raise(lambda: s.add_screenshot(_png() + b"\x00" * 150), "session storage limit")
+        s.add_screenshot(one)
+        _must_raise(lambda: s.add_screenshot(one), "session storage limit")
         s.cancel()
     finally:
         rec.MAX_SCREENSHOT_TOTAL_BYTES = old_total
@@ -288,6 +302,141 @@ def test_screenshot_disabled_by_configuration() -> None:
     s = rec.RecordingSession(_cfg(capture_screenshots=False))
     s.start()
     _must_raise(lambda: s.add_screenshot(_png()), "capture_screenshots = false")
+    s.cancel()
+
+
+# --- Strict screenshot validation and masking (untrusted image data) -----------------------
+
+def _chunk_insert_before_iend(png: bytes, ctype: bytes, payload: bytes) -> bytes:
+    iend = png.rfind(b"\x00\x00\x00\x00IEND")
+    return png[:iend] + pngsafe._chunk(ctype, payload) + png[iend:]
+
+
+def test_valid_png_passes_full_validation() -> None:
+    info = pngsafe.validate(_png(16, 12))
+    assert (info.width, info.height, info.color_type, info.bit_depth) == (16, 12, 6, 8)
+
+
+def test_text_chunks_are_refused_because_they_can_hide_content() -> None:
+    evil = _chunk_insert_before_iend(_png(), b"tEXt", b"secret\x00hidden-token")
+    _must_raise(lambda: pngsafe.validate(evil), "not allowed in screenshots")
+    s = rec.RecordingSession(_cfg())
+    s.start()
+    _must_raise(lambda: s.add_screenshot(evil), "screenshot refused")
+    s.cancel()
+
+
+def test_crc_corruption_is_detected() -> None:
+    data = bytearray(_png())
+    data[20] ^= 0xFF      # inside IHDR payload; CRC no longer matches
+    _must_raise(lambda: pngsafe.validate(bytes(data)), "CRC mismatch")
+
+
+def test_trailing_data_after_iend_is_refused() -> None:
+    _must_raise(lambda: pngsafe.validate(_png() + b"\x00" * 10), "trailing data")
+
+
+def test_decompression_bomb_is_bounded() -> None:
+    expected = 12 * (1 + 16 * 4)
+    bomb = _png_raw(16, 12, b"\x00" * (expected + 10_000))
+    # decompression stops at expected + 1 bytes and the rest is reported as unconsumed data
+    _must_raise(lambda: pngsafe.validate(bomb), "trailing or incomplete")
+
+
+def test_header_claims_more_than_data_provides_is_refused() -> None:
+    short = _png_raw(16, 12, b"\x00" * 20)
+    _must_raise(lambda: pngsafe.validate(short), "does not match header")
+
+
+def test_invalid_filter_type_is_refused() -> None:
+    raw = b"".join(bytes([5]) + b"\x00" * 64 for _ in range(12))
+    _must_raise(lambda: pngsafe.validate(_png_raw(16, 12, raw)), "invalid filter type")
+
+
+def test_interlaced_and_unknown_colour_types_are_refused() -> None:
+    ihdr = (16).to_bytes(4, "big") + (12).to_bytes(4, "big") + bytes([8, 6, 0, 0, 1])
+    body = pngsafe.SIGNATURE + pngsafe._chunk(b"IHDR", ihdr) + pngsafe._chunk(b"IEND", b"")
+    _must_raise(lambda: pngsafe.validate(body), "interlaced")
+    _must_raise(lambda: pngsafe.validate(_png_raw(16, 12, b"\x00" * 4, color_type=5)), "unsupported colour type")
+
+
+def test_truncated_png_is_refused_at_every_cut() -> None:
+    data = _png(8, 8)
+    for cut in range(1, len(data), max(1, len(data) // 25)):
+        try:
+            pngsafe.validate(data[:cut])
+        except pngsafe.PngError:
+            continue
+        raise AssertionError(f"truncated PNG accepted at {cut} bytes")
+
+
+def test_masked_regions_are_blank_and_the_rest_is_unchanged() -> None:
+    w, h = 16, 12
+    original = _png(w, h)
+    region = {"x": 4, "y": 2, "w": 5, "h": 3}
+    masked = pngsafe.mask(original, [region])
+    _info, before, _ = pngsafe._decode_pixels(original)
+    _info, after, _ = pngsafe._decode_pixels(masked)
+    row = w * 4
+    for y in range(h):
+        for x in range(w):
+            off = y * row + x * 4
+            inside = 4 <= x < 9 and 2 <= y < 5
+            if inside:
+                assert after[off:off + 4] == bytes([0, 0, 0, 255]), (x, y)
+            else:
+                assert after[off:off + 4] == before[off:off + 4], (x, y)
+
+
+def test_mask_out_of_bounds_is_clipped_and_empty_regions_are_ignored() -> None:
+    original = _png(16, 12)
+    out = pngsafe.mask(original, [{"x": 100, "y": 100, "w": 5, "h": 5}, {"x": 0, "y": 0, "w": 0, "h": 9}])
+    _info, a, _ = pngsafe._decode_pixels(original)
+    _info, b, _ = pngsafe._decode_pixels(out)
+    assert a == b
+
+
+def test_masking_works_on_filtered_images_not_only_filter_zero() -> None:
+    """Build scanlines with Sub (1) and Up (2) filters from a known image, then mask it."""
+    w, h, bpp = 8, 4, 4
+    pix = [[bytes(((x * 31 + y * 7) & 0xFF, (x * 5) & 0xFF, (y * 40) & 0xFF, 0xFF)) for x in range(w)] for y in range(h)]
+    rows = [b"".join(r) for r in pix]
+    raw = bytearray()
+    for y, row in enumerate(rows):
+        prev = rows[y - 1] if y else bytes(len(row))
+        if y % 2 == 0:  # Sub
+            filt = bytes((row[i] - (row[i - bpp] if i >= bpp else 0)) & 0xFF for i in range(len(row)))
+            raw += bytes([1]) + filt
+        else:           # Up
+            filt = bytes((row[i] - prev[i]) & 0xFF for i in range(len(row)))
+            raw += bytes([2]) + filt
+    png = _png_raw(w, h, bytes(raw))
+    _info, decoded, _ = pngsafe._decode_pixels(png)
+    assert decoded == b"".join(rows)
+    out = pngsafe.mask(png, [{"x": 1, "y": 1, "w": 2, "h": 2}])
+    _info, after, _ = pngsafe._decode_pixels(out)
+    assert after[(1 * w + 1) * 4:(1 * w + 1) * 4 + 4] == bytes([0, 0, 0, 255])
+
+
+def test_palette_images_cannot_be_masked_exactly_and_are_refused() -> None:
+    pal = bytes([255, 0, 0, 0, 255, 0])
+    png = _png_raw(4, 1, b"\x00" + b"\x00\x01\x00\x01", color_type=3, depth=8,
+                   extra=[(b"PLTE", pal)])
+    pngsafe.validate(png)  # structurally valid
+    s = rec.RecordingSession(_cfg(sensitive_regions=[{"x": 0, "y": 0, "w": 1, "h": 1}]))
+    s.start()
+    _must_raise(lambda: s.add_screenshot(png), "cannot be masked exactly")
+    s.cancel()
+
+
+def test_masking_is_applied_to_every_stored_screenshot() -> None:
+    s = rec.RecordingSession(_cfg(sensitive_regions=[{"x": 0, "y": 0, "w": 16, "h": 12}]))
+    s.start()
+    entry = s.add_screenshot(_png(16, 12))
+    stored = s.read_screenshot(entry["name"])
+    _info, pix, _ = pngsafe._decode_pixels(stored)
+    assert all(pix[i] == 0 for i in range(0, len(pix), 4))   # every colour channel of every pixel is blank
+    assert entry["masked_regions"] == 1
     s.cancel()
 
 

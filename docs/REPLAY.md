@@ -172,7 +172,7 @@ Platform work is owned by another contributor. `hostplat.py` is a seam only: it 
 
 ## 13. Phase 3 — End-user bug reports (ADR-020, PROPOSED)
 
-Verified by `tests/unit/test_bugreport.py` (39 tests, `make test-bugreport`). Phase 1 (24) and Phase 2 (42) tests still pass.
+Verified by `tests/unit/test_bugreport.py` (53 tests, `make test-bugreport`). Phase 1 (24) and Phase 2 (42) tests still pass.
 
 ### 13.1 Configuration
 
@@ -203,11 +203,12 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Shortcut parsing and config validation | `IMPLEMENTED` | Pure Python; the Fusion host must call it. |
 | Recording state machine (`IDLE`, `RECORDING`, `REVIEW`, `CLOSED`) | `IMPLEMENTED` | Recording needs `start()`; cancel and delete remove everything. |
 | Bounded events (1000) and indicator data | `IMPLEMENTED` | Drops are counted. |
-| Bounded screenshot store (count, bytes, dimensions, per-session total) | `IMPLEMENTED` | PNG header check only; pixel data is never decoded. Private directory, `0700`/`0600` on POSIX. |
+| Bounded screenshot store (count, bytes, dimensions, per-session total) | `IMPLEMENTED` | Private directory, `0700`/`0600` on POSIX. |
+| Strict PNG validation (`pngsafe.py`) | `IMPLEMENTED` | Chunk CRCs, chunk allowlist (text chunks refused), IHDR combinations, exact decompressed size (bounded zlib), filter bytes, trailing data, truncation at every cut. Pure Python. |
 | Review: preview, delete one screenshot | `IMPLEMENTED` | Review only after stopping. |
 | `AURBUG1` container and strict reader | `IMPLEMENTED` | Adversarial tests in `test_bugreport.py`. |
 | Offline, escaped `report.html` (CSP `default-src 'none'`) | `IMPLEMENTED` | Descriptions and names are escaped. |
-| Sensitive-region masking | `DEFERRED` | Fails closed: the config is refused while screenshots are enabled. |
+| Sensitive-region masking | `IMPLEMENTED` (limited) | Rectangles are blanked on decoded pixels, then re-encoded and re-decoded to prove every masked pixel is blank. Supported: non-interlaced colour types 0, 2, 4, 6 at 8 or 16 bits. Palette, interlaced and sub-byte images are refused (fail closed). |
 | Native shortcut registration in Fusion (GTK key handler) | `DEFERRED` | Requires `native/aurora_fusion.c` changes and a GUI test. |
 | Native window screenshot (WebKit snapshot) | `DEFERRED` | Linux API present (`webkit_web_view_get_snapshot`, verified in the installed library), not wired. |
 | Recording indicator and report dialog (GUI) | `DEFERRED` | |
@@ -217,9 +218,7 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Benchmarks (startup, idle, active, capture cost) | `DEFERRED` | No measurements have been taken, so none are claimed. |
 | Windows and macOS adapters | `DEFERRED` | Owned by the other contributor; `hostplat.py` is unchanged. |
 
-### 13.4 Open owner decisions
+### 13.4 Owner decisions
 
-1. Dev builds only, or also release builds (ADR-020).
-2. Whether screenshots are included in exports by default (the specification says yes after review).
-3. Whether `AURBUG1` and `AURREPL1` should eventually share one format version.
+Owner decisions are recorded in ADR-020 (ratified 2026-12-29): release and dev builds both supported; screenshots need explicit inclusion at review; `AURBUG1` and `AURREPL1` to be unified later.
 

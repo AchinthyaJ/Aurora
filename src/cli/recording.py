@@ -12,6 +12,8 @@ import re
 import shutil
 import tempfile
 import time
+
+import pngsafe
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -131,10 +133,6 @@ def load_config(raw: dict[str, Any] | None) -> ReplayUiConfig:
                 type(v) is not int or v < 0 or v > 1 << 14 for v in r.values()):
             raise RecordingError("each sensitive region needs integer x, y, w, h within 0..16384")
     cfg.sensitive_regions = regions
-    if cfg.capture_screenshots and regions:
-        # Masking is not implemented yet. Refuse rather than store unmasked images.
-        raise RecordingError("sensitive_regions require screenshot masking, which is not implemented (fail closed); "
-                             "set capture_screenshots = false or remove the regions")
     cfg.unverified.append("desktop and window-manager shortcut conflicts are not checked")
     return cfg
 
@@ -217,6 +215,17 @@ class RecordingSession:
         if reason:
             self.refused_screenshots += 1
             raise RecordingError(f"screenshot refused: {reason}")
+        try:
+            info = pngsafe.validate(png)
+            if self.cfg.sensitive_regions:
+                # Masking fails closed: an image that cannot be masked exactly is never stored.
+                png = pngsafe.mask(png, self.cfg.sensitive_regions)
+        except pngsafe.PngError as exc:
+            self.refused_screenshots += 1
+            raise RecordingError(f"screenshot refused: {exc}") from exc
+        if len(png) > MAX_SCREENSHOT_BYTES or self._shot_bytes + len(png) > MAX_SCREENSHOT_TOTAL_BYTES:
+            self.refused_screenshots += 1
+            raise RecordingError("screenshot refused: storage limit reached after masking")
         if self._dir is None:
             raise RecordingError("recording directory is missing")
         index = len(self._shots) + 1
@@ -227,8 +236,8 @@ class RecordingSession:
             fh.write(png)
             fh.flush()
             os.fsync(fh.fileno())
-        width, height = _png_size(png)
-        entry = {"name": f"screenshots/{name}", "bytes": len(png), "width": width, "height": height,
+        entry = {"name": f"screenshots/{name}", "bytes": len(png), "width": info.width, "height": info.height,
+                 "masked_regions": len(self.cfg.sensitive_regions),
                  "t_s": round(self._clock() - (self._started or self._clock()), 3),
                  "resources": resources or {"available": False}}
         self._shots.append(entry)
@@ -245,12 +254,6 @@ class RecordingSession:
             return f"image exceeds {MAX_SCREENSHOT_BYTES} bytes"
         if self._shot_bytes + len(png) > MAX_SCREENSHOT_TOTAL_BYTES:
             return "session storage limit reached"
-        try:
-            w, h = _png_size(png)
-        except ValueError as exc:
-            return str(exc)
-        if not (1 <= w <= MAX_SCREENSHOT_DIMENSION and 1 <= h <= MAX_SCREENSHOT_DIMENSION):
-            return f"dimensions {w}x{h} outside the allowed range"
         return None
 
     def screenshot_paths(self) -> list[Path]:
@@ -293,8 +296,3 @@ class RecordingSession:
                 "dropped_events": self.dropped_events, "refused_screenshots": self.refused_screenshots}
 
 
-def _png_size(png: bytes) -> tuple[int, int]:
-    """Reads width and height from the IHDR chunk. Never decodes pixel data."""
-    if len(png) < 24 or not png.startswith(PNG_SIGNATURE) or png[12:16] != b"IHDR":
-        raise ValueError("malformed PNG header")
-    return int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
