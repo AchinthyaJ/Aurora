@@ -520,6 +520,19 @@ def test_portability_core_modules_import_without_posix_modules() -> None:
     assert r.returncode == 0 and "imported" in r.stdout, r.stderr
 
 
+def test_portability_cli_entry_point_imports_without_posix_modules() -> None:
+    """aurora.py runs on Windows too (the Windows desktop branch precedes Replay dispatch).
+    Its import surface must not need POSIX-only modules."""
+    code = ("import sys\n"
+            "for m in ('resource', 'fcntl', 'termios', 'pwd', 'grp', 'pty'):\n"
+            "    sys.modules[m] = None\n"
+            f"sys.path.insert(0, {str(CLI_DIR)!r})\n"
+            "import aurora\n"
+            "print('cli-imported')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0 and "cli-imported" in r.stdout, r.stderr
+
+
 def test_portability_detect_format_recognises_each_family_without_running() -> None:
     d = _tmp("fmt")
     try:
