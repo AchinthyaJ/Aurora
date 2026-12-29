@@ -711,6 +711,28 @@ def test_export_refuses_hostile_session_contents() -> None:
         assert rc == 2, (rc, err)
 
 
+def test_export_includes_the_user_note_and_refuses_bad_notes() -> None:
+    import tempfile
+    import bugreport as _bugreport
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {"shot-001.png": _png(8, 8)})
+        (sess / "description.txt").write_text("The button does nothing.\nSteps: open settings.", encoding="utf-8")
+        rc, err = _export_rc(sess)
+        assert rc == 0, err
+        entries = _bugreport.decode((sess / "report.aurbug").read_bytes())
+        assert entries["description.txt"].decode("utf-8").startswith("The button does nothing.")
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {})
+        (sess / "description.txt").write_bytes(b"bad\x07control")
+        rc, err = _export_rc(sess)
+        assert rc == 2 and "description refused" in err, (rc, err)
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {})
+        (sess / "description.txt").write_text("x" * 4001, encoding="utf-8")
+        rc, err = _export_rc(sess)
+        assert rc == 2, (rc, err)
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

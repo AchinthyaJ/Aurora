@@ -240,6 +240,8 @@
 
 **Status:** `RATIFIED` (2026-12-29) with owner decisions below. Partially implemented; see [REPLAY.md](REPLAY.md) §13 for status.
 
+**Pending owner request (2026-12-29, `UNRESOLVED`):** automatic sending of a report as a GitHub issue or to a custom URL that accepts `.zip` files. This conflicts with the ratified decisions above (no uploads, `auto_upload` refused, no external network requests from reports). It is not implemented. It needs an explicit amendment that states the destination, an opt-in per app, a review screen with the exact contents before sending, HTTPS only, a size limit, and no credentials in the request. The owner must ratify or reject that amendment.
+
 **Decisions (proposed):**
 - **Opt-in and inactive by default.** `[replay] enabled` defaults to `false`. Recording starts only on an explicit user action (shortcut or menu) and never at launch.
 - **Shortcuts are application-window only.** Keys are handled by the focused Aurora window. No global keyboard hooks. Conflicts within configuration are errors; conflicts with platform or desktop shortcuts are reported as `UNVERIFIED` unless checked.

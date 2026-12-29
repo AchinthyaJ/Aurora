@@ -215,6 +215,10 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Native window screenshot (WebKit snapshot) | `PARTIAL` | `webkit_web_view_get_snapshot` of the visible page, sanitised and stored `0600`. Verified live: a real capture was masked and stored. Refused images leave no file. Not done: benchmarks of capture cost. |
 | Recording indicator (in-window label) | `PARTIAL` | Overlay label showing elapsed time, events, screenshots. Verified by screenshot. Excluded from captures (the page snapshot does not include the overlay). The report review and export dialog is `DEFERRED`. |
 | Live recording to review hand-off | `PARTIAL` | Stopping recording (toggle or window close) packages the session as `<session>/report.aurbug` through `src/cli/replay_export.py`. The helper re-validates every event line and screenshot, so the session directory is treated as untrusted. The export is 0600 and nothing is uploaded. Tested in `test_bugreport.py` (hostile-input cases) and `test_native_replay.py`. Sanitising a capture and the export both run on worker threads, so the window does not wait on the Python helpers. Measured on a 1898×1021 capture: validation 15.4 s → 0.04 s after skipping the per-pixel check during validation; export 6.1 s → 0.16 s. Not yet run live from the window after this change. |
+| Visible recording indicator | `IMPLEMENTED` | Solid red pill with a dot, elapsed time, event and screenshot counts, and the F10 hint. It stays on screen for the whole recording. |
+| Note popup on stop | `IMPLEMENTED` | Asked when the user stops recording. Skipping is always allowed. Up to 4000 bytes, control characters removed, saved 0600 as `description.txt` and validated again at export. Not asked when the window is closed. |
+| Developer button (`replay.toggle`) | `IMPLEMENTED` | Starts or stops recording from the app's own UI. Only works when `[replay] enabled = true` and `replay.toggle` is listed in `[fusion] capabilities`. The build rejects unknown capabilities. |
+| Automatic upload (GitHub issue or custom URL) | `UNRESOLVED` | Requested by the owner. Not implemented. ADR-020 says reports are never uploaded and make no network requests, so this needs an ADR amendment first. |
 | Report review dialog (GUI) | `DEFERRED` | The export exists; a dialog to preview, describe and choose screenshots is not built. Screenshots are included only on explicit review (ADR-020). |
 | Crash and startup recovery | `DEFERRED` | |
 | Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
@@ -226,3 +230,22 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 
 Owner decisions are recorded in ADR-020 (ratified 2026-12-29): release and dev builds both supported; screenshots need explicit inclusion at review; `AURBUG1` and `AURREPL1` to be unified later.
 
+### 13.5 Developer integration
+
+```toml
+# aurora.toml
+[replay]
+enabled = true                  # off by default; recording starts only on a user action
+debug_shortcut = "Shift+Super+F6"
+screenshot_shortcut = "F10"
+
+[fusion]
+capabilities = ["window.minimize", "window.close", "replay.toggle"]   # add replay.toggle for the button
+```
+
+```js
+// in the app's settings page, a button that starts or stops recording
+fusionCall("replay.toggle");
+```
+
+The host ignores `replay.toggle` when Replay is disabled, and it refuses the capability when it is not listed. The button starts or stops the same recording as the keyboard shortcut and goes through the same note popup and export.

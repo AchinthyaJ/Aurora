@@ -561,6 +561,7 @@ KNOWN_FUSION_CAPABILITIES = frozenset({
     "window.minimize", "window.toggle_maximize", "window.toggle_fullscreen", "window.close",
     "window.begin_drag", "window.get_state", "app.ready", "app.get_info",
     "settings.load", "settings.save", "dialog.alert",
+    "replay.toggle",   # developer button that starts or stops a Replay recording (needs [replay] enabled)
 })
 
 # The desktop host serves exactly one origin, through the in-process zero-port aurora:// scheme (ADR-017).

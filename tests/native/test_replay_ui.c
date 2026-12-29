@@ -99,6 +99,26 @@ int main(int argc, char **argv) {
     CHECK(s.shots == 1, "shot counted");
     free(png);
 
+    /* 5b. Note: control characters dropped, newline kept, 0600, and never cut inside a UTF-8 character. */
+    CHECK(aurora_replay_write_note(&s, "ok\x07 caf\xc3\xa9\nline") == AURORA_REPLAY_OK, "note written");
+    char note_path[700]; snprintf(note_path, sizeof(note_path), "%s/description.txt", s.dir);
+    CHECK(mode_of(note_path) == 0600, "note is 0600");
+    FILE *nf = fopen(note_path, "rb");
+    char nbuf[64] = {0};
+    size_t nlen = nf ? fread(nbuf, 1, sizeof(nbuf) - 1, nf) : 0;
+    if (nf) fclose(nf);
+    CHECK(nlen == strlen("ok caf\xc3\xa9\nline") && memcmp(nbuf, "ok caf\xc3\xa9\nline", nlen) == 0, "control characters dropped");
+    char long_note[4010];
+    memset(long_note, 'a', 3999);
+    long_note[3999] = '\xc3'; long_note[4000] = '\xa9'; long_note[4001] = '\0';   /* 4000 bytes ends mid-character */
+    CHECK(aurora_replay_write_note(&s, long_note) == AURORA_REPLAY_OK, "long note written");
+    nf = fopen(note_path, "rb");
+    char big[4100];
+    nlen = nf ? fread(big, 1, sizeof(big), nf) : 0;
+    if (nf) fclose(nf);
+    CHECK(nlen == 3999, "note cut before the incomplete character");
+    CHECK(aurora_replay_write_note(&s, NULL) == AURORA_REPLAY_OK, "empty note writes nothing");
+
     /* 6. Export: refused while recording, packaged after stop with 0600 permissions and the AURBUG1 magic. */
     char exported[700];
     CHECK(aurora_replay_export(&cfg, &s, exported, sizeof(exported)) == AURORA_REPLAY_ERR_INVALID_ARG,

@@ -210,6 +210,44 @@ static int run_sanitiser(const AuroraReplayConfig *cfg, const uint8_t *png, size
     return 0;
 }
 
+/* Writes the user's note (optional) as description.txt in the session directory, 0600, owner-only. The note is
+ * cleaned here (control characters except newline and tab are dropped) and cut to MAX_NOTE_BYTES at a character
+ * boundary. Pass NULL or "" to write nothing. The export helper validates it again. */
+#define MAX_NOTE_BYTES 4000u
+int32_t aurora_replay_write_note(AuroraReplaySession *s, const char *text) {
+    if (!s || s->dir[0] == '\0') return AURORA_REPLAY_ERR_INVALID_ARG;
+    if (!text || text[0] == '\0') return AURORA_REPLAY_OK;
+    char clean[MAX_NOTE_BYTES + 1];
+    size_t o = 0;
+    for (size_t i = 0; text[i] && o < MAX_NOTE_BYTES; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20 && c != '\n' && c != '\t') continue;
+        if (c == 0x7f) continue;
+        clean[o++] = (char)c;
+    }
+    /* Do not end inside a multi-byte UTF-8 sequence: find the last lead byte and drop it if incomplete. */
+    size_t lead = o;
+    size_t back = 0;
+    while (lead > 0 && back < 4) {
+        lead--;
+        back++;
+        if (((unsigned char)clean[lead] & 0xC0) != 0x80) break;   /* not a continuation byte: a lead or ASCII */
+    }
+    if (o > 0) {
+        unsigned char lb = (unsigned char)clean[lead];
+        size_t need = (lb & 0x80) == 0 ? 1 : (lb & 0xE0) == 0xC0 ? 2 : (lb & 0xF0) == 0xE0 ? 3 : (lb & 0xF8) == 0xF0 ? 4 : 1;
+        if (lead + need > o) o = lead;   /* incomplete final character: drop it */
+    }
+    if (o == 0) return AURORA_REPLAY_OK;
+    char path[600];
+    snprintf(path, sizeof(path), "%s/description.txt", s->dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return AURORA_REPLAY_ERR_IO;
+    ssize_t w = write(fd, clean, o);
+    close(fd);
+    return w == (ssize_t)o ? AURORA_REPLAY_OK : AURORA_REPLAY_ERR_IO;
+}
+
 /* Thread-safe part of a capture: runs the sanitiser only and touches no session state. The host may run it on a
  * worker thread so the window keeps responding. On success *out owns the cleaned PNG (free with free()). */
 int32_t aurora_replay_sanitise(const AuroraReplayConfig *cfg, const uint8_t *png, size_t len,

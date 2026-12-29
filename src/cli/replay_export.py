@@ -23,6 +23,7 @@ import pngsafe  # noqa: E402
 
 REFUSED = 2
 EVENTS_FILE = "events.jsonl"
+DESCRIPTION_FILE = "description.txt"
 EXPORT_FILE = "report.aurbug"
 MAX_EVENTS_BYTES = 1024 * 1024
 MAX_EVENT_LINE = 512
@@ -92,15 +93,32 @@ def read_screenshots(session: Path) -> dict[str, bytes]:
     return shots
 
 
+def read_description(session: Path) -> str:
+    """The user's note from the stop dialog. Optional; the same rules as bugreport.validate_description apply."""
+    path = session / DESCRIPTION_FILE
+    if not path.exists():
+        return ""
+    if not path.is_file() or path.is_symlink():
+        raise ExportRefused("description is not a regular file")
+    data = path.read_bytes()
+    if len(data) > 4 * bugreport.MAX_DESCRIPTION_CHARS * 4:
+        raise ExportRefused("description exceeds the size limit")
+    try:
+        return bugreport.validate_description(data.decode("utf-8"))
+    except (UnicodeDecodeError, bugreport.BugReportError) as exc:
+        raise ExportRefused(f"description refused: {exc}") from exc
+
+
 def export(session: Path, dropped: int, refused: int) -> Path:
     if not session.is_dir() or session.is_symlink():
         raise ExportRefused("session is not a directory")
     events = read_events(session)
     shots = read_screenshots(session)
+    description = read_description(session)
     try:
         blob = bugreport.build_export(
             session_snapshot={"events": events, "dropped_events": dropped, "refused_screenshots": refused},
-            description="",
+            description=description,
             screenshot_bytes=shots,
             environment=None,
             redactions={"policy": "screenshots are the application window only; sensitive regions were masked at capture"},

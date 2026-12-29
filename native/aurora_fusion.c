@@ -446,7 +446,7 @@ static void replay_update_label(FusionRuntime *rt) {
     }
     unsigned total = (unsigned)secs;
     char text[160];
-    snprintf(text, sizeof(text), "REC %02u:%02u  events %u  screenshots %u   F10 capture",
+    snprintf(text, sizeof(text), "\u25CF REC %02u:%02u   events %u   screenshots %u   F10 capture",
              (total / 60u) % 100u, total % 60u, rt->replay.events, rt->replay.shots);
     gtk_label_set_text(GTK_LABEL(rt->replay_label), text);
     gtk_widget_set_visible(rt->replay_label, TRUE);
@@ -473,6 +473,8 @@ static void replay_start(FusionRuntime *rt) {
         rt->replay_tick_id = g_timeout_add_seconds(1, replay_tick, rt);
     }
 }
+
+static void replay_stop(FusionRuntime *rt, const char *reason, int sync);
 
 typedef struct {
     FusionRuntime *rt;
@@ -526,6 +528,47 @@ static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
     }
 }
 
+/* Optional note from the user, shown when they stop recording. Nothing is uploaded; the note is saved with the
+ * report on this computer. Skipping is always possible. */
+static void replay_ask_note(FusionRuntime *rt) {
+    GtkWidget *dlg = gtk_dialog_new_with_buttons("Add a note to this report?", rt->window, GTK_DIALOG_MODAL,
+                                                 "Skip", GTK_RESPONSE_CANCEL, "Save note", GTK_RESPONSE_OK, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+    GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    GtkWidget *hint = gtk_label_new("Describe what went wrong (optional). The report stays on this computer. "
+                                    "Nothing is uploaded.");
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 6);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_size_request(scroll, 460, 160);
+    GtkWidget *view = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    gtk_container_add(GTK_CONTAINER(scroll), view);
+    gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 6);
+    gtk_widget_show_all(dlg);
+    gint response = gtk_dialog_run(GTK_DIALOG(dlg));
+    if (response == GTK_RESPONSE_OK) {
+        GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        GtkTextIter start, end;
+        gtk_text_buffer_get_bounds(buf, &start, &end);
+        gchar *text = gtk_text_buffer_get_text(buf, &start, &end, FALSE);
+        if (text) {
+            aurora_replay_write_note(&rt->replay, text);   /* cleaned and size-limited in the core */
+            g_free(text);
+        }
+    }
+    gtk_widget_destroy(dlg);
+}
+
+/* Toggle used by the keyboard shortcut and by the developer's button (capability replay.toggle). */
+static void replay_toggle(FusionRuntime *rt) {
+    if (!rt->replay_cfg || !rt->replay_cfg->enabled) return;
+    if (rt->replay.recording) replay_stop(rt, "user stopped recording", 0);
+    else replay_start(rt);
+}
+
 /* Stops recording. sync = 1 is used only while the window is closing: it waits for pending captures to
  * finish, then exports on the calling thread. Otherwise the export runs on a worker thread. */
 static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
@@ -537,6 +580,7 @@ static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
         g_source_remove(rt->replay_tick_id);
         rt->replay_tick_id = 0;
     }
+    if (!sync) replay_ask_note(rt);
     rt->replay_export_wanted = 1;
     if (sync) {
         if (rt->replay_pending > 0) {
@@ -973,6 +1017,8 @@ static void on_ipc_message(WebKitUserContentManager *mgr,
             push_js_event(rt, "aurora:settings-saved", "{\"ok\":false}");
         }
         if (data_val) g_object_unref(data_val);
+    } else if (strcmp(cap_str, "replay.toggle") == 0) {
+        replay_toggle(rt);
     } else if (strcmp(cap_str, "dialog.alert") == 0) {
         JSCValue *msg_val = jsc_value_object_get_property(val, "message");
         gchar *msg_str = (msg_val && jsc_value_is_string(msg_val)) ? jsc_value_to_string(msg_val) : g_strdup("");
@@ -1128,6 +1174,14 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
         gtk_widget_set_margin_top(label, 8);
         gtk_widget_set_margin_end(label, 8);
         gtk_widget_set_can_focus(label, FALSE);
+        gtk_widget_set_name(label, "aurora-replay-indicator");
+        GtkCssProvider *css = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(css,
+            "#aurora-replay-indicator { background-color: #b3261e; color: #ffffff; font-weight: bold;"
+            " font-size: 13px; padding: 6px 12px; border-radius: 8px; }", -1, NULL);
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref(css);
         gtk_overlay_add_overlay(GTK_OVERLAY(overlay), label);
         gtk_widget_set_no_show_all(label, TRUE);
         rt.replay_label = label;
