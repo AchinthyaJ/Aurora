@@ -174,6 +174,7 @@
 | ADR-016 | Aurora Live | Action-ID `match(...)` dispatch + explicit state ownership contracts + CSRF/session/seq-guarded minimal CSP-clean runtime ([LIVE.md](LIVE.md)) | `RATIFIED` (2026-12-28) |
 | ADR-017 | Aurora Fusion | Opt-in Linux `webkit2gtk-4.1`/`gtk+-3.0` desktop shell with typed IPC bridge — Aurora Web MUST contain zero GTK/WebKit/ArthaGFX linkage ([FUSION.md](FUSION.md)) | `RATIFIED` (2026-12-28) |
 | ADR-018 | Aurora Replay | Opt-in HTTP-boundary record of redacted request/response metadata into a checksummed, non-executable bundle; trusted local sequential replay in an isolated network namespace with MATCHED/DIVERGED/INCONCLUSIVE results; `aurora replay inspect` and `aurora test --from-replay` ([REPLAY.md](REPLAY.md)) | `RATIFIED` (2026-12-29) |
+| ADR-019 | Aurora Replay Phase 2 | Portable reproduction: `aurora doctor` static diagnostics, environment snapshots, supervised resource/event timelines, standalone report, offline reproduction packages, constrained replay, regression verdicts with explicit assertions ([REPLAY.md](REPLAY.md) §12) | `PROPOSED` (not yet ratified by owner) |
 
 ---
 
@@ -214,4 +215,20 @@
   9. `aurora test --from-replay <bundle>` generates a reproducible regression test.
   10. Overhead (recording, replay startup, bundle size, disabled-recorder cost) is measured and reported; no zero-overhead claim without evidence.
   11. Required test classes: round-trip, adversarial parsing, privacy, isolation, resource bounds and regression.
+
+### ADR-019 — Aurora Replay Phase 2: Portable Reproduction and Environment Diagnostics
+
+**Status:** `PROPOSED` — not ratified. Implemented in part; see [REPLAY.md](REPLAY.md) §12 for what is and is not implemented.
+
+**Decision (proposed):**
+- `aurora doctor` performs static checks only (ELF headers, `DT_NEEDED`, `ld.so` cache, `pkg-config` with usable-library verification). It never executes the application or any reporter-supplied file.
+- Environment snapshots record only application identity, dependency checksums and provenance, and coarse hardware facts. Serials, unique hardware IDs, usernames, private paths and unrelated environment variables are refused by a validator at write and read time. Unobservable values are `UNKNOWN`, never guessed.
+- Supervised timelines use `/proc` sampling. A memory trend is labelled `suspected growth; not a confirmed leak` unless proven otherwise.
+- Reproduction packages are data only (`manifest.json` with SHA-256 corruption checks, no executable content). `aurora replay prepare` never runs anything.
+- Constrained replay applies an address-space limit and CPU affinity inside the isolated namespace, verifies each limit was enforced, and fails closed otherwise. Fractional CPU quotas and host-wide settings are not changed.
+- Verdicts: `FAILURE REPRODUCED` (5xx recorded and reproduced), `EXPECTED BEHAVIOUR VERIFIED` (only with explicit `--assert SEQ=STATUS`), `DIVERGED`, `INCONCLUSIVE`.
+
+**Deferred (recorded, not implemented):** `reproduce.artha` generation (Artha stdlib HTTP client not verified), Aurora Fusion native IPC events (needs a native design; ADR-017 scope), and desktop targets other than Linux.
+
+**Owner decision required:** ratify, amend or reject this ADR. Until then, behaviour above is implementation status, not an accepted architecture.
 
