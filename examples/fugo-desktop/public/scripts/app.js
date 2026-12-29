@@ -5,6 +5,8 @@
 (function () {
   "use strict";
 
+  var webview = window.chrome && window.chrome.webview;
+  var transport = webview ? location.origin : "aurora://app";
   var DEMO_INSTANCES = [
     {
       id: "alpine",
@@ -63,7 +65,7 @@
   };
 
   function fusionCall(capability, extra) {
-    var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aurora;
+    var h = webview || window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.aurora;
     if (!h) return false;
     var payload = { capability: capability };
     if (extra) {
@@ -238,8 +240,8 @@
     specs.textContent = "";
     [
       ["Version", inst.version],
-      ["Transport", "aurora://app (0 ports)"],
-      ["Renderer", "WebKit2GTK 4.1"],
+      ["Transport", transport + " (0 ports)"],
+      ["Renderer", webview ? "WebView2" : "WebKit2GTK 4.1"],
       ["Shell Exec", "Blocked"]
     ].forEach(function (pair) {
       var box = document.createElement("div");
@@ -276,10 +278,10 @@
     var box = document.getElementById("runtime-meta");
     box.textContent =
       "Runtime: " + (d.framework || "Aurora Fusion") +
-      " • WebKitGTK " + (d.webkit || "?") +
-      " • GTK " + (d.gtk || "?") +
+      (webview ? " • WebView2 " + (d.webview2 || "?") : " • WebKitGTK " + (d.webkit || "?") +
+      " • GTK " + (d.gtk || "?")) +
       " • Borderless: " + (d.borderless ? "active" : "native fallback") +
-      " • Transport: aurora://app (zero open TCP ports)";
+      " • Transport: " + transport + " (zero open TCP ports)";
   });
 
   window.addEventListener("aurora:settings", function (ev) {

@@ -7,6 +7,8 @@
 
 ## 1. Unified Architecture
 
+The [Windows x64 WebView2 target](WINDOWS.md) is `PARTIAL`. It packages local assets and shares the Fusion policy and C ABI. The paired server build and WebKitGTK details below describe Linux.
+
 One shared project produces both targets without rewriting UI or business logic:
 
 ```bash

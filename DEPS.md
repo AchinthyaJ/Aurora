@@ -4,6 +4,12 @@
 
 ## Pinned Compiler Toolchain
 
+### Optional Windows desktop SDK
+
+Windows Fusion uses [Microsoft.Web.WebView2 1.0.4443.33](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4443.33) headers and the x64 static loader. The CLI verifies the NuGet archive SHA-256 `a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b` before extraction and ships its BSD-style Microsoft license alongside the executable. The NuGet vulnerability base and update feeds checked on 2026-12-29 contained no entry for this SDK package. The browser engine is supplied separately by the installed Evergreen Runtime. Keep that runtime updated independently. See [Windows build instructions](docs/WINDOWS.md).
+
+### Artha
+
 | Component | Pinned Version / Revision | Verification | License | Notes |
 |---|---|---|---|---|
 | `arthac` | `0.2.0` (`foundation/v0.3`, commit `e3297665ec7951b42582a6f85c7161fbb7311246`) | Checked by `scripts/check_deps.py` & `Makefile` | Apache-2.0 (`../torsu/LICENSE`) | Built from `../torsu`; LLVM `23.1.5` C API backend; 67/67 workspace tests verified passing 2026-12-27 |

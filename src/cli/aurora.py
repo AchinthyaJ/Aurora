@@ -704,7 +704,7 @@ def write_generated_header(project: Path, out_dir: Path, assets_rel: str) -> Pat
     return header
 
 
-def build_desktop_app(web_bin: Path, profile: str, project: Path) -> Path:
+def build_desktop_launcher(web_bin: Path, profile: str, project: Path) -> Path:
     """Builds the Aurora Fusion desktop app (ADR-017, zero-port): one native binary that opens the window
     in-process and serves the app's AOT-built assets through aurora://. It has no TCP listener and no
     web-backend dependency. The web binary is not spawned, and it is not required to run."""
@@ -1321,7 +1321,7 @@ def main() -> int:
     p_build.add_argument("--profile", choices=["dev", "release"], default="dev")
     p_build.add_argument("--sanitize", action="store_true")
     p_build.add_argument("--web", action="store_true", help="Build web HTTP server target (default)")
-    p_build.add_argument("--desktop", action="store_true", help="Build Linux WebKit2GTK 4.1 desktop target (ADR-017 UNRESOLVED)")
+    p_build.add_argument("--desktop", action="store_true", help="Build Linux WebKitGTK or Windows WebView2 desktop target")
     p_build.add_argument("--embed-assets", action="store_true", help="Generate deterministic C .rodata asset table")
     p_build.add_argument("--aot-report", type=Path, default=None, help="Write JSON AOT report path")
     p_build.add_argument("--no-aot", action="store_true", help="Skip AOT optimization pass")
@@ -1421,6 +1421,18 @@ def main() -> int:
     p_test.add_argument("--expect", choices=["reproduce", "fixed"], default="reproduce")
 
     args = parser.parse_args()
+    if sys.platform == "win32" and args.cmd in ("build", "dev") and args.desktop:
+        from windows_fusion import build
+        from manifest import ManifestError
+        if args.web or (args.cmd == "build" and (args.sanitize or args.embed_assets or args.aot_report)):
+            parser.error("Windows desktop packages public assets only. Web, sanitizers and AOT outputs are unavailable.")
+        try:
+            launcher = build(args.project, getattr(args, "profile", "dev"))
+            if args.cmd == "dev":
+                return subprocess.run([launcher]).returncode
+            return 0
+        except (OSError, ValueError, ManifestError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"error: Windows desktop build failed: {exc}") from exc
     if args.cmd == "build":
         if args.desktop:
             print("[aurora:fusion] building optional Linux WebKit2GTK 4.1 desktop target (ADR-017)")
@@ -1447,7 +1459,7 @@ def main() -> int:
             print(report.format_text())
         web_bin, _ = build_project(args.project, args.profile, args.sanitize)
         if args.desktop:
-            build_desktop_app(web_bin, args.profile, args.project.resolve())
+            build_desktop_launcher(web_bin, args.profile, args.project.resolve())
         return 0
     if args.cmd == "build-file":
         profile = "release" if args.opt in ("o2", "o3") else "dev"

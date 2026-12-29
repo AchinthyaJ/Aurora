@@ -60,3 +60,11 @@ capabilities = [
 ]
 icon = "public/assets/fugo-icon.svg"
 desktop_id = "fugo-desktop"
+
+# Linux (WebKitGTK) reads the window keys above under [fusion].
+# Windows (WebView2) reads this table. Keep the two in step.
+[fusion.windows]
+min_width = 960
+min_height = 580
+borderless = true
+rounded_corners = true

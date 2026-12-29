@@ -89,7 +89,7 @@ html, body {
 .scene-bg {
   position: absolute;
   inset: 0;
-  background-image: url("/assets/bg-sunset.jpg");
+  background-image: url("../assets/bg-sunset.jpg");
   background-size: cover;
   background-position: center 42%;
   z-index: 0;
