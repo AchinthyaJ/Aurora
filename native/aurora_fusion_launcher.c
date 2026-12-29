@@ -170,21 +170,21 @@ int main(void) {
     snprintf(origin, sizeof(origin), "http://127.0.0.1:%d", port);
     snprintf(start_url, sizeof(start_url), "http://127.0.0.1:%d/", port);
     const char *origins[] = { origin };
-    const char *caps[] = { "dialog.alert" };
 
+    /* Window title, size and capability list come from [fusion] in aurora.toml (generated header). */
     AuroraFusionConfig cfg = {
-        .title = "Aurora Tasks",
+        .title = AURORA_GEN_TITLE,
         .start_url = start_url,
-        .width = 1024,
-        .height = 720,
-        .resizable = 1,
+        .width = AURORA_GEN_WIDTH,
+        .height = AURORA_GEN_HEIGHT,
+        .resizable = AURORA_GEN_RESIZABLE,
         .dev_mode = 0,
         .allow_clipboard = 0,
         .allow_notifications = 0,
         .allowed_origins = origins,
         .allowed_origin_count = 1,
-        .allowed_capabilities = caps,
-        .allowed_capability_count = 1,
+        .allowed_capabilities = aurora_gen_caps,
+        .allowed_capability_count = AURORA_GEN_CAP_COUNT,
     };
 
     /* Replay (ADR-020): compiled in always, active only when aurora.toml enables it. A missing or unsafe

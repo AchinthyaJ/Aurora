@@ -12,7 +12,7 @@
       cta: "OPEN ALPINE",
       edition: "Preview",
       version: "v2.1 Demo",
-      summary: "Stylized golden-hour showcase profile configured with Aurora Fusion custom URI asset loading and zero open TCP ports."
+      summary: "Stylized golden-hour showcase profile running on Aurora Fusion with assets served from a loopback origin."
     },
     {
       id: "fabric",
@@ -238,7 +238,7 @@
     specs.textContent = "";
     [
       ["Version", inst.version],
-      ["Transport", "aurora://app (0 ports)"],
+      ["Transport", "loopback origin 127.0.0.1 (launcher-restricted)"],
       ["Renderer", "WebKit2GTK 4.1"],
       ["Shell Exec", "Blocked"]
     ].forEach(function (pair) {
@@ -279,7 +279,7 @@
       " • WebKitGTK " + (d.webkit || "?") +
       " • GTK " + (d.gtk || "?") +
       " • Borderless: " + (d.borderless ? "active" : "native fallback") +
-      " • Transport: aurora://app (zero open TCP ports)";
+      " • Transport: loopback origin 127.0.0.1 (launcher-restricted)";
   });
 
   window.addEventListener("aurora:settings", function (ev) {

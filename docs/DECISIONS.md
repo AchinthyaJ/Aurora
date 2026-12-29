@@ -199,6 +199,8 @@
 
 ### ADR-017 — Aurora Fusion Desktop WebView Dependency
 - **Status:** `RATIFIED` (2026-12-28, explicitly approved by project owner).
+- **Implementation note (2026-12-29, owner chose option A):** the desktop target now opens a web backend through a launcher. The backend (`--web`, `build/<profile>/<app>`) serves `public/` on `127.0.0.1` and has no GTK/WebKit linkage (verified with `ldd`). The launcher (`--desktop`, `<app>-desktop`) spawns it and opens a window restricted to that loopback origin. Title, size, resizability and capabilities come from `[fusion]` in `aurora.toml`, validated at build time.
+- **Conflict to ratify or reject:** the sentence above that forbids "no unauthenticated local HTTP port" is not met by this model. The launcher origin is loopback-only, and the origin is restricted in the window, but the backend is still an unauthenticated HTTP port on the host. The owner must either accept this as an amendment or require the zero-port `aurora://` path. This note does not ratify the change.
 - **Decision:** GTK (`gtk+-3.0`) and WebKitGTK (`webkit2gtk-4.1`) dependencies are permitted **exclusively** for the optional Linux desktop target (`--desktop`). Aurora Web (`--web`) MUST contain zero GTK, WebKit, or ArthaGFX linkage (verified via `ldd`). Enforce strict exact-origin navigation allowlists (rejecting `userinfo@`, mismatched ports, popups, `file:`/`javascript:`/`data:`), disabled release devtools, hardened WebKit settings, Shield policy inheritance, and a payload-bounded typed IPC capability bridge (no shell execution, no unauthenticated local HTTP port).
 
 ### ADR-018 — Aurora Replay Record and Reproduce
