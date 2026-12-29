@@ -33,6 +33,27 @@ import replay as rp  # noqa: E402
 import reproduce as rc  # noqa: E402
 import report as rpt  # noqa: E402
 import supervisor as sv  # noqa: E402
+import hostplat as hp  # noqa: E402
+
+
+def needs_linux(fn):
+    """Marks tests that compile fixtures or read /proc; they are skipped with a notice elsewhere."""
+    fn.needs_linux = True
+    return fn
+
+
+class _Host:
+    """Temporarily pretends to be another host. Only the capability table is consulted."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __enter__(self) -> None:
+        self.saved = hp.HOST
+        hp.HOST = self.name
+
+    def __exit__(self, *exc) -> None:
+        hp.HOST = self.saved
 
 
 def _tmp(prefix: str) -> Path:
@@ -67,6 +88,7 @@ def _project(files: dict[str, str]) -> Path:
 
 # --- Scenario 1: missing required shared library -------------------------------------
 
+@needs_linux
 def test_s01_missing_shared_library_is_reported_required_missing() -> None:
     d = _tmp("s01")
     try:
@@ -181,6 +203,7 @@ def test_adversarial_non_elf_application_is_reported_not_executed() -> None:
 
 # --- Scenario 5: startup termination ------------------------------------------------------
 
+@needs_linux
 def test_s05_startup_exit_is_recorded_as_confirmed_failure() -> None:
     d = _tmp("s05")
     try:
@@ -195,6 +218,7 @@ def test_s05_startup_exit_is_recorded_as_confirmed_failure() -> None:
 
 # --- Scenario 6: allocation failure under a constrained memory budget ---------------------
 
+@needs_linux
 def test_s06_allocation_failure_under_memory_budget() -> None:
     d = _tmp("s06")
     try:
@@ -219,6 +243,7 @@ def test_s06_allocation_failure_under_memory_budget() -> None:
 
 # --- Scenario 7: gradual synthetic memory growth ----------------------------------------
 
+@needs_linux
 def test_s07_gradual_growth_is_reported_as_suspected_not_confirmed() -> None:
     d = _tmp("s07")
     try:
@@ -236,6 +261,7 @@ def test_s07_gradual_growth_is_reported_as_suspected_not_confirmed() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+@needs_linux
 def test_s07b_flat_process_shows_no_sustained_growth() -> None:
     d = _tmp("s07b")
     try:
@@ -248,6 +274,7 @@ def test_s07b_flat_process_shows_no_sustained_growth() -> None:
 
 # --- Scenario 8: interrupted long-running calculation ------------------------------------
 
+@needs_linux
 def test_s08_timeout_keeps_last_observed_state() -> None:
     d = _tmp("s08")
     try:
@@ -261,6 +288,7 @@ def test_s08_timeout_keeps_last_observed_state() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+@needs_linux
 def test_s08b_supervisor_stop_marks_interrupted() -> None:
     d = _tmp("s08b")
     try:
@@ -304,6 +332,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["AURORA_PORT"])), H
 """
 
 
+@needs_linux
 def test_s10_recorded_http_failure_is_reproduced() -> None:
     if not rp.isolation_available():
         print("SKIP s10: network namespace isolation unavailable")
@@ -477,6 +506,164 @@ def test_bundle_with_forbidden_environment_fields_is_refused() -> None:
         _must_raise(lambda p=p: rp.validate_payload(p), needle)
 
 
+# --- Portability (Windows/macOS adapters plug into hostplat; see docs/REPLAY.md §12.2) -----
+
+def test_portability_core_modules_import_without_posix_modules() -> None:
+    """Import-time dependencies must not include POSIX-only modules (resource, fcntl)."""
+    code = ("import sys\n"
+            "sys.modules['resource'] = None\n"          # any import of resource now fails
+            "sys.modules['fcntl'] = None\n"
+            f"sys.path.insert(0, {str(CLI_DIR)!r})\n"
+            "import hostplat, envsnap, doctor, supervisor, reproduce, report, replay\n"
+            "print('imported')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0 and "imported" in r.stdout, r.stderr
+
+
+def test_portability_detect_format_recognises_each_family_without_running() -> None:
+    d = _tmp("fmt")
+    try:
+        cases = {
+            "elf": b"\x7fELF\x02\x01\x01", "macho": b"\xcf\xfa\xed\xfe\x07\x00", "pe": b"MZ\x90\x00",
+            "script": b"#!/bin/sh\necho hi\n", "unknown": b"\x00\x01\x02\x03",
+        }
+        for fmt, data in cases.items():
+            p = d / fmt
+            p.write_bytes(data)
+            assert hp.detect_format(p) == fmt, fmt
+        assert hp.detect_format(d / "missing") == "unreadable"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_macho_app_is_unverified_on_a_non_elf_host_not_an_error() -> None:
+    d = _tmp("macho")
+    try:
+        app = d / "app"
+        app.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        with _Host("darwin"):
+            rep = dr.run_doctor(app_bin=app, project=None)
+        assert not [f for f in rep["findings"] if f["severity"] == "ERROR"], rep["findings"]
+        item = next(i for i in rep["items"] if i["name"] == "app")
+        assert item["status"] == dr.UNVERIFIED and "format macho" in item["detail"], item
+        assert rep["summary"] != "blocking problems found" or all(
+            i["status"] != dr.REQUIRED_MISSING for i in rep["items"])
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_macho_app_on_linux_is_an_error_because_linux_cannot_check_it() -> None:
+    d = _tmp("macho-linux")
+    try:
+        app = d / "app"
+        app.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        with _Host("linux"):
+            rep = dr.run_doctor(app_bin=app, project=None)
+        assert any(f["severity"] == "ERROR" and "format: macho" in f["message"] for f in rep["findings"]), rep["findings"]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_unsupported_host_never_reports_required_missing_for_unverifiable_checks() -> None:
+    d = _tmp("winlib")
+    try:
+        proj = d / "proj"
+        proj.mkdir()
+        (proj / "aurora.toml").write_text('[requires]\nlibraries = ["libnotthere.so.9"]\n', encoding="utf-8")
+        with _Host("win32"):
+            rep = dr.run_doctor(app_bin=None, project=proj)
+        blocking = [i for i in rep["items"] if i["required"] and i["status"] in (dr.REQUIRED_MISSING, dr.VERSION_MISMATCH)]
+        assert not blocking, blocking
+        lib = next(i for i in rep["items"] if i["name"] == "libnotthere.so.9")
+        assert lib["status"] == dr.UNVERIFIED and "not implemented for this host" in lib["detail"], lib
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_snapshot_degrades_to_unknown_without_procfs() -> None:
+    with _Host("win32"):
+        snap = es.snapshot(project=REPO_ROOT / "examples" / "static-site", app_bin=None, profile="dev",
+                           aurora_version="0.2.0", fingerprint="f" * 64, name="static-site", version=None)
+        assert es.privacy_violations(snap) == []
+        assert snap["hardware"]["cpu"]["model"] == es.UNKNOWN
+        assert snap["hardware"]["memory"]["total_bytes"] == es.UNKNOWN
+        assert snap["hardware"]["cpu"]["affinity_cpus"] == es.UNKNOWN
+
+
+def test_portability_supervisor_without_procfs_reports_unknown_not_invented_samples() -> None:
+    d = _tmp("noproc")
+    try:
+        if hp.HOST != "linux":
+            print("SKIP: supervisor launch needs a runnable binary; covered on Linux only")
+            return
+        app = _cc("int main(void){ return 0; }\n", d / "app")
+        with _Host("win32"):
+            res = sv.supervise([str(app)], timeout_s=5, interval_s=0.02)
+        assert res["timeline"]["samples"] == []
+        ev = next(e for e in res["events"] if e["kind"] == "resource_sampling")
+        assert ev["status"] == sv.UNKNOWN and not ev["confirmed"]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_resource_hooks_refused_before_launch_on_non_posix() -> None:
+    d = _tmp("hook")
+    try:
+        app = d / "app"
+        app.write_text("x", encoding="utf-8")
+        with _Host("win32"):
+            _must_raise(lambda: sv.supervise([str(app)], timeout_s=1, preexec_fn=lambda: None), "need a POSIX host")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_portability_replay_fails_closed_without_isolation_or_limits() -> None:
+    proj = _project({"src/main.artha": "fn int main():\n    return 0\n"})
+    d = _tmp("noiso")
+    try:
+        bundle = d / "b.aurora"
+        rp.write_bundle_atomic(bundle, rp.encode_bundle(rp.make_payload(
+            name="x", fingerprint=rp.build_fingerprint(proj), aurora_version="0.2.0", ring=rp.Ring(10, 10**6),
+            policy=rp.Policy(sensitive_names=frozenset()), rep=rp.RedactionReport(), profile="dev",
+            records=[], record_origin="recorder_start")))
+        with _Host("win32"):
+            assert rp.isolation_available() is False
+            _must_raise(lambda: rp.run_replay(bundle_path=bundle, project_dir=proj, profile="dev",
+                                              build=lambda *_: (Path("/bin/true"), Path("/"))),
+                        "isolation unavailable")
+        with _Host("darwin"):
+            _must_raise(lambda: rp.run_replay(bundle_path=bundle, project_dir=proj, profile="dev",
+                                              build=lambda *_: (Path("/bin/true"), Path("/")), memory_limit=512 << 20),
+                        "isolation unavailable")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(proj, ignore_errors=True)
+
+
+def test_portability_limit_refused_when_host_cannot_enforce_it() -> None:
+    """Even with isolation available, an unenforceable constraint must be refused, not dropped."""
+    proj = _project({"src/main.artha": "fn int main():\n    return 0\n"})
+    d = _tmp("nolim")
+    try:
+        bundle = d / "b.aurora"
+        rp.write_bundle_atomic(bundle, rp.encode_bundle(rp.make_payload(
+            name="x", fingerprint=rp.build_fingerprint(proj), aurora_version="0.2.0", ring=rp.Ring(10, 10**6),
+            policy=rp.Policy(sensitive_names=frozenset()), rep=rp.RedactionReport(), profile="dev",
+            records=[], record_origin="recorder_start")))
+        orig = rp.isolation_available
+        rp.isolation_available = lambda: True
+        try:
+            with _Host("darwin"):
+                _must_raise(lambda: rp.run_replay(bundle_path=bundle, project_dir=proj, profile="dev",
+                                                  build=lambda *_: (Path("/bin/true"), Path("/")), memory_limit=512 << 20),
+                            "not implemented for this host")
+        finally:
+            rp.isolation_available = orig
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(proj, ignore_errors=True)
+
+
 def test_v1_bundle_remains_readable() -> None:
     p = rp.make_payload(name="x", fingerprint="f" * 64, aurora_version="0.2.0", ring=rp.Ring(10, 10**6),
                         policy=rp.Policy(sensitive_names=frozenset()), rep=rp.RedactionReport(), profile="dev",
@@ -526,10 +713,21 @@ def test_package_is_data_only_and_detects_tampering() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+PORTABILITY_TESTS: list = []
+
+
+def portability(fn):
+    PORTABILITY_TESTS.append(fn)
+    return fn
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0
     for name, fn in tests:
+        if getattr(fn, "needs_linux", False) and hp.HOST != "linux":
+            print(f"[skip] phase2: {name}: needs a Linux host (current host: {hp.HOST})")
+            continue
         try:
             fn()
             print(f"[ok] phase2: {name}")

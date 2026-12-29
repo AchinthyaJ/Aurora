@@ -127,7 +127,7 @@ No zero-overhead claim is made. Measurements are from one machine and one exampl
 
 ## 12. Phase 2 — status (ADR-019, PROPOSED)
 
-Verified by `tests/unit/test_phase2.py` (31 tests, `make test-phase2`); Phase 1 tests (`make test-replay`, 24) still pass.
+Verified by `tests/unit/test_phase2.py` (41 tests, `make test-phase2`); Phase 1 tests (`make test-replay`, 24) still pass.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -149,4 +149,24 @@ Verified by `tests/unit/test_phase2.py` (31 tests, `make test-phase2`); Phase 1 
 - `UNKNOWN` fields are shown as unknown, never as measured values.
 - A memory trend is a sampled observation, not a leak finding.
 - Checksums detect corruption only.
+
+### 12.2 Portability seam (Windows and macOS adapters)
+
+All host-specific calls used by Phase 2 go through `src/cli/hostplat.py`. Today only Linux is implemented; Windows and macOS report every capability as unsupported and degrade honestly:
+
+| Behaviour on an unsupported host | Result |
+|---|---|
+| Module import | Succeeds without POSIX-only modules (`resource`, `fcntl`); tested with `resource` blocked. |
+| `aurora doctor` library, pkg-config usability, ELF and cache checks | `UNVERIFIED` with the reason; never `REQUIRED BUT MISSING`, so it does not block. |
+| Mach-O / PE application | Format recognised by magic bytes; `UNVERIFIED` on non-ELF hosts; an `ERROR` on Linux, where it cannot run. The file is never executed. |
+| Environment snapshot | Unobservable fields are `UNKNOWN`; no value is guessed. |
+| Timeline sampling | No samples are invented; a `resource_sampling` event with status `UNKNOWN` records why. |
+| Process termination | Root process only where process groups are unsupported; the event says children may survive. |
+| Replay isolation | `isolation_available()` is `False`; replay refuses with a clear message (fail closed). |
+| `--memory-limit` / `--cpu-limit` | Refused before launch when the host cannot enforce them (fail closed). |
+| Resource hooks (`preexec_fn`) | Refused before launch on non-POSIX hosts. |
+
+**Requirements for a future adapter (not implemented here):** a Windows or macOS adapter must add its host to `CAPABILITIES` only after it verifies each capability on that host. For example, a macOS adapter would need `otool` or a Mach-O reader for `elf_static_check`, a Mach-O dependency resolver for `library_resolution`, and a verified memory-limit mechanism before `address_space_limit` can be claimed. Windows would need a Job Object or equivalent for process-tree termination and limits. Each capability needs tests that run on that host, including the adversarial and fail-closed cases above.
+
+Platform work is owned by another contributor. `hostplat.py` is a seam only: it does not change native code, platform adapters, or their documents.
 

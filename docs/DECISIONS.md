@@ -228,6 +228,8 @@
 - Constrained replay applies an address-space limit and CPU affinity inside the isolated namespace, verifies each limit was enforced, and fails closed otherwise. Fractional CPU quotas and host-wide settings are not changed.
 - Verdicts: `FAILURE REPRODUCED` (5xx recorded and reproduced), `EXPECTED BEHAVIOUR VERIFIED` (only with explicit `--assert SEQ=STATUS`), `DIVERGED`, `INCONCLUSIVE`.
 
+- Host-specific behaviour is isolated behind `src/cli/hostplat.py`. On hosts without a verified capability, every check degrades to `UNKNOWN` or `UNVERIFIED` and enforcement is refused (fail closed). Windows and macOS adapters are not implemented by this ADR.
+
 **Deferred (recorded, not implemented):** `reproduce.artha` generation (Artha stdlib HTTP client not verified), Aurora Fusion native IPC events (needs a native design; ADR-017 scope), and desktop targets other than Linux.
 
 **Owner decision required:** ratify, amend or reject this ADR. Until then, behaviour above is implementation status, not an accepted architecture.

@@ -13,6 +13,11 @@ Security posture (ADR-018 amendments 3-6):
 
 from __future__ import annotations
 
+import sys as _sys
+
+if __name__ == "__main__":  # `python -I` (the inner runner) drops the script directory from sys.path
+    _sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+
 import collections
 import hashlib
 import http.client
@@ -21,7 +26,6 @@ import json
 import math
 import os
 import re
-import resource
 import shutil
 import signal
 import socket
@@ -34,6 +38,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+
+import hostplat as hp
 
 FORMAT = "aurora.replay"
 FORMAT_VERSION = 2
@@ -778,7 +784,9 @@ READY_TIMEOUT = 20.0
 
 
 def isolation_available() -> bool:
-    """A fresh user+network namespace with loopback up must be creatable."""
+    """A fresh user+network namespace with loopback up must be creatable. False on any other host."""
+    if not hp.supports("network_isolation"):
+        return False
     if shutil.which("unshare") is None or shutil.which("ip") is None:
         return False
     try:
@@ -877,12 +885,14 @@ def _inner_replay(bundle_path: Path, app_bin: Path, app_cwd: Path, storage: Path
 
 
 def _observed_limits() -> dict[str, Any]:
-    soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
-    return {"address_space_bytes": None if soft == resource.RLIM_INFINITY else soft,
-            "affinity_cpus": len(os.sched_getaffinity(0))}
+    aff = hp.cpu_affinity()
+    return {"address_space_bytes": hp.address_space_limit(),
+            "affinity_cpus": len(aff) if isinstance(aff, list) else "UNKNOWN"}
 
 
 def _limits_enforced(requested: dict[str, Any], observed: dict[str, Any]) -> bool:
+    if requested.get("address_space_bytes") is not None and not isinstance(observed.get("address_space_bytes"), int):
+        return False  # not observable means not enforced
     if requested.get("address_space_bytes") is not None and observed["address_space_bytes"] != requested["address_space_bytes"]:
         return False
     if requested.get("affinity_cpus") is not None and observed["affinity_cpus"] != requested["affinity_cpus"]:
@@ -909,10 +919,9 @@ def _constraint_preexec(memory_bytes: int | None, cpus: int | None) -> Callable[
 
     def apply() -> None:
         if memory_bytes is not None:
-            resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+            hp.apply_address_space_limit(memory_bytes)
         if cpus is not None:
-            avail = sorted(os.sched_getaffinity(0))
-            os.sched_setaffinity(0, set(avail[:cpus]))
+            hp.apply_cpu_affinity(cpus)
 
     return apply
 
@@ -970,6 +979,13 @@ def aggregate(records: list[dict[str, Any]], partial: bool) -> str:
     return RESULT_MATCHED
 
 
+def _require_host(capability: str) -> None:
+    try:
+        hp.require(capability)
+    except hp.PortabilityError as exc:
+        raise ReplayError(f"replay refused: {exc}") from exc
+
+
 def run_replay(*, bundle_path: Path, project_dir: Path, profile: str,
                build: Callable[[Path, str], tuple[Path, Path]], allow_build_drift: bool = False,
                memory_limit: int | None = None, cpu_limit: int | None = None,
@@ -982,10 +998,16 @@ def run_replay(*, bundle_path: Path, project_dir: Path, profile: str,
     bundle_sha = hashlib.sha256(data).hexdigest()
     if not isolation_available():
         raise ReplayError("replay blocked: network namespace isolation unavailable (needs unshare and ip)")
+    # Fail closed: a requested limit that this host cannot enforce is refused, never silently dropped.
+    if memory_limit is not None:
+        _require_host("address_space_limit")
+    if cpu_limit is not None:
+        _require_host("cpu_affinity")
     if cpu_limit is not None:
         if not isinstance(cpu_limit, int) or cpu_limit < 1 or cpu_limit > (os.cpu_count() or 1):
             raise ReplayError("cpu limit must be a whole number of CPUs available on this host (fractional quotas are not enforceable here)")
-        if cpu_limit > len(os.sched_getaffinity(0)):
+        aff = hp.cpu_affinity()
+        if isinstance(aff, list) and cpu_limit > len(aff):
             raise ReplayError("cpu limit exceeds the CPUs this process may use")
     if not 0 < max_duration_s <= 3600:
         raise ReplayError("max duration must be between 0 and 3600 seconds")
@@ -1005,7 +1027,7 @@ def run_replay(*, bundle_path: Path, project_dir: Path, profile: str,
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max_duration_s + 60,
                                   env=_scrubbed_env(storage, {}), cwd=str(storage),
-                                  preexec_fn=_constraint_preexec(memory_limit, cpu_limit))
+                                  **hp.pre_exec_kwargs(_constraint_preexec(memory_limit, cpu_limit)))
         except subprocess.TimeoutExpired as exc:
             raise ReplayError(f"replay exceeded the {max_duration_s:g}s duration bound and was stopped") from exc
     finally:

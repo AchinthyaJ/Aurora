@@ -14,11 +14,12 @@ import hashlib
 import os
 import platform
 import re
-import resource
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
+import hostplat as hp
 
 UNKNOWN = "UNKNOWN"
 TRIPLE = "x86_64-unknown-linux-gnu"
@@ -31,6 +32,9 @@ _ELF_MACHINE = {"Advanced Micro Devices X86-64": "x86_64", "AArch64": "aarch64",
 
 
 def _read(path: str | Path, limit: int = 1 << 20) -> str | None:
+    # /proc and /sys exist only where the host supports procfs sampling; elsewhere the value is UNKNOWN.
+    if str(path).startswith(("/proc", "/sys")) and not hp.supports("procfs_sampling"):
+        return None
     try:
         with open(path, "rb") as fh:
             return fh.read(limit).decode("utf-8", errors="replace")
@@ -88,7 +92,7 @@ def _kernel_tuple(release: str) -> list[int] | None:
 
 
 def cpu_info() -> dict[str, Any]:
-    text = _read("/proc/cpuinfo") or ""
+    text = _read("/proc/cpuinfo") or ""  # UNKNOWN model/flags on hosts without procfs
     model = None
     flags: set[str] = set()
     for line in text.splitlines():
@@ -105,7 +109,7 @@ def cpu_info() -> dict[str, Any]:
         "model": _value_or_unknown(model),
         "architecture": platform.machine(),
         "logical_cpus": os.cpu_count() or UNKNOWN,
-        "affinity_cpus": len(os.sched_getaffinity(0)),
+        "affinity_cpus": (len(hp.cpu_affinity()) if isinstance(hp.cpu_affinity(), list) else UNKNOWN),
         "features": {f: (f in flags) for f in RELEVANT_CPU_FLAGS} if flags else UNKNOWN,
         "frequency_mhz": round(int(freq.strip()) / 1000) if freq and freq.strip().isdigit() else UNKNOWN,
         "governor": _value_or_unknown(gov.strip() if gov else None),
@@ -120,7 +124,7 @@ def memory_info() -> dict[str, Any]:
         parts = line.split()
         if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemAvailable") and parts[1].isdigit():
             vals[parts[0].rstrip(":")] = int(parts[1]) * 1024
-    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    soft = hp.address_space_limit()
     cg = _own_cgroup_dir()
     mem_max = _read(cg / "memory.max") if cg else None
     pressure = _read("/proc/pressure/memory")
@@ -131,10 +135,10 @@ def memory_info() -> dict[str, Any]:
     return {
         "total_bytes": _value_or_unknown(vals.get("MemTotal")),
         "available_bytes": _value_or_unknown(vals.get("MemAvailable")),
-        "process_address_space_limit": "unlimited" if soft == resource.RLIM_INFINITY else soft,
+        "process_address_space_limit": "unlimited" if soft is None else soft,
         "cgroup_memory_max": mem_max.strip() if mem_max else UNKNOWN,
         "pressure_some_avg10": _value_or_unknown(some),
-        "load_average_1m": round(os.getloadavg()[0], 2),
+        "load_average_1m": hp.load_average_1m(),
     }
 
 
@@ -209,6 +213,8 @@ def sha256_file(path: Path) -> str | None:
 
 
 def elf_header(path: Path) -> dict[str, str] | None:
+    if not hp.supports("elf_static_check"):
+        return None
     out = _run(["readelf", "-h", "-W", str(path)])
     if out is None:
         return None
@@ -223,6 +229,8 @@ def elf_header(path: Path) -> dict[str, str] | None:
 
 def needed_libraries(path: Path) -> list[str] | None:
     """DT_NEEDED sonames, read statically with readelf. The binary is never executed."""
+    if not hp.supports("elf_static_check"):
+        return None
     out = _run(["readelf", "-d", "-W", str(path)])
     if out is None:
         return None
@@ -231,7 +239,7 @@ def needed_libraries(path: Path) -> list[str] | None:
 
 def ld_cache() -> dict[str, str]:
     """soname -> path, from the ldconfig cache (a listing; nothing is executed in the target)."""
-    out = _run(["ldconfig", "-p"]) or ""
+    out = (_run(["ldconfig", "-p"]) or "") if hp.supports("library_resolution") else ""
     table: dict[str, str] = {}
     for line in out.splitlines():
         m = re.match(r"\s*(\S+) \(([^)]*)\) => (\S+)", line)

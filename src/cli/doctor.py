@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import envsnap as es
+import hostplat as hp
 
 REQUIRED_AVAILABLE = "REQUIRED AND AVAILABLE"
 REQUIRED_MISSING = "REQUIRED BUT MISSING"
@@ -39,7 +40,14 @@ def _item(category: str, name: str, required: bool, status: str, detail: str,
             "detail": detail, "expected": expected or es.UNKNOWN, "actual": actual or es.UNKNOWN}
 
 
+def _unsupported(category: str, name: str, required: bool) -> dict[str, Any]:
+    # On a host without the capability, the check is UNVERIFIED: it never claims MISSING.
+    return _item(category, name, required, UNVERIFIED, hp.unsupported_reason("library_resolution"))
+
+
 def check_library(soname: str, machine: str | None, cache: dict[str, str], required: bool) -> dict[str, Any]:
+    if not hp.supports("library_resolution"):
+        return _unsupported("library", soname, required)
     resolved = es.resolve_library(soname, cache)
     if resolved is None:
         return _item("library", soname, required,
@@ -65,6 +73,10 @@ def check_pkgconfig(name: str, minimum: str | None, required: bool, cache: dict[
         return _item("pkgconfig", name, required,
                      REQUIRED_MISSING if required else OPTIONAL_MISSING, "package not found by pkg-config")
     version = version.strip()
+    if not hp.supports("library_resolution"):
+        return _item("pkgconfig", name, required, UNVERIFIED,
+                     f"version {version} reported; library usability {hp.unsupported_reason('library_resolution')}",
+                     expected=(f">= {minimum}" if minimum else None), actual=version)
     if minimum and _version_tuple(version) < _version_tuple(minimum):
         return _item("pkgconfig", name, required, VERSION_MISMATCH,
                      f"installed {version} is older than required {minimum}", expected=f">= {minimum}", actual=version)
@@ -124,6 +136,12 @@ def run_doctor(*, app_bin: Path | None, project: Path | None, launch_seconds: fl
     # Host capabilities for the diagnostic itself.
     for tool in ("readelf", "ldconfig", "pkg-config"):
         ok = shutil.which(tool) is not None
+        if tool != "pkg-config" and not hp.supports("elf_static_check"):
+            # readelf/ldconfig are not used on this host, so their absence blocks nothing.
+            items.append(_item("tool", tool, False, REQUIRED_AVAILABLE if ok else UNVERIFIED,
+                               "available" if ok else hp.unsupported_reason("elf_static_check"),
+                               actual="present" if ok else "absent"))
+            continue
         items.append(_item("tool", tool, True, REQUIRED_AVAILABLE if ok else REQUIRED_MISSING,
                            "available" if ok else "needed to verify dependencies", actual="present" if ok else "absent"))
 
@@ -132,12 +150,26 @@ def run_doctor(*, app_bin: Path | None, project: Path | None, launch_seconds: fl
             findings.append({"severity": "ERROR", "category": "application",
                              "message": f"application binary not found: {app_bin} (build it first)"})
         else:
-            needed = es.needed_libraries(app_bin)
-            if needed is None:
-                findings.append({"severity": "ERROR", "category": "application", "message": "readelf could not read the binary's ELF dependency table"})
+            fmt = hp.detect_format(app_bin)
+            if fmt != "elf":
+                # Mach-O and PE are recognised but not statically checked yet; nothing is executed.
+                if hp.supports("elf_static_check"):
+                    findings.append({"severity": "ERROR", "category": "application",
+                                     "message": f"not an ELF executable (format: {fmt}); static dependency check applies to ELF only"})
+                else:
+                    items.append(_item("application", app_bin.name, False, UNVERIFIED,
+                                       f"format {fmt}: static dependency check not implemented for this host "
+                                       f"({hp.HOST}); {hp.unsupported_reason('elf_static_check')}"))
+            elif not hp.supports("elf_static_check"):
+                items.append(_item("application", app_bin.name, False, UNVERIFIED,
+                                   f"ELF binary, but {hp.unsupported_reason('elf_static_check')}"))
             else:
-                for soname in needed:
-                    items.append(check_library(soname, machine, cache, True))
+                needed = es.needed_libraries(app_bin)
+                if needed is None:
+                    findings.append({"severity": "ERROR", "category": "application", "message": "readelf could not read the binary's ELF dependency table"})
+                else:
+                    for soname in needed:
+                        items.append(check_library(soname, machine, cache, True))
 
     for name in req.get("executables", []):
         ok = shutil.which(name) is not None

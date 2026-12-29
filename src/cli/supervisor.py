@@ -25,6 +25,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+import hostplat as hp
+
+UNKNOWN = "UNKNOWN"
 STARTED = "STARTED"
 COMPLETED = "COMPLETED"
 FAILED = "FAILED"
@@ -32,8 +35,7 @@ TIMED_OUT = "TIMED_OUT"
 INTERRUPTED = "INTERRUPTED"
 MAX_EVENTS = 1000
 MAX_SAMPLES = 3600
-CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
-PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100  # /proc tick rate (Linux)
 
 
 class Timeline:
@@ -69,6 +71,8 @@ class Timeline:
 
 
 def read_proc(pid: int) -> dict[str, Any] | None:
+    if not hp.procfs_present():
+        return None
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
@@ -102,6 +106,8 @@ def read_proc(pid: int) -> dict[str, Any] | None:
 
 
 def process_tree(pid: int) -> list[int]:
+    if not hp.procfs_present():
+        return [pid]
     seen, todo = [], [pid]
     while todo and len(seen) < 512:
         p = todo.pop()
@@ -116,6 +122,8 @@ def process_tree(pid: int) -> list[int]:
 
 
 def sample_tree(pid: int) -> dict[str, Any] | None:
+    if not hp.procfs_present():
+        return None  # UNKNOWN on this host: no samples are invented
     pids = process_tree(pid)
     rows = [r for r in (read_proc(p) for p in pids) if r]
     if not rows:
@@ -131,7 +139,7 @@ def sample_tree(pid: int) -> dict[str, Any] | None:
         "pss_bytes": root["pss_bytes"],
         "threads": root["threads"],
         "fds": root["fds"],
-        "load_1m": round(os.getloadavg()[0], 2),
+        "load_1m": hp.load_average_1m(),
     }
 
 
@@ -199,9 +207,17 @@ def supervise(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] |
         raise ValueError("sampling interval below 10 ms is refused (overhead)")
     tl = Timeline()
     stop = stop_event or threading.Event()
-    proc = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, env=env, start_new_session=True,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=preexec_fn)
+    # Fail closed before launch: resource hooks need a POSIX host, and the caller must know it.
+    try:
+        extra = hp.pre_exec_kwargs(preexec_fn)
+    except hp.PortabilityError as exc:
+        raise ValueError(str(exc)) from exc
+    proc = subprocess.Popen(argv, cwd=str(cwd) if cwd else None, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            **hp.new_session_kwargs(), **extra)
     tl.event("application_launch", STARTED, Path(argv[0]).name)
+    if not hp.procfs_present():
+        tl.event("resource_sampling", UNKNOWN, hp.unsupported_reason("procfs_sampling"), confirmed=False)
     ready = False
     deadline = time.monotonic() + timeout_s
     outcome: tuple[str, str, bool] | None = None
@@ -241,17 +257,17 @@ def supervise(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] |
         time.sleep(interval_s)
 
     status, detail, confirmed = outcome
+    kill_note = None
     if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
+        kill_note = hp.kill_tree(proc)
         proc.wait()
     rc = proc.returncode
+    if kill_note and "may survive" in kill_note:
+        tl.event("application_process", UNKNOWN, kill_note, confirmed=False)
     if status in (TIMED_OUT, INTERRUPTED):
         tl.event("application_process", status, detail, confirmed=True)
     else:
-        if rc is not None and rc < 0 and rc == -signal.SIGKILL and tl.samples:
+        if rc is not None and rc < 0 and hp.SIGKILL is not None and rc == -hp.SIGKILL and tl.samples:
             last = tl.samples[-1]
             detail_k = (f"{detail}; SIGKILL observed with last RSS {last.get('rss_bytes')} bytes")
             tl.event("application_process", FAILED,
