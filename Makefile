@@ -69,6 +69,10 @@ test-native: build-native-san $(SAN_DIR)/aurora_shield.o $(SAN_DIR)/aurora_fusio
 		tests/native/test_fusion_policy.c $(SAN_DIR)/aurora_fusion.o \
 		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_fusion_policy
 	$(SAN_DIR)/test_fusion_policy
+	$(CC) -O1 -g -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -std=c11 -D_GNU_SOURCE -Inative $(SAN_FLAGS) \
+		tests/native/test_platform.c native/aurora_platform.c \
+		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_platform
+	$(SAN_DIR)/test_platform
 
 test-unit: build-native
 	@mkdir -p build/unit
