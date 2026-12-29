@@ -95,6 +95,17 @@ class ReplayUiConfig:
     unverified: list[str] = field(default_factory=list)
 
 
+def validate_regions(regions: Any) -> list[dict[str, int]]:
+    """Sensitive rectangles: at most 32, each with integer x, y, w, h in 0..16384."""
+    if not isinstance(regions, list) or len(regions) > 32:
+        raise RecordingError("sensitive_regions must be a list of at most 32 entries")
+    for r in regions:
+        if not isinstance(r, dict) or set(r) != {"x", "y", "w", "h"} or any(
+                type(v) is not int or v < 0 or v > 1 << 14 for v in r.values()):
+            raise RecordingError("each sensitive region needs integer x, y, w, h within 0..16384")
+    return regions
+
+
 def load_config(raw: dict[str, Any] | None) -> ReplayUiConfig:
     """Validates the [replay] table. Absent table means disabled. Errors are explicit."""
     if raw is None:
@@ -125,13 +136,7 @@ def load_config(raw: dict[str, Any] | None) -> ReplayUiConfig:
     for sc in (cfg.debug_shortcut, cfg.screenshot_shortcut):
         if sc.canonical() in RESERVED_SHORTCUTS:
             raise RecordingError(f"shortcut {sc.canonical()} is reserved by the platform")
-    regions = raw.get("sensitive_regions", [])
-    if not isinstance(regions, list) or len(regions) > 32:
-        raise RecordingError("sensitive_regions must be a list of at most 32 entries")
-    for r in regions:
-        if not isinstance(r, dict) or set(r) != {"x", "y", "w", "h"} or any(
-                type(v) is not int or v < 0 or v > 1 << 14 for v in r.values()):
-            raise RecordingError("each sensitive region needs integer x, y, w, h within 0..16384")
+    regions = validate_regions(raw.get("sensitive_regions", []))
     cfg.sensitive_regions = regions
     cfg.unverified.append("desktop and window-manager shortcut conflicts are not checked")
     return cfg

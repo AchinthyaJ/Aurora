@@ -586,6 +586,50 @@ def test_existing_replay_bundles_still_validate() -> None:
     _must_raise(lambda: br.decode(data), "not an AURBUG1")  # the two formats are distinct
 
 
+# --- Sanitiser helper (the native host's only path for screenshot bytes) ---------------------
+
+def _helper(args: list[str], data: bytes) -> tuple[int, bytes, str]:
+    import subprocess
+    r = subprocess.run([sys.executable, str(CLI_DIR / "replay_capture.py"), *args], input=data,
+                       capture_output=True, timeout=60)
+    return r.returncode, r.stdout, r.stderr.decode("utf-8", "replace")
+
+
+def test_helper_masks_valid_png_and_outputs_only_validated_bytes() -> None:
+    src = _png(16, 12)
+    rc, out, _ = _helper(["mask", "--regions", '[{"x":0,"y":0,"w":4,"h":4}]'], src)
+    assert rc == 0 and out != src
+    info = pngsafe.validate(out)
+    assert (info.width, info.height) == (16, 12)
+
+
+def test_helper_refuses_bad_input_with_no_stdout() -> None:
+    for data in (b"not an image", _png()[:-7], _chunk_insert_before_iend(_png(), b"tEXt", b"k\x00v")):
+        rc, out, err = _helper(["mask", "--regions", "[]"], data)
+        assert rc == 2 and out == b"" and "refused" in err, (rc, err)
+
+
+def test_helper_refuses_bad_regions_and_bad_arguments() -> None:
+    rc, out, _ = _helper(["mask", "--regions", '[{"x":-1,"y":0,"w":1,"h":1}]'], _png())
+    assert rc == 2 and out == b""
+    rc, out, _ = _helper(["mask", "--regions", "not json"], _png())
+    assert rc == 2 and out == b""
+    rc, out, _ = _helper(["unmask"], _png())
+    assert rc == 2 and out == b""
+
+
+def test_helper_refuses_palette_images_when_regions_are_requested() -> None:
+    pal = bytes([255, 0, 0, 0, 255, 0])
+    png = _png_raw(4, 1, b"\x00" + b"\x00\x01\x00\x01", color_type=3, depth=8, extra=[(b"PLTE", pal)])
+    rc, out, err = _helper(["mask", "--regions", '[{"x":0,"y":0,"w":1,"h":1}]'], png)
+    assert rc == 2 and out == b"" and "cannot be masked" in err
+
+
+def test_helper_refuses_oversized_input() -> None:
+    rc, out, err = _helper(["mask", "--regions", "[]"], _png() + b"\x00" * rec.MAX_SCREENSHOT_BYTES)
+    assert rc == 2 and out == b"" and "size limit" in err
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0
