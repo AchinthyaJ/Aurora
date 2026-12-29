@@ -568,7 +568,8 @@ def build_desktop_launcher(web_bin: Path, profile: str) -> Path:
         + ["-Wall", "-Wextra", "-Werror", "-std=c11", "-D_GNU_SOURCE",
            "-DAURORA_FUSION_ENABLE_WEBKIT", f"-I{NATIVE_DIR}"]
         + cf.stdout.split()
-        + [str(NATIVE_DIR / "aurora_fusion.c"), str(NATIVE_DIR / "aurora_fusion_launcher.c")]
+        + [str(NATIVE_DIR / "aurora_fusion.c"), str(NATIVE_DIR / "aurora_fusion_launcher.c"),
+           str(NATIVE_DIR / "aurora_sys.c")]  # aurora_fusion.c uses aurora_open_dir / aurora_open_confined
         + find_linker_flag()
         + lf.stdout.split()
         + ["-o", str(out_bin)]
