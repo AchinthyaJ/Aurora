@@ -175,7 +175,7 @@
 | ADR-017 | Aurora Fusion | Opt-in Linux `webkit2gtk-4.1`/`gtk+-3.0` desktop shell with typed IPC bridge — Aurora Web MUST contain zero GTK/WebKit/ArthaGFX linkage ([FUSION.md](FUSION.md)) | `RATIFIED` (2026-12-28) |
 | ADR-018 | Aurora Replay | Opt-in HTTP-boundary record of redacted request/response metadata into a checksummed, non-executable bundle; trusted local sequential replay in an isolated network namespace with MATCHED/DIVERGED/INCONCLUSIVE results; `aurora replay inspect` and `aurora test --from-replay` ([REPLAY.md](REPLAY.md)) | `RATIFIED` (2026-12-29) |
 | ADR-019 | Aurora Replay Phase 2 | Portable reproduction: `aurora doctor` static diagnostics, environment snapshots, supervised resource/event timelines, standalone report, offline reproduction packages, constrained replay, regression verdicts with explicit assertions ([REPLAY.md](REPLAY.md) §12) | `PROPOSED` (not yet ratified by owner) |
-| ADR-020 | Aurora Replay Phase 3 — End-user bug reports | Opt-in, user-initiated recording in Aurora Fusion with bounded diagnostics, application-window screenshots, reviewable export as a single checksummed `AURBUG1` container, no uploads ([REPLAY.md](REPLAY.md) §13) | `PROPOSED` (not yet ratified by owner) |
+| ADR-020 | Aurora Replay Phase 3 — End-user bug reports | Opt-in, user-initiated recording in Aurora Fusion with bounded diagnostics, application-window screenshots, reviewable export as a single checksummed `AURBUG1` container, no uploads ([REPLAY.md](REPLAY.md) §13) | `RATIFIED` (2026-12-29, owner decisions recorded below) |
 
 ---
 
@@ -237,7 +237,7 @@
 
 ### ADR-020 — Aurora Replay Phase 3: End-User Bug Reports
 
-**Status:** `PROPOSED` — not ratified. Partially implemented; see [REPLAY.md](REPLAY.md) §13 for status.
+**Status:** `RATIFIED` (2026-12-29) with owner decisions below. Partially implemented; see [REPLAY.md](REPLAY.md) §13 for status.
 
 **Decisions (proposed):**
 - **Opt-in and inactive by default.** `[replay] enabled` defaults to `false`. Recording starts only on an explicit user action (shortcut or menu) and never at launch.
@@ -248,10 +248,10 @@
 - **Descriptions are optional, bounded, and escaped.** Control characters are rejected, and report HTML is escaped and offline-only with a restrictive Content-Security-Policy.
 - **No automatic upload.** `auto_upload = true` is refused.
 
-**Owner decisions required:**
-1. Whether recording is also limited to dev builds, or can be enabled in release builds as well (the spec does not say).
-2. Whether screenshots may be included in exported bundles by default (the specification says yes, after review; this ADR keeps them removable per item).
-3. Whether `AURBUG1` should eventually be unified with `AURREPL1` in one format version.
+**Owner decisions (ratified 2026-12-29):**
+1. Replay supports both development and release builds. Recording is inactive by default and must be explicitly activated by the user. Developers may disable Replay entirely at build time.
+2. Screenshots require explicit inclusion during report review. Capturing a screenshot does not authorize sharing it.
+3. `AURBUG1` and `AURREPL1` will eventually be unified into one versioned Replay container. Backward compatibility is preserved, and format migration is not prioritized over end-user functionality.
 
 **Deferred (recorded, not implemented in this ADR's first slice):** native Fusion shortcut registration and window capture, the GTK report dialog, crash recovery, `reproduce.artha` generation, the benchmark suite, and Windows and macOS adapters.
 
