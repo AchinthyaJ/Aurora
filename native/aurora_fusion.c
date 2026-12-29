@@ -428,6 +428,8 @@ typedef struct {
     AuroraReplaySession replay;
     GtkWidget *replay_label;
     guint replay_tick_id;
+    int replay_pending;         /* captures being sanitised on worker threads */
+    int replay_export_wanted;   /* stop requested; export once no capture is pending */
 } FusionRuntime;
 
 /* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
@@ -472,7 +474,61 @@ static void replay_start(FusionRuntime *rt) {
     }
 }
 
-static void replay_stop(FusionRuntime *rt, const char *reason) {
+typedef struct {
+    FusionRuntime *rt;
+    GByteArray *png;
+    uint8_t *clean;
+    size_t clean_len;
+    int32_t rc;
+} ShotJob;
+
+typedef struct {
+    const AuroraReplayConfig *cfg;
+    char dir[512];
+    uint32_t dropped;
+    uint32_t refused;
+    char path[700];
+    int32_t rc;
+} ExportJob;
+
+static void export_done(GObject *src, GAsyncResult *res, gpointer user_data);
+
+static void export_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancellable) {
+    (void)src;
+    (void)cancellable;
+    ExportJob *job = data;
+    job->rc = aurora_replay_export_run(job->cfg, job->dir, job->dropped, job->refused, job->path, sizeof(job->path));
+    g_task_return_boolean(task, TRUE);
+}
+
+/* Starts the export on a worker thread once no capture is pending. The window thread only logs the result. */
+static void replay_start_export(FusionRuntime *rt) {
+    rt->replay_export_wanted = 0;
+    ExportJob *job = g_new0(ExportJob, 1);
+    job->cfg = rt->replay_cfg;
+    snprintf(job->dir, sizeof(job->dir), "%s", rt->replay.dir);
+    job->dropped = rt->replay.dropped_events;
+    job->refused = rt->replay.refused_shots;
+    GTask *task = g_task_new(rt->window, NULL, export_done, rt);
+    g_task_set_task_data(task, job, g_free);
+    g_task_run_in_thread(task, export_thread);
+    g_object_unref(task);
+}
+
+static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    (void)src;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    ExportJob *job = g_task_get_task_data(G_TASK(res));
+    if (job->rc == AURORA_REPLAY_OK) {
+        fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", job->path);
+    } else {
+        fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
+    }
+}
+
+/* Stops recording. sync = 1 is used only while the window is closing: it waits for pending captures to
+ * finish, then exports on the calling thread. Otherwise the export runs on a worker thread. */
+static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
     if (!rt->replay.recording) return;
     aurora_replay_event(&rt->replay, "recording", "COMPLETED", reason);
     aurora_replay_session_stop(&rt->replay);
@@ -481,13 +537,21 @@ static void replay_stop(FusionRuntime *rt, const char *reason) {
         g_source_remove(rt->replay_tick_id);
         rt->replay_tick_id = 0;
     }
-    /* Package the stopped session as an AURBUG1 export (ADR-020). Nothing is uploaded; the file stays in the
-     * owner-only session directory until the user reviews it. */
-    char export_path[700];
-    if (aurora_replay_export(rt->replay_cfg, &rt->replay, export_path, sizeof(export_path)) == AURORA_REPLAY_OK) {
-        fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", export_path);
-    } else {
-        fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
+    rt->replay_export_wanted = 1;
+    if (sync) {
+        if (rt->replay_pending > 0) {
+            fprintf(stderr, "[aurora:replay] window closed with %d capture(s) still processing; they are not kept\n",
+                    rt->replay_pending);
+        }
+        char path[700];
+        if (aurora_replay_export(rt->replay_cfg, &rt->replay, path, sizeof(path)) == AURORA_REPLAY_OK) {
+            fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", path);
+        } else {
+            fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
+        }
+        rt->replay_export_wanted = 0;
+    } else if (rt->replay_pending == 0) {
+        replay_start_export(rt);
     }
 }
 
@@ -500,6 +564,38 @@ static cairo_status_t replay_png_writer(void *closure, const unsigned char *data
     return CAIRO_STATUS_SUCCESS;
 }
 
+static void shot_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancellable) {
+    (void)src;
+    (void)cancellable;
+    ShotJob *job = data;
+    job->rc = aurora_replay_sanitise(job->rt->replay_cfg, job->png->data, job->png->len, &job->clean, &job->clean_len);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void shot_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    (void)src;
+    (void)user_data;
+    ShotJob *job = g_task_get_task_data(G_TASK(res));
+    FusionRuntime *rt = job->rt;
+    rt->replay_pending--;
+    if (job->rc != AURORA_REPLAY_OK) {
+        aurora_replay_event(&rt->replay, "screenshot", "FAILED", "refused by the sanitiser; nothing stored");
+    } else if (aurora_replay_commit_shot(&rt->replay, job->clean, job->clean_len) == AURORA_REPLAY_OK) {
+        aurora_replay_event(&rt->replay, "screenshot", "COMPLETED", "screenshot of the application window stored");
+    } else {
+        aurora_replay_event(&rt->replay, "screenshot", "FAILED", "could not store the screenshot");
+    }
+    free(job->clean);
+    g_byte_array_free(job->png, TRUE);
+    g_free(job);
+    replay_update_label(rt);
+    if (rt->replay_export_wanted && rt->replay_pending == 0) {
+        replay_start_export(rt);
+    }
+}
+
+/* Snapshot ready (window thread). The PNG goes to a worker thread for sanitising, so the window never waits on
+ * the Python helper. The result is written back on the window thread. */
 static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpointer user_data) {
     FusionRuntime *rt = (FusionRuntime *)user_data;
     GError *err = NULL;
@@ -516,15 +612,18 @@ static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpoi
     if (cs != CAIRO_STATUS_SUCCESS || png->len == 0) {
         aurora_replay_event(&rt->replay, "screenshot", "FAILED", "image too large or not encodable");
         rt->replay.refused_shots++;
-    } else {
-        int32_t rc = aurora_replay_store_shot(rt->replay_cfg, &rt->replay, png->data, png->len);
-        if (rc == AURORA_REPLAY_OK) {
-            aurora_replay_event(&rt->replay, "screenshot", "COMPLETED", "screenshot of the application window stored");
-        } else {
-            aurora_replay_event(&rt->replay, "screenshot", "FAILED", "refused by the sanitiser; nothing stored");
-        }
+        g_byte_array_free(png, TRUE);
+        replay_update_label(rt);
+        return;
     }
-    g_byte_array_free(png, TRUE);
+    ShotJob *job = g_new0(ShotJob, 1);
+    job->rt = rt;
+    job->png = png;
+    rt->replay_pending++;
+    GTask *task = g_task_new(rt->window, NULL, shot_done, rt);
+    g_task_set_task_data(task, job, NULL);
+    g_task_run_in_thread(task, shot_thread);
+    g_object_unref(task);
     replay_update_label(rt);
 }
 
@@ -536,7 +635,7 @@ static gboolean on_replay_key_press(GtkWidget *widget, GdkEventKey *event, gpoin
         return FALSE;
     }
     if (action == AURORA_REPLAY_ACTION_TOGGLE) {
-        if (rt->replay.recording) replay_stop(rt, "user stopped recording");
+        if (rt->replay.recording) replay_stop(rt, "user stopped recording", 0);
         else replay_start(rt);
         return TRUE;
     }
@@ -554,7 +653,7 @@ static void on_replay_window_destroy(GtkWidget *widget, gpointer user_data) {
     if (rt->replay.recording) {
         aurora_replay_event(&rt->replay, "application_shutdown", "INTERRUPTED",
                             "window closed during recording; kept for review");
-        replay_stop(rt, "recording ended with the window");
+        replay_stop(rt, "recording ended with the window", 1);
     }
 }
 

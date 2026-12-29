@@ -106,7 +106,7 @@ int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySe
 }
 
 int32_t aurora_replay_event(AuroraReplaySession *s, const char *kind, const char *status, const char *detail) {
-    if (!s || !s->recording || !valid_kind(kind) || !valid_status(status)) return AURORA_REPLAY_ERR_INVALID_ARG;
+    if (!s || s->dir[0] == '\0' || !valid_kind(kind) || !valid_status(status)) return AURORA_REPLAY_ERR_INVALID_ARG;
     if (s->events >= AURORA_REPLAY_MAX_EVENTS) {
         s->dropped_events++;
         return AURORA_REPLAY_ERR_LIMIT;
@@ -210,30 +210,27 @@ static int run_sanitiser(const AuroraReplayConfig *cfg, const uint8_t *png, size
     return 0;
 }
 
-int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySession *s,
-                                 const uint8_t *png, size_t len) {
-    if (!cfg || !s || !s->recording || !png || len == 0) return AURORA_REPLAY_ERR_INVALID_ARG;
+/* Thread-safe part of a capture: runs the sanitiser only and touches no session state. The host may run it on a
+ * worker thread so the window keeps responding. On success *out owns the cleaned PNG (free with free()). */
+int32_t aurora_replay_sanitise(const AuroraReplayConfig *cfg, const uint8_t *png, size_t len,
+                               uint8_t **out, size_t *out_len) {
+    if (!cfg || !png || len == 0 || !out || !out_len) return AURORA_REPLAY_ERR_INVALID_ARG;
+    if (len > AURORA_REPLAY_MAX_PNG_BYTES) return AURORA_REPLAY_ERR_LIMIT;
+    if (run_sanitiser(cfg, png, len, out, out_len) != 0) return AURORA_REPLAY_ERR_REFUSED;
+    return AURORA_REPLAY_OK;
+}
+
+/* Main-thread part: stores an already-sanitised PNG as shot-NNN.png (0600) and updates the session counts. */
+int32_t aurora_replay_commit_shot(AuroraReplaySession *s, const uint8_t *clean, size_t clean_len) {
+    if (!s || s->dir[0] == '\0' || !clean || clean_len == 0) return AURORA_REPLAY_ERR_INVALID_ARG;
     if (s->shots >= AURORA_REPLAY_MAX_SHOTS) {
         s->refused_shots++;
         return AURORA_REPLAY_ERR_LIMIT;
     }
-    if (len > AURORA_REPLAY_MAX_PNG_BYTES) {
-        s->refused_shots++;
-        return AURORA_REPLAY_ERR_LIMIT;
-    }
-    uint8_t *clean = NULL;
-    size_t clean_len = 0;
-    if (run_sanitiser(cfg, png, len, &clean, &clean_len) != 0) {
-        s->refused_shots++;
-        return AURORA_REPLAY_ERR_REFUSED;   /* nothing is stored when the sanitiser refuses */
-    }
     char name[600];
     snprintf(name, sizeof(name), "%s/shot-%03u.png", s->dir, s->shots + 1);
     int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        free(clean);
-        return AURORA_REPLAY_ERR_IO;
-    }
+    if (fd < 0) return AURORA_REPLAY_ERR_IO;
     size_t off = 0;
     int ok = 1;
     while (off < clean_len) {
@@ -247,7 +244,6 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
     }
     if (ok) ok = fsync(fd) == 0;
     close(fd);
-    free(clean);
     if (!ok) {
         unlink(name);
         return AURORA_REPLAY_ERR_IO;
@@ -256,14 +252,32 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
     return AURORA_REPLAY_OK;
 }
 
-/* Runs the export helper with no input and reads back its one-line output. The helper must print a path inside
- * the session directory. Output is bounded, and the child's stderr goes to the host log. */
-int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap) {
-    if (!cfg || !s || s->dir[0] == '\0' || !out || cap < 2 || !cfg->export_script) return AURORA_REPLAY_ERR_INVALID_ARG;
-    if (s->recording) return AURORA_REPLAY_ERR_INVALID_ARG;   /* export only after stop */
-    char dropped[16], refused[16];
-    snprintf(dropped, sizeof(dropped), "%u", s->dropped_events);
-    snprintf(refused, sizeof(refused), "%u", s->refused_shots);
+int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySession *s,
+                                 const uint8_t *png, size_t len) {
+    if (!cfg || !s || !s->recording || !png || len == 0) return AURORA_REPLAY_ERR_INVALID_ARG;
+    if (s->shots >= AURORA_REPLAY_MAX_SHOTS) {
+        s->refused_shots++;
+        return AURORA_REPLAY_ERR_LIMIT;
+    }
+    uint8_t *clean = NULL;
+    size_t clean_len = 0;
+    int32_t rc = aurora_replay_sanitise(cfg, png, len, &clean, &clean_len);
+    if (rc != AURORA_REPLAY_OK) {
+        s->refused_shots++;
+        return rc;   /* nothing is stored when the sanitiser refuses */
+    }
+    rc = aurora_replay_commit_shot(s, clean, clean_len);
+    free(clean);
+    return rc;
+}
+
+/* Thread-safe export: takes plain values, not the session, so it can run on a worker thread. */
+int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir, uint32_t dropped, uint32_t refused,
+                                 char *out, size_t cap) {
+    if (!cfg || !dir || dir[0] != '/' || !out || cap < 2 || !cfg->export_script) return AURORA_REPLAY_ERR_INVALID_ARG;
+    char dropped_s[16], refused_s[16];
+    snprintf(dropped_s, sizeof(dropped_s), "%u", dropped);
+    snprintf(refused_s, sizeof(refused_s), "%u", refused);
 
     int out_p[2];
     if (pipe(out_p) != 0) return AURORA_REPLAY_ERR_IO;
@@ -280,16 +294,16 @@ int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession 
         close(out_p[0]);
         close(out_p[1]);
         execl(cfg->helper_python, cfg->helper_python, "-I", cfg->export_script,
-              "export", "--session", s->dir, "--dropped", dropped, "--refused", refused, (char *)NULL);
+              "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s, (char *)NULL);
         _exit(127);
     }
     close(out_p[1]);
     size_t got = 0;
+    int overflow = 0;
     for (;;) {
         if (got + 1 >= cap) {
-            close(out_p[0]);
-            (void)waitpid(pid, NULL, 0);
-            return AURORA_REPLAY_ERR_LIMIT;
+            overflow = 1;
+            break;
         }
         ssize_t r = read(out_p[0], out + got, cap - got - 1);
         if (r < 0) {
@@ -300,18 +314,26 @@ int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession 
         got += (size_t)r;
     }
     close(out_p[0]);
+    if (overflow) {
+        kill(pid, SIGKILL);
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     out[got] = '\0';
     while (got > 0 && (out[got - 1] == '\n' || out[got - 1] == '\r')) out[--got] = '\0';
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || got == 0) return AURORA_REPLAY_ERR_REFUSED;
-    /* The export must be inside this session directory, under its own name. */
-    size_t dlen = strlen(s->dir);
-    if (strncmp(out, s->dir, dlen) != 0 || out[dlen] != '/' || strcmp(out + dlen + 1, "report.aurbug") != 0) {
+    if (overflow || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || got == 0) return AURORA_REPLAY_ERR_REFUSED;
+    /* The export must be inside the session directory, under its own name. */
+    size_t dlen = strlen(dir);
+    if (strncmp(out, dir, dlen) != 0 || out[dlen] != '/' || strcmp(out + dlen + 1, "report.aurbug") != 0) {
         return AURORA_REPLAY_ERR_REFUSED;
     }
     return AURORA_REPLAY_OK;
+}
+
+int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap) {
+    if (!s || s->dir[0] == '\0' || s->recording) return AURORA_REPLAY_ERR_INVALID_ARG;   /* export only after stop */
+    return aurora_replay_export_run(cfg, s->dir, s->dropped_events, s->refused_shots, out, cap);
 }
 
 void aurora_replay_session_stop(AuroraReplaySession *s) {

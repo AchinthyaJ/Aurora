@@ -61,6 +61,16 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
 /* Stops recording and keeps the directory for review (finalisation happens in Python). */
 void aurora_replay_session_stop(AuroraReplaySession *s);
 
+/* Split capture path (ADR-020). aurora_replay_sanitise is thread-safe and touches no session state, so the host
+ * runs it on a worker thread. aurora_replay_commit_shot runs on the window thread and writes the file. */
+int32_t aurora_replay_sanitise(const AuroraReplayConfig *cfg, const uint8_t *png, size_t len,
+                               uint8_t **out, size_t *out_len);
+int32_t aurora_replay_commit_shot(AuroraReplaySession *s, const uint8_t *clean, size_t clean_len);
+
+/* Thread-safe export from plain values; the host may run it on a worker thread. */
+int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir, uint32_t dropped, uint32_t refused,
+                                 char *out, size_t cap);
+
 /* Packages the stopped session into <session>/report.aurbug through replay_export.py. Writes the path to out
  * (cap bytes). Returns AURORA_REPLAY_OK only when the helper accepted the session. */
 int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap);

@@ -98,8 +98,9 @@ def _row_bytes(info: PngInfo) -> int:
     return (info.width * _COLOR[info.color_type][0] * info.bit_depth + 7) // 8
 
 
-def _decode_pixels(data: bytes) -> tuple[PngInfo, bytearray, list[bytes]]:
-    """Validates the whole file and returns (info, unfiltered scanline data, raw chunk list)."""
+def _decode_pixels(data: bytes, unfilter: bool = True) -> tuple[PngInfo, bytearray | None, list[bytes]]:
+    """Validates the whole file. With unfilter=True returns the unfiltered scanline data; with unfilter=False it
+    skips the per-pixel work (structure, size and filter-type checks still run) and returns None for pixels."""
     chunks = _chunks(data)
     if not chunks or chunks[0][0] != b"IHDR" or chunks[-1][0] != b"IEND":
         raise PngError("IHDR must be first and IEND last")
@@ -125,6 +126,11 @@ def _decode_pixels(data: bytes) -> tuple[PngInfo, bytearray, list[bytes]]:
         raise PngError("image data has trailing or incomplete content")
     if len(raw) != expected:
         raise PngError(f"decoded size {len(raw)} does not match header ({expected})")
+    if not unfilter:
+        for y in range(info.height):
+            if raw[y * (row + 1)] > 4:
+                raise PngError(f"invalid filter type {raw[y * (row + 1)]}")
+        return info, None, [p for _, p in chunks]
     bpp = _bytes_per_pixel(info)
     out = bytearray(info.height * row)
     prev = bytearray(row)
@@ -162,7 +168,7 @@ def _unfilter(ftype: int, line: bytearray, prev: bytearray, bpp: int) -> None:
 
 def validate(data: bytes) -> PngInfo:
     """Full validation. Raises PngError on any problem. Returns the image header."""
-    info, _pixels, _chunks_seen = _decode_pixels(data)
+    info, _pixels, _chunks_seen = _decode_pixels(data, unfilter=False)
     return info
 
 
