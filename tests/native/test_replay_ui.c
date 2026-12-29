@@ -1,0 +1,115 @@
+/* Native tests for the Replay recording core (ADR-020). Built and run by tests/unit/test_native_replay.py.
+ * argv: <python3> <replay_capture.py> <valid.png> <non-png file> */
+#include "../../native/aurora_replay_ui.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failures = 0;
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); failures++; } } while (0)
+
+static const uint32_t KEY_F6 = 0xffc3, KEY_F10 = 0xffc7;
+static const uint32_t MOD_SHIFT = 1u << 0, MOD_SUPER = 1u << 26, MOD_LOCK = 1u << 1;
+static const uint32_t RELEVANT = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 26);
+
+static int file_exists(const char *p) { struct stat st; return lstat(p, &st) == 0; }
+static mode_t mode_of(const char *p) { struct stat st; return lstat(p, &st) == 0 ? (st.st_mode & 0777) : 0; }
+
+static void load_png(const char *path, uint8_t **buf, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { *buf = NULL; *len = 0; return; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    *buf = malloc((size_t)n);
+    *len = fread(*buf, 1, (size_t)n, f);
+    fclose(f);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 5) { fprintf(stderr, "usage: test_replay_ui <python> <capture.py> <valid.png> <junk>\n"); return 2; }
+    char root[] = "/tmp/aurora-rui-test-XXXXXX";
+    if (!mkdtemp(root)) return 2;
+    chmod(root, 0700);
+
+    AuroraReplayConfig cfg = {
+        .enabled = 1, .debug_keyval = KEY_F6, .debug_mods = MOD_SHIFT | MOD_SUPER,
+        .shot_keyval = KEY_F10, .shot_mods = 0, .relevant_mods = RELEVANT,
+        .session_root = root, .helper_python = argv[1], .helper_script = argv[2], .regions_json = "[]",
+    };
+
+    /* 1. Shortcut matching: exact modifiers, Caps Lock ignored, disabled config inert. */
+    int32_t act = -1;
+    aurora_replay_match(&cfg, KEY_F6, MOD_SHIFT | MOD_SUPER, &act);
+    CHECK(act == AURORA_REPLAY_ACTION_TOGGLE, "debug shortcut toggles");
+    aurora_replay_match(&cfg, KEY_F6, MOD_SHIFT | MOD_SUPER | MOD_LOCK, &act);
+    CHECK(act == AURORA_REPLAY_ACTION_TOGGLE, "Caps Lock does not defeat the shortcut");
+    aurora_replay_match(&cfg, KEY_F6, MOD_SHIFT, &act);
+    CHECK(act == AURORA_REPLAY_ACTION_NONE, "partial modifiers do not match");
+    aurora_replay_match(&cfg, KEY_F10, 0, &act);
+    CHECK(act == AURORA_REPLAY_ACTION_SHOT, "bare F10 is the screenshot key");
+    AuroraReplayConfig off = cfg; off.enabled = 0;
+    aurora_replay_match(&off, KEY_F6, MOD_SHIFT | MOD_SUPER, &act);
+    CHECK(act == AURORA_REPLAY_ACTION_NONE, "disabled Replay never matches");
+
+    /* 2. Unsafe roots are refused: group/other-readable directories are not used. */
+    char open_root[] = "/tmp/aurora-rui-open-XXXXXX";
+    mkdtemp(open_root);
+    chmod(open_root, 0755);
+    AuroraReplayConfig bad = cfg; bad.session_root = open_root;
+    AuroraReplaySession s = {0};
+    CHECK(aurora_replay_session_open(&bad, &s) == AURORA_REPLAY_ERR_REFUSED, "world-readable root refused");
+    rmdir(open_root);
+
+    /* 3. Session: 0700 directory, 0600 event log, delete removes everything. */
+    CHECK(aurora_replay_session_open(&cfg, &s) == AURORA_REPLAY_OK, "session opens");
+    CHECK(s.recording == 1, "recording flag set");
+    CHECK(mode_of(s.dir) == 0700, "session directory is 0700");
+    char events[700]; snprintf(events, sizeof(events), "%s/events.jsonl", s.dir);
+    CHECK(mode_of(events) == 0600, "events log is 0600");
+
+    /* 4. Events: valid lines, invalid vocabulary rejected, detail sanitised, bounded. */
+    CHECK(aurora_replay_event(&s, "lifecycle", "COMPLETED", "page \"ready\"\n\\ok") == AURORA_REPLAY_OK, "event accepted");
+    CHECK(aurora_replay_event(&s, "Bad Kind", "COMPLETED", "x") == AURORA_REPLAY_ERR_INVALID_ARG, "bad kind refused");
+    CHECK(aurora_replay_event(&s, "ipc", "MAYBE", "x") == AURORA_REPLAY_ERR_INVALID_ARG, "bad status refused");
+    for (uint32_t i = 0; i < AURORA_REPLAY_MAX_EVENTS; i++) {
+        aurora_replay_event(&s, "lifecycle", "COMPLETED", "fill");
+    }
+    CHECK(s.dropped_events > 0, "events beyond the limit are dropped and counted");
+
+    /* 5. Screenshots: junk is refused and nothing is stored; a real PNG is sanitised and stored 0600. */
+    uint8_t *junk; size_t junk_len; load_png(argv[4], &junk, &junk_len);
+    CHECK(junk != NULL, "junk fixture readable");
+    CHECK(aurora_replay_store_shot(&cfg, &s, junk, junk_len) == AURORA_REPLAY_ERR_REFUSED, "non-PNG refused by sanitiser");
+    char shot1[700]; snprintf(shot1, sizeof(shot1), "%s/shot-001.png", s.dir);
+    CHECK(!file_exists(shot1), "refused image leaves no file");
+    CHECK(s.refused_shots == 1, "refusal counted");
+    free(junk);
+
+    uint8_t *png; size_t png_len; load_png(argv[3], &png, &png_len);
+    CHECK(png != NULL && png_len > 0, "PNG fixture readable");
+    CHECK(aurora_replay_store_shot(&cfg, &s, png, png_len) == AURORA_REPLAY_OK, "valid PNG stored");
+    CHECK(file_exists(shot1), "shot-001.png exists");
+    CHECK(mode_of(shot1) == 0600, "stored screenshot is 0600");
+    CHECK(s.shots == 1, "shot counted");
+    free(png);
+
+    /* 6. Stop then delete: directory and files are gone. */
+    aurora_replay_session_stop(&s);
+    CHECK(s.recording == 0, "stop clears recording flag");
+    CHECK(aurora_replay_session_delete(&s) == AURORA_REPLAY_OK, "delete succeeds");
+    CHECK(!file_exists(shot1), "screenshot removed on delete");
+    CHECK(s.dir[0] == '\0', "session cleared after delete");
+
+    rmdir(root);
+    if (failures) {
+        fprintf(stderr, "%d native replay UI check(s) failed\n", failures);
+        return 1;
+    }
+    printf("ALL NATIVE REPLAY UI CHECKS PASSED\n");
+    return 0;
+}

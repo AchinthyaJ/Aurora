@@ -1,0 +1,66 @@
+/* Aurora Replay Phase 3 native recording core (ADR-020). GTK-free: window integration lives in
+ * aurora_fusion.c. Screenshot bytes never reach disk unless the Python sanitiser accepted them. */
+#ifndef AURORA_REPLAY_UI_H
+#define AURORA_REPLAY_UI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define AURORA_REPLAY_OK                0
+#define AURORA_REPLAY_ERR_INVALID_ARG  -4001
+#define AURORA_REPLAY_ERR_IO           -4002
+#define AURORA_REPLAY_ERR_REFUSED      -4003
+#define AURORA_REPLAY_ERR_LIMIT        -4004
+
+#define AURORA_REPLAY_ACTION_NONE    0
+#define AURORA_REPLAY_ACTION_TOGGLE  1
+#define AURORA_REPLAY_ACTION_SHOT    2
+
+#define AURORA_REPLAY_MAX_SHOTS        10u
+#define AURORA_REPLAY_MAX_EVENTS     1000u
+#define AURORA_REPLAY_MAX_PNG_BYTES  (4u * 1024u * 1024u)
+#define AURORA_REPLAY_MAX_HELPER_OUT (4u * 1024u * 1024u + 1u)
+
+typedef struct {
+    int32_t enabled;            /* 0 = Replay compiled in but inactive; 0 everywhere = fully disabled */
+    uint32_t debug_keyval;      /* GDK keyval for the recording toggle */
+    uint32_t debug_mods;        /* GDK modifier mask required with it */
+    uint32_t shot_keyval;       /* GDK keyval for a screenshot while recording */
+    uint32_t shot_mods;
+    uint32_t relevant_mods;     /* modifier bits that count (Shift, Control, Alt, Super); others are ignored */
+    const char *session_root;   /* absolute directory; sessions are created 0700 inside it */
+    const char *helper_python;  /* absolute path of the interpreter */
+    const char *helper_script;  /* absolute path of replay_capture.py */
+    const char *regions_json;   /* validated JSON list of sensitive rectangles, "[]" if none */
+} AuroraReplayConfig;
+
+typedef struct {
+    int recording;              /* 1 while recording */
+    double started_ms;          /* monotonic start time, for event timestamps */
+    char dir[512];              /* private session directory (empty when idle) */
+    uint32_t events;
+    uint32_t shots;
+    uint32_t dropped_events;
+    uint32_t refused_shots;
+} AuroraReplaySession;
+
+/* Classifies a key press. Only the focused application window reports key presses, so no global hook exists. */
+int32_t aurora_replay_match(const AuroraReplayConfig *cfg, uint32_t keyval, uint32_t state, int32_t *action);
+
+/* Starts a session: creates a 0700 directory under session_root and an empty 0600 events log. */
+int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySession *s);
+
+/* Appends one event as a JSON line. kind/status are restricted to fixed vocabularies; detail is sanitised. */
+int32_t aurora_replay_event(AuroraReplaySession *s, const char *kind, const char *status, const char *detail);
+
+/* Sends PNG bytes through the Python sanitiser; stores its output as shot-NNN.png (0600) only on success. */
+int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySession *s,
+                                 const uint8_t *png, size_t len);
+
+/* Stops recording and keeps the directory for review (finalisation happens in Python). */
+void aurora_replay_session_stop(AuroraReplaySession *s);
+
+/* Removes the session directory and everything in it (cancel or delete). */
+int32_t aurora_replay_session_delete(AuroraReplaySession *s);
+
+#endif /* AURORA_REPLAY_UI_H */

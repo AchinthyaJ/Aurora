@@ -28,7 +28,7 @@ NATIVE_SRCS := native/aurora_sys.c native/aurora_http.c native/aurora_shield.c
 NATIVE_OBJS := $(BUILD_DIR)/aurora_sys.o $(BUILD_DIR)/aurora_http.o $(BUILD_DIR)/aurora_shield.o
 NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_http.o $(SAN_DIR)/aurora_shield.o
 
-.PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport examples test-integration test bench ci clean
+.PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-native-replay examples test-integration test bench ci clean
 
 all: check-deps build-native examples
 
@@ -80,6 +80,9 @@ test-unit-o3: build-native
 	$(PYTHON) src/cli/aurora.py build-file tests/unit/test_aurora_core.artha --opt=o3 --verify-ir -o build/unit/test_aurora_core_o3
 	build/unit/test_aurora_core_o3
 
+test-native-replay:
+	$(PYTHON) tests/unit/test_native_replay.py
+
 test-bugreport:
 	$(PYTHON) tests/unit/test_bugreport.py
 
@@ -103,7 +106,7 @@ examples: check-deps
 test-integration: examples
 	$(PYTHON) tests/integration/run_integration.py --profile=$(PROFILE)
 
-test: check-deps test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-integration
+test: check-deps test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-native-replay test-integration
 
 bench:
 	$(MAKE) PROFILE=release examples
