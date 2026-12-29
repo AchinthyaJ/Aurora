@@ -1,5 +1,7 @@
 # Project Aurora
 
+**Windows x64 desktop** (`PARTIAL`) — Run the WebView2 showcase with `python src/cli/aurora.py dev examples/fugo-desktop --desktop`. See [Windows setup and limitations](docs/WINDOWS.md).
+
 **Status:** Milestone 1A–1F foundation **implemented and verified** (`ADR-001`–`ADR-012` ratified 2026-12-27; **`ADR-013`–`ADR-017` ratified 2026-12-28**). All five flagship features (**AOT**, **Contracts**, **Shield**, **Live**, **Fusion**) are compiled, integrated end-to-end in [examples/showcase](examples/showcase/), and verified under `arthac 0.2.0` (`e3297665ec7951b42582a6f85c7161fbb7311246`), ASan/UBSan, and live web + Linux Wayland WebKit2GTK execution.
 
 Aurora is an independent, open-source web and desktop application framework for the [Artha](../torsu) programming language. Its mission is to make building complete, production-quality applications as approachable as writing a small Python program, while keeping native performance, static typing, memory safety, predictable resource ownership, and full control over standard web technologies.
@@ -34,7 +36,7 @@ All three models share the same HTTP server, routing, asset pipeline, security d
 | **Aurora Contracts** | Authoritative public DTOs, template/route validation with suggestions, JSON Schema, OpenAPI 3.1, TypeScript client, Artha validator codegen | [docs/CONTRACTS.md](docs/CONTRACTS.md) | `PARTIAL` (`ADR-014` `PROPOSED`) |
 | **Aurora Shield** | `[permissions]`/`[limits]` manifest, runtime HTTP limits, Linux Landlock/seccomp/`rlimit`/env scrub adapter, honest `aurora audit` | [docs/SHIELD.md](docs/SHIELD.md) | `PARTIAL` (`ADR-015` `PROPOSED`) |
 | **Aurora Live** | Action-ID `match(...)` stateful interactions, explicit state ownership, CSRF/seq-guarded minimal JS runtime (< 4 KiB) | [docs/LIVE.md](docs/LIVE.md) | `PARTIAL` (`ADR-016` `PROPOSED`) |
-| **Aurora Fusion** | Shared web (`--web`) and Linux WebKit2GTK 4.1 desktop (`--desktop`) deployment with typed capability IPC | [docs/FUSION.md](docs/FUSION.md) | `PROPOSED` (`ADR-017` `UNRESOLVED`) |
+| **Aurora Fusion** | Web and desktop deployment with Linux WebKitGTK and Windows WebView2 | [docs/FUSION.md](docs/FUSION.md) | `PARTIAL` |
 
 ## Documentation Index
 
