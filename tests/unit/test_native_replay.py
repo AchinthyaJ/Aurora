@@ -49,7 +49,7 @@ def main() -> int:
             env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1")
             run = subprocess.run(
                 [str(exe), sys.executable, str(REPO / "src" / "cli" / "replay_capture.py"),
-                 str(work / "valid.png"), str(work / "junk.bin")],
+                 str(work / "valid.png"), str(work / "junk.bin"), str(REPO / "src" / "cli" / "replay_export.py")],
                 capture_output=True, text=True, env=env, timeout=120)
             if run.returncode != 0:
                 print(f"[FAIL] native tests ({label}):\n{run.stdout}{run.stderr}")

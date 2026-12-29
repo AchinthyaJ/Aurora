@@ -214,8 +214,8 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Native shortcuts in Fusion (window key handler, not global) | `PARTIAL` | Default `Shift+Super+F6` toggles recording and `F10` captures while the Fusion window has focus. Verified live under Hyprland (Wayland). Not done: runtime remapping (the config key is validated but the shortcut is fixed at build time from `aurora.toml`), non-US keyboard layouts. |
 | Native window screenshot (WebKit snapshot) | `PARTIAL` | `webkit_web_view_get_snapshot` of the visible page, sanitised and stored `0600`. Verified live: a real capture was masked and stored. Refused images leave no file. Not done: benchmarks of capture cost. |
 | Recording indicator (in-window label) | `PARTIAL` | Overlay label showing elapsed time, events, screenshots. Verified by screenshot. Excluded from captures (the page snapshot does not include the overlay). The report review and export dialog is `DEFERRED`. |
-| Live recording to review hand-off | `PARTIAL` | Stopping recording writes a completed event and keeps the directory for review. Window close during recording is recorded as `INTERRUPTED`. Not done: the Python finalise/export step is not yet called from the host. |
-| Report review dialog and export from the host | `DEFERRED` | |
+| Live recording to review hand-off | `PARTIAL` | Stopping recording (toggle or window close) packages the session as `<session>/report.aurbug` through `src/cli/replay_export.py`. The helper re-validates every event line and screenshot, so the session directory is treated as untrusted. The export is 0600 and nothing is uploaded. Tested in `test_bugreport.py` (hostile-input cases) and `test_native_replay.py`. Not yet run live from the window. |
+| Report review dialog (GUI) | `DEFERRED` | The export exists; a dialog to preview, describe and choose screenshots is not built. Screenshots are included only on explicit review (ADR-020). |
 | Crash and startup recovery | `DEFERRED` | |
 | Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
 | `reproduce.artha` harness generation | `DEFERRED` | |

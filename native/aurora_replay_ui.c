@@ -256,6 +256,64 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
     return AURORA_REPLAY_OK;
 }
 
+/* Runs the export helper with no input and reads back its one-line output. The helper must print a path inside
+ * the session directory. Output is bounded, and the child's stderr goes to the host log. */
+int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap) {
+    if (!cfg || !s || s->dir[0] == '\0' || !out || cap < 2 || !cfg->export_script) return AURORA_REPLAY_ERR_INVALID_ARG;
+    if (s->recording) return AURORA_REPLAY_ERR_INVALID_ARG;   /* export only after stop */
+    char dropped[16], refused[16];
+    snprintf(dropped, sizeof(dropped), "%u", s->dropped_events);
+    snprintf(refused, sizeof(refused), "%u", s->refused_shots);
+
+    int out_p[2];
+    if (pipe(out_p) != 0) return AURORA_REPLAY_ERR_IO;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_p[0]);
+        close(out_p[1]);
+        return AURORA_REPLAY_ERR_IO;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(out_p[0]);
+        close(out_p[1]);
+        execl(cfg->helper_python, cfg->helper_python, "-I", cfg->export_script,
+              "export", "--session", s->dir, "--dropped", dropped, "--refused", refused, (char *)NULL);
+        _exit(127);
+    }
+    close(out_p[1]);
+    size_t got = 0;
+    for (;;) {
+        if (got + 1 >= cap) {
+            close(out_p[0]);
+            (void)waitpid(pid, NULL, 0);
+            return AURORA_REPLAY_ERR_LIMIT;
+        }
+        ssize_t r = read(out_p[0], out + got, cap - got - 1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(out_p[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    out[got] = '\0';
+    while (got > 0 && (out[got - 1] == '\n' || out[got - 1] == '\r')) out[--got] = '\0';
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || got == 0) return AURORA_REPLAY_ERR_REFUSED;
+    /* The export must be inside this session directory, under its own name. */
+    size_t dlen = strlen(s->dir);
+    if (strncmp(out, s->dir, dlen) != 0 || out[dlen] != '/' || strcmp(out + dlen + 1, "report.aurbug") != 0) {
+        return AURORA_REPLAY_ERR_REFUSED;
+    }
+    return AURORA_REPLAY_OK;
+}
+
 void aurora_replay_session_stop(AuroraReplaySession *s) {
     if (s) s->recording = 0;
 }

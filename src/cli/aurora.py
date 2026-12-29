@@ -693,6 +693,7 @@ def write_generated_header(project: Path, out_dir: Path, assets_rel: str) -> Pat
         "    .session_root = NULL,\n"
         f"    .helper_python = \"{python}\",\n"
         f"    .helper_script = \"{helper_script}\",\n"
+        f"    .export_script = \"{REPO_ROOT / 'src' / 'cli' / 'replay_export.py'}\",\n"
         f"    .regions_json = \"{regions_c}\",\n"
         "};\n#endif\n",
         encoding="utf-8")

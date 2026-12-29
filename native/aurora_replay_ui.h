@@ -31,6 +31,7 @@ typedef struct {
     const char *session_root;   /* absolute directory; sessions are created 0700 inside it */
     const char *helper_python;  /* absolute path of the interpreter */
     const char *helper_script;  /* absolute path of replay_capture.py */
+    const char *export_script;  /* absolute path of replay_export.py */
     const char *regions_json;   /* validated JSON list of sensitive rectangles, "[]" if none */
 } AuroraReplayConfig;
 
@@ -59,6 +60,10 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
 
 /* Stops recording and keeps the directory for review (finalisation happens in Python). */
 void aurora_replay_session_stop(AuroraReplaySession *s);
+
+/* Packages the stopped session into <session>/report.aurbug through replay_export.py. Writes the path to out
+ * (cap bytes). Returns AURORA_REPLAY_OK only when the helper accepted the session. */
+int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap);
 
 /* Removes the session directory and everything in it (cancel or delete). */
 int32_t aurora_replay_session_delete(AuroraReplaySession *s);

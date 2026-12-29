@@ -642,6 +642,75 @@ def test_helper_refuses_oversized_input() -> None:
     assert rc == 2 and out == b"" and "size limit" in err
 
 
+# --- Export helper: finalises a native session into AURBUG1 (session dir is untrusted) -----------
+
+def _session(tmp: Path, events: list[str], shots: dict[str, bytes]) -> Path:
+    import json as _json
+    sess = tmp / "aurora-rec-test"
+    sess.mkdir(mode=0o700)
+    (sess / "events.jsonl").write_text("".join(e + "\n" for e in events), encoding="utf-8")
+    (sess / "events.jsonl").chmod(0o600)
+    for name, data in shots.items():
+        (sess / name).write_bytes(data)
+        (sess / name).chmod(0o600)
+    return sess
+
+
+def _export_rc(sess: Path) -> tuple[int, str]:
+    import subprocess
+    r = subprocess.run([sys.executable, "-I", str(CLI_DIR / "replay_export.py"), "export", "--session", str(sess),
+                        "--dropped", "0", "--refused", "0"], capture_output=True, text=True, timeout=60)
+    return r.returncode, r.stderr
+
+
+GOOD_EV = '{"id":"ev-000001","t_s":0.5,"kind":"recording","status":"STARTED","detail":"user started recording","confirmed":true}'
+
+
+def test_export_packages_valid_session_with_private_permissions() -> None:
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {"shot-001.png": _png(16, 12)})
+        rc, err = _export_rc(sess)
+        assert rc == 0, err
+        out = sess / "report.aurbug"
+        assert out.stat().st_mode & 0o777 == 0o600
+        import bugreport as _bugreport
+        entries = _bugreport.decode(out.read_bytes())
+        assert "screenshots/shot-001.png" in entries and "events.json" in entries
+
+
+def test_export_refuses_hostile_session_contents() -> None:
+    import tempfile
+    bad_cases = {
+        "event with quote in detail": ['{"id":"ev-000001","t_s":0.1,"kind":"x","status":"STARTED","detail":"a\\"b","confirmed":true}'],
+        "unknown status": ['{"id":"ev-000001","t_s":0.1,"kind":"x","status":"MAYBE","detail":"ok","confirmed":true}'],
+        "unknown field": ['{"id":"ev-000001","t_s":0.1,"kind":"x","status":"STARTED","detail":"ok","confirmed":true,"extra":1}'],
+        "unconfirmed event": ['{"id":"ev-000001","t_s":0.1,"kind":"x","status":"STARTED","detail":"ok","confirmed":false}'],
+        "bad kind": ['{"id":"ev-000001","t_s":0.1,"kind":"Bad Kind","status":"STARTED","detail":"ok","confirmed":true}'],
+    }
+    for label, events in bad_cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = _session(Path(tmp), events, {})
+            rc, err = _export_rc(sess)
+            assert rc == 2 and "refused" in err, (label, rc, err)
+            assert not (sess / "report.aurbug").exists(), label
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {"shot-001.png": b"not a png"})
+        rc, err = _export_rc(sess)
+        assert rc == 2 and "validation" in err, (rc, err)
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {})
+        (sess / "shot-002.png.tmp").write_bytes(_png(4, 4))
+        rc, err = _export_rc(sess)
+        assert rc == 2 and "unexpected screenshot" in err, (rc, err)
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {})
+        (sess / "events.jsonl").unlink()
+        (sess / "events.jsonl").symlink_to(Path(tmp) / "elsewhere")
+        rc, err = _export_rc(sess)
+        assert rc == 2, (rc, err)
+
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

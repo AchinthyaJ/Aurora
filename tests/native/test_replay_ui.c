@@ -31,7 +31,7 @@ static void load_png(const char *path, uint8_t **buf, size_t *len) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) { fprintf(stderr, "usage: test_replay_ui <python> <capture.py> <valid.png> <junk>\n"); return 2; }
+    if (argc != 6) { fprintf(stderr, "usage: test_replay_ui <python> <capture.py> <valid.png> <junk> <export.py>\n"); return 2; }
     char root[] = "/tmp/aurora-rui-test-XXXXXX";
     if (!mkdtemp(root)) return 2;
     chmod(root, 0700);
@@ -39,7 +39,8 @@ int main(int argc, char **argv) {
     AuroraReplayConfig cfg = {
         .enabled = 1, .debug_keyval = KEY_F6, .debug_mods = MOD_SHIFT | MOD_SUPER,
         .shot_keyval = KEY_F10, .shot_mods = 0, .relevant_mods = RELEVANT,
-        .session_root = root, .helper_python = argv[1], .helper_script = argv[2], .regions_json = "[]",
+        .session_root = root, .helper_python = argv[1], .helper_script = argv[2], .export_script = argv[5],
+        .regions_json = "[]",
     };
 
     /* 1. Shortcut matching: exact modifiers, Caps Lock ignored, disabled config inert. */
@@ -98,9 +99,18 @@ int main(int argc, char **argv) {
     CHECK(s.shots == 1, "shot counted");
     free(png);
 
-    /* 6. Stop then delete: directory and files are gone. */
+    /* 6. Export: refused while recording, packaged after stop with 0600 permissions and the AURBUG1 magic. */
+    char exported[700];
+    CHECK(aurora_replay_export(&cfg, &s, exported, sizeof(exported)) == AURORA_REPLAY_ERR_INVALID_ARG,
+          "export refused while still recording");
     aurora_replay_session_stop(&s);
     CHECK(s.recording == 0, "stop clears recording flag");
+    CHECK(aurora_replay_export(&cfg, &s, exported, sizeof(exported)) == AURORA_REPLAY_OK, "export succeeds after stop");
+    CHECK(mode_of(exported) == 0600, "export is 0600");
+    FILE *ef = fopen(exported, "rb");
+    char magic[8] = {0};
+    if (ef) { CHECK(fread(magic, 1, 8, ef) == 8, "export readable"); fclose(ef); }
+    CHECK(memcmp(magic, "AURBUG1\n", 8) == 0, "export carries the AURBUG1 magic");
     CHECK(aurora_replay_session_delete(&s) == AURORA_REPLAY_OK, "delete succeeds");
     CHECK(!file_exists(shot1), "screenshot removed on delete");
     CHECK(s.dir[0] == '\0', "session cleared after delete");

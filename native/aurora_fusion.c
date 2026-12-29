@@ -481,7 +481,14 @@ static void replay_stop(FusionRuntime *rt, const char *reason) {
         g_source_remove(rt->replay_tick_id);
         rt->replay_tick_id = 0;
     }
-    fprintf(stderr, "[aurora:replay] recording stopped; review pending in %s\n", rt->replay.dir);
+    /* Package the stopped session as an AURBUG1 export (ADR-020). Nothing is uploaded; the file stays in the
+     * owner-only session directory until the user reviews it. */
+    char export_path[700];
+    if (aurora_replay_export(rt->replay_cfg, &rt->replay, export_path, sizeof(export_path)) == AURORA_REPLAY_OK) {
+        fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", export_path);
+    } else {
+        fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
+    }
 }
 
 static cairo_status_t replay_png_writer(void *closure, const unsigned char *data, unsigned int length) {
