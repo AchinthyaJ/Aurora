@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -35,7 +36,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 FORMAT = "aurora.replay"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)   # v1 bundles (Phase 1) remain readable
+MAX_ENV_BYTES = 256 * 1024
 MAGIC = b"AURREPL1"
 SHA_LEN = 32
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024          # hard reader cap
@@ -389,8 +392,11 @@ def _body_schema(v: Any, where: str) -> None:
 
 
 def validate_payload(p: Any) -> None:
-    _expect_keys(p, "payload", {"format", "version", "build", "recorder", "clock", "random", "config", "redaction", "records"})
-    if p["format"] != FORMAT or p["version"] != FORMAT_VERSION:
+    _expect_keys(p, "payload", {"format", "version", "build", "recorder", "clock", "random", "config", "redaction", "records"},
+                 {"environment"})
+    if "environment" in p:
+        validate_environment(p["environment"])
+    if p["format"] != FORMAT or p["version"] not in SUPPORTED_VERSIONS:
         raise ReplayError("unsupported bundle format or version")
     build = _expect_keys(p["build"], "build", {"name", "fingerprint", "aurora_version"})
     _str(build["name"], "build.name", 64)
@@ -451,6 +457,19 @@ def validate_payload(p: Any) -> None:
         _body_schema(resp["body"], "record.response.body")
         if not isinstance(r["complete"], bool):
             raise ReplayError("record.complete must be boolean")
+
+
+def validate_environment(env: Any) -> None:
+    """Environment snapshots are data: bounded, and free of forbidden keys or private paths."""
+    import envsnap
+
+    if not isinstance(env, dict) or set(env) - {"schema", "application", "dependencies", "hardware"}:
+        raise ReplayError("environment: unexpected structure")
+    if len(canonical_json(env)) > MAX_ENV_BYTES:
+        raise ReplayError("environment: snapshot exceeds size limit")
+    bad = envsnap.privacy_violations(env)
+    if bad:
+        raise ReplayError(f"environment: forbidden field or private path at {bad[0]}")
 
 
 def build_fingerprint(project_dir: Path) -> str:
@@ -514,8 +533,9 @@ class Ring:
 
 
 def make_payload(*, name: str, fingerprint: str, aurora_version: str, ring: Ring, policy: Policy,
-                 rep: RedactionReport, profile: str, records: list[dict[str, Any]], record_origin: str) -> dict[str, Any]:
-    return {
+                 rep: RedactionReport, profile: str, records: list[dict[str, Any]], record_origin: str,
+                 environment: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = {
         "format": FORMAT,
         "version": FORMAT_VERSION,
         "build": {"name": name, "fingerprint": fingerprint, "aurora_version": aurora_version},
@@ -541,6 +561,10 @@ def make_payload(*, name: str, fingerprint: str, aurora_version: str, ring: Ring
         },
         "records": records,
     }
+    if environment is not None:
+        validate_environment(environment)  # refuse to write a snapshot that the reader would reject
+        payload["environment"] = environment
+    return payload
 
 
 def write_bundle_atomic(path: Path, data: bytes) -> None:
@@ -664,10 +688,15 @@ class RecordingProxy(http.server.ThreadingHTTPServer):
 
 def record_session(*, listen: str, upstream: str, out: Path | None, project_dir: Path, policy: Policy,
                    name: str, profile: str, ring: Ring, recording: bool, aurora_version: str,
-                   stop_event: threading.Event | None = None, ready: Callable[[int], None] | None = None) -> int:
+                   stop_event: threading.Event | None = None, ready: Callable[[int], None] | None = None,
+                   app_bin: Path | None = None) -> int:
+    import envsnap
+
     proxy = RecordingProxy(_parse_hostport(listen, "--listen", allow_ephemeral=True), _parse_hostport(upstream, "--upstream"),
                            ring=ring, policy=policy, recording=recording)
     fingerprint = build_fingerprint(project_dir)
+    environment = envsnap.snapshot(project=project_dir, app_bin=app_bin, profile=profile, aurora_version=aurora_version,
+                                   fingerprint=fingerprint, name=name, version=None) if recording else None
     if ready:
         ready(proxy.server_address[1])
     t = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
@@ -689,7 +718,7 @@ def record_session(*, listen: str, upstream: str, out: Path | None, project_dir:
         payload = make_payload(
             name=name, fingerprint=fingerprint, aurora_version=aurora_version, ring=ring,
             policy=policy, rep=proxy.report, profile=profile, records=ring.snapshot(),
-            record_origin="recorder_start",
+            record_origin="recorder_start", environment=environment,
         )
         write_bundle_atomic(out, encode_bundle(payload))
     return len(ring.snapshot())
@@ -769,8 +798,11 @@ def _scrubbed_env(storage: Path, app_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _inner_replay(bundle_path: Path, app_bin: Path, app_cwd: Path, storage: Path, pub_dir: Path, profile: str) -> dict[str, Any]:
-    """Runs inside the network namespace. Prints nothing but the final JSON report."""
+def _inner_replay(bundle_path: Path, app_bin: Path, app_cwd: Path, storage: Path, pub_dir: Path, profile: str,
+                  limits: dict[str, Any]) -> dict[str, Any]:
+    """Runs inside the network namespace. Returns records, a timeline and the limits it observed."""
+    import supervisor as sv
+
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     probe.settimeout(2.0)
@@ -782,27 +814,54 @@ def _inner_replay(bundle_path: Path, app_bin: Path, app_cwd: Path, storage: Path
     finally:
         probe.close()
 
+    observed = _observed_limits()
+    enforced = _limits_enforced(limits, observed)
+    if not enforced:
+        raise ReplayError(f"requested limits not enforced: requested {limits}, observed {observed}")
+
     payload, _ = load_bundle(bundle_path)
+    tl = sv.Timeline()
     env = _scrubbed_env(storage, {
         "AURORA_HOST": APP_HOST, "AURORA_PORT": str(APP_PORT),
         "AURORA_PUBLIC_DIR": str(pub_dir),
         "AURORA_DEV_MODE": "1" if profile == "dev" else "0",
     })
     app = subprocess.Popen([str(app_bin)], cwd=str(app_cwd), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    tl.event("application_launch", sv.STARTED, "replay runner started the application")
     notes: list[str] = []
+    results: list[dict[str, Any]] = []
     try:
         deadline = time.monotonic() + READY_TIMEOUT
         while True:
             if app.poll() is not None:
-                raise ReplayError("application exited before becoming ready")
+                code = app.returncode
+                st, detail = sv._describe_exit(code)
+                tl.event("application_process", st, f"exited before ready: {detail}")
+                raise ReplayError("application exited before becoming ready (" + detail + ")")
             try:
                 with socket.create_connection((APP_HOST, APP_PORT), timeout=0.5):
                     break
             except OSError:
                 if time.monotonic() > deadline:
+                    tl.event("runtime_ready", sv.TIMED_OUT, "application did not become ready")
                     raise ReplayError("application did not become ready")
                 time.sleep(0.05)
-        results = [_replay_one(r) for r in payload["records"]]
+        tl.event("runtime_ready", sv.COMPLETED, f"accepting connections on {APP_HOST}:{APP_PORT}")
+        for r in payload["records"]:
+            tl.event("request_replay", sv.STARTED, f"seq {r['seq']} {r['method']} {r['path']}")
+            res = _replay_one(r)
+            results.append(res)
+            st = sv.FAILED if "error" in res["observed"] else sv.COMPLETED
+            tl.event("request_replay", st, f"seq {r['seq']} -> {res['result']}", confirmed=True)
+            s = sv.sample_tree(app.pid)
+            if s is not None:
+                s["t_s"] = tl.now()
+                tl.sample(s)
+        if app.poll() is None:
+            tl.event("application_shutdown", sv.COMPLETED, "replay finished; runner stopped the application", confirmed=True)
+        else:
+            st, detail = sv._describe_exit(app.returncode)
+            tl.event("application_process", st, f"exited during replay: {detail}", confirmed=True)
     finally:
         app.terminate()
         try:
@@ -814,7 +873,48 @@ def _inner_replay(bundle_path: Path, app_bin: Path, app_cwd: Path, storage: Path
     evicted = payload["recorder"]["evicted"] + payload["recorder"]["dropped_oversize"]
     if evicted:
         notes.append(f"bundle is partial: {evicted} earlier exchange(s) were not recorded")
-    return {"records": results, "notes": notes}
+    return {"records": results, "notes": notes, "timeline": tl.to_json(), "limits": {"requested": limits, "observed": observed, "enforced": True}}
+
+
+def _observed_limits() -> dict[str, Any]:
+    soft, _hard = resource.getrlimit(resource.RLIMIT_AS)
+    return {"address_space_bytes": None if soft == resource.RLIM_INFINITY else soft,
+            "affinity_cpus": len(os.sched_getaffinity(0))}
+
+
+def _limits_enforced(requested: dict[str, Any], observed: dict[str, Any]) -> bool:
+    if requested.get("address_space_bytes") is not None and observed["address_space_bytes"] != requested["address_space_bytes"]:
+        return False
+    if requested.get("affinity_cpus") is not None and observed["affinity_cpus"] != requested["affinity_cpus"]:
+        return False
+    return True
+
+
+def parse_size(text: str) -> int:
+    """'512MiB', '1GiB', '256MB', '1048576' -> bytes. Bounded to [64 MiB, 64 GiB]."""
+    m = re.fullmatch(r"(\d+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?", text.strip())
+    if not m:
+        raise ReplayError(f"invalid size '{text}'")
+    mult = {None: 1, "B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30,
+            "KB": 10**3, "MB": 10**6, "GB": 10**9}[m.group(2)]
+    val = int(m.group(1)) * mult
+    if not (64 << 20) <= val <= (64 << 30):
+        raise ReplayError("memory limit must be between 64 MiB and 64 GiB")
+    return val
+
+
+def _constraint_preexec(memory_bytes: int | None, cpus: int | None) -> Callable[[], None] | None:
+    if memory_bytes is None and cpus is None:
+        return None
+
+    def apply() -> None:
+        if memory_bytes is not None:
+            resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
+        if cpus is not None:
+            avail = sorted(os.sched_getaffinity(0))
+            os.sched_setaffinity(0, set(avail[:cpus]))
+
+    return apply
 
 
 def _replay_one(r: dict[str, Any]) -> dict[str, Any]:
@@ -871,25 +971,43 @@ def aggregate(records: list[dict[str, Any]], partial: bool) -> str:
 
 
 def run_replay(*, bundle_path: Path, project_dir: Path, profile: str,
-               build: Callable[[Path, str], tuple[Path, Path]], allow_build_drift: bool = False) -> dict[str, Any]:
+               build: Callable[[Path, str], tuple[Path, Path]], allow_build_drift: bool = False,
+               memory_limit: int | None = None, cpu_limit: int | None = None,
+               max_duration_s: float = 600.0, expectation: str | None = None,
+               assertions: dict[int, int] | None = None) -> dict[str, Any]:
+    import envsnap
+    import reproduce as rc
+
     payload, data = load_bundle(bundle_path)
     bundle_sha = hashlib.sha256(data).hexdigest()
     if not isolation_available():
         raise ReplayError("replay blocked: network namespace isolation unavailable (needs unshare and ip)")
+    if cpu_limit is not None:
+        if not isinstance(cpu_limit, int) or cpu_limit < 1 or cpu_limit > (os.cpu_count() or 1):
+            raise ReplayError("cpu limit must be a whole number of CPUs available on this host (fractional quotas are not enforceable here)")
+        if cpu_limit > len(os.sched_getaffinity(0)):
+            raise ReplayError("cpu limit exceeds the CPUs this process may use")
+    if not 0 < max_duration_s <= 3600:
+        raise ReplayError("max duration must be between 0 and 3600 seconds")
     actual_fp = build_fingerprint(project_dir)
     drift = actual_fp != payload["build"]["fingerprint"]
     if drift and not allow_build_drift:
         raise ReplayError("replay blocked: project does not match the bundle's build fingerprint "
                           "(use --allow-build-drift to replay anyway and report it)")
     app_bin, pub_dir = build(project_dir, profile)
+    limits = {"address_space_bytes": memory_limit, "affinity_cpus": cpu_limit}
     storage = Path(tempfile.mkdtemp(prefix="aurora-replay-"))
     try:
         os.chmod(storage, 0o700)
         cmd = ["unshare", "-rn", sys.executable, "-I", str(Path(__file__).resolve()), "--inner",
                str(bundle_path.resolve()), str(app_bin.resolve()), str(project_dir.resolve()),
-               str(storage), str(pub_dir.resolve()), profile]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
-                              env=_scrubbed_env(storage, {}), cwd=str(storage))
+               str(storage), str(pub_dir.resolve()), profile, json.dumps(limits, sort_keys=True)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max_duration_s + 60,
+                                  env=_scrubbed_env(storage, {}), cwd=str(storage),
+                                  preexec_fn=_constraint_preexec(memory_limit, cpu_limit))
+        except subprocess.TimeoutExpired as exc:
+            raise ReplayError(f"replay exceeded the {max_duration_s:g}s duration bound and was stopped") from exc
     finally:
         shutil.rmtree(storage, ignore_errors=True)
     if proc.returncode != 0:
@@ -900,15 +1018,28 @@ def run_replay(*, bundle_path: Path, project_dir: Path, profile: str,
         raise ReplayError("replay runner produced no valid report") from exc
     partial = payload["recorder"]["evicted"] > 0 or payload["recorder"]["dropped_oversize"] > 0
     result = aggregate(inner["records"], partial)
-    return {
+    current_env = envsnap.snapshot(project=project_dir, app_bin=app_bin, profile=profile,
+                                   aurora_version=payload["build"]["aurora_version"], fingerprint=actual_fp,
+                                   name=payload["build"]["name"], version=None)
+    out: dict[str, Any] = {
         "result": result,
         "bundle_sha256": bundle_sha,
         "build": {"expected": payload["build"]["fingerprint"], "actual": actual_fp, "drift": drift},
         "isolation": {"network_namespace": True, "external_connect": "refused", "storage": "private, removed after run",
                       "env": "scrubbed"},
+        "limits": {"requested": {"address_space_bytes": memory_limit, "cpu_count": cpu_limit},
+                   "enforced": inner["limits"]["enforced"], "observed": inner["limits"]["observed"],
+                   "limitation": ("CPU affinity restricts cores only; it does not simulate another processor"
+                                  if cpu_limit is not None else "none")},
         "records": inner["records"],
         "notes": inner["notes"],
+        "timeline": inner["timeline"],
+        "environment_comparison": rc.compare_environments(payload.get("environment"), current_env,
+                                                          memory_limit_bytes=memory_limit, cpu_limit=cpu_limit),
     }
+    if expectation is not None:
+        out["verdict"] = rc.verdict(inner["records"], expectation, assertions)
+    return out
 
 
 _EXIT = {RESULT_MATCHED: 0, RESULT_DIVERGED: 1, RESULT_INCONCLUSIVE: 2}
@@ -992,9 +1123,11 @@ def generate_regression_test(*, bundle_path: Path, project_dir: Path, out_dir: P
 # ---------------------------------------------------------------------------
 
 def _inner_main(argv: list[str]) -> int:
-    bundle, app_bin, app_cwd, storage, pub_dir, profile = argv
+    bundle, app_bin, app_cwd, storage, pub_dir, profile, limits_json = argv
+    sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script directory
     try:
-        report = _inner_replay(Path(bundle), Path(app_bin), Path(app_cwd), Path(storage), Path(pub_dir), profile)
+        report = _inner_replay(Path(bundle), Path(app_bin), Path(app_cwd), Path(storage), Path(pub_dir), profile,
+                               json.loads(limits_json))
     except ReplayError as exc:
         print(f"replay error: {exc}", file=sys.stderr)
         return 3

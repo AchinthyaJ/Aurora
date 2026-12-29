@@ -143,7 +143,7 @@ def test_rejects_too_many_records_and_oversize_files() -> None:
 
 def test_rejects_unsupported_format_version() -> None:
     p = _payload([_exchange()])
-    p["version"] = 2
+    p["version"] = 3
     _must_fail(lambda: rp.decode_bundle(rp.encode_bundle(p)), "unsupported bundle format")
 
 

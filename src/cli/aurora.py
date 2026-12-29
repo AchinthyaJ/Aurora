@@ -1064,22 +1064,90 @@ def cmd_replay(args) -> int:
                 listen=args.listen, upstream=args.upstream, out=None if args.record_off else args.out,
                 project_dir=args.project.resolve(), policy=policy, name=manifest_name, profile=args.profile,
                 ring=ring, recording=not args.record_off, aurora_version=AURORA_VERSION,
+                app_bin=args.app.resolve() if args.app else None,
             )
             print(f"[aurora:replay] wrote {args.out} with {n} record(s)" if not args.record_off else "[aurora:replay] recorder disabled; nothing written")
             return 0
         if args.replay_cmd == "run":
-            report = rp.run_replay(bundle_path=args.bundle, project_dir=args.project.resolve(), profile=args.profile,
-                                   build=lambda d, prof: build_project(d, prof), allow_build_drift=args.allow_build_drift)
+            import report as rpt
+            import reproduce as rc
+            assertions = {}
+            for item in args.asserts:
+                seq, _, status = item.partition("=")
+                if not (seq.isdigit() and status.isdigit()):
+                    raise rp.ReplayError(f"--assert expects SEQ=STATUS, got '{item}'")
+                assertions[int(seq)] = int(status)
+            report = rp.run_replay(
+                bundle_path=args.bundle, project_dir=args.project.resolve(), profile=args.profile,
+                build=lambda d, prof: build_project(d, prof), allow_build_drift=args.allow_build_drift,
+                memory_limit=rp.parse_size(args.memory_limit) if args.memory_limit else None,
+                cpu_limit=args.cpu_limit, max_duration_s=args.max_duration,
+                expectation=args.expect, assertions=assertions or None,
+            )
+            payload, _ = rp.load_bundle(args.bundle)
+            data = rpt.build_data(payload, report)
+            if args.report_dir:
+                rpt.write_report(args.report_dir, data)
             text = json.dumps(report, indent=2, sort_keys=True)
             if args.report:
                 args.report.parent.mkdir(parents=True, exist_ok=True)
                 args.report.write_text(text + "\n", encoding="utf-8")
             print(text)
             return rp.exit_code_for(report["result"])
+        if args.replay_cmd == "prepare":
+            import report as rpt
+            import reproduce as rc
+            import envsnap
+            payload, data = rp.load_bundle(args.bundle)
+            cur = envsnap.snapshot(project=args.project.resolve(), app_bin=None, profile=payload["config"]["profile"],
+                                   aurora_version=payload["build"]["aurora_version"], fingerprint=rp.build_fingerprint(args.project.resolve()),
+                                   name=payload["build"]["name"], version=None)
+            report_data = rpt.build_data(payload, None)
+            html = rpt.render_html(report_data)
+            rc.build_package(out_dir=args.out, bundle_path=args.bundle, bundle_bytes=data, payload=payload,
+                             current_env=cur, report_html=html, timeline=None)
+            print(f"[aurora:replay] reproduction package written to {args.out} (data only; nothing executed)")
+            return 0
+        if args.replay_cmd == "verify":
+            import reproduce as rc
+            res = rc.verify_package(args.package)
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0 if res["ok"] else 1
     except rp.ReplayError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
     return 3
+
+
+def cmd_doctor(args) -> int:
+    import doctor as dr
+    import envsnap as es
+    import supervisor as sv
+    target = args.app.resolve() if args.app else None
+    project, app_bin = None, None
+    if target is not None and target.is_dir():
+        project = target
+        try:
+            from manifest import load_manifest
+            name = load_manifest(project).name
+        except Exception as exc:  # noqa: BLE001 - reported as a finding below
+            name = None
+            print(f"[aurora:doctor] manifest error: {exc}", file=sys.stderr)
+        if name:
+            cand = REPO_ROOT / "build" / args.profile / name
+            app_bin = cand if cand.is_file() else None
+    elif target is not None:
+        app_bin = target
+    supervise_fn = None
+    if args.launch:
+        supervise_fn = lambda b, secs: sv.supervise([str(b)], timeout_s=secs, interval_s=0.1)  # noqa: E731
+    report = dr.run_doctor(app_bin=app_bin, project=project, launch_seconds=args.launch, supervise_fn=supervise_fn)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(dr.format_text(report))
+    blocking = any(i["required"] and i["status"] in (dr.REQUIRED_MISSING, dr.VERSION_MISMATCH) for i in report["items"])
+    return 1 if blocking or any(f["severity"] == "ERROR" for f in report["findings"]) else 0
 
 
 def main() -> int:
@@ -1146,6 +1214,12 @@ def main() -> int:
     p_live.add_argument("project", type=Path)
     p_live.add_argument("--out", type=Path, default=None)
 
+    p_doc = sub.add_parser("doctor", help="external startup diagnostics (does not execute the app unless --launch)")
+    p_doc.add_argument("--app", type=Path, default=None, help="project directory or application binary")
+    p_doc.add_argument("--profile", choices=["dev", "release"], default="dev")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--launch", type=float, default=0.0, help="run the app under supervision for N seconds")
+
     p_replay = sub.add_parser("replay")
     rsub = p_replay.add_subparsers(dest="replay_cmd", required=True)
     p_rrec = rsub.add_parser("record")
@@ -1159,6 +1233,7 @@ def main() -> int:
     p_rrec.add_argument("--query-allow", default="", help="comma-separated query names whose values may be recorded")
     p_rrec.add_argument("--record-bodies", action="store_true", help="opt in to recording JSON bodies (keys redacted)")
     p_rrec.add_argument("--record-off", action="store_true", help="pass-through proxy with the recorder disabled")
+    p_rrec.add_argument("--app", type=Path, default=None, help="application binary, for the environment snapshot")
     p_rinsp = rsub.add_parser("inspect")
     p_rinsp.add_argument("bundle", type=Path)
     p_rrun = rsub.add_parser("run")
@@ -1167,6 +1242,18 @@ def main() -> int:
     p_rrun.add_argument("--profile", choices=["dev", "release"], default="dev")
     p_rrun.add_argument("--allow-build-drift", action="store_true")
     p_rrun.add_argument("--report", type=Path, default=None)
+    p_rrun.add_argument("--memory-limit", default=None, help="address-space limit, e.g. 512MiB (64MiB..64GiB)")
+    p_rrun.add_argument("--cpu-limit", type=int, default=None, help="whole number of CPUs (affinity)")
+    p_rrun.add_argument("--max-duration", type=float, default=600.0, help="seconds (0..3600)")
+    p_rrun.add_argument("--expect", choices=["reproduce", "fixed"], default=None)
+    p_rrun.add_argument("--assert", dest="asserts", action="append", default=[], metavar="SEQ=STATUS")
+    p_rrun.add_argument("--report-dir", type=Path, default=None, help="write report.json and report.html here")
+    p_rprep = rsub.add_parser("prepare", help="validate a bundle and write a reproduction package (no execution)")
+    p_rprep.add_argument("bundle", type=Path)
+    p_rprep.add_argument("--project", type=Path, required=True)
+    p_rprep.add_argument("--out", type=Path, required=True)
+    p_rverify = rsub.add_parser("verify", help="verify a reproduction package's file checksums")
+    p_rverify.add_argument("package", type=Path)
 
     p_test = sub.add_parser("test")
     p_test.add_argument("--from-replay", type=Path, default=None, help="generate a regression test from a replay bundle")
@@ -1235,6 +1322,8 @@ def main() -> int:
         return 0
     if args.cmd == "replay":
         return cmd_replay(args)
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
     if args.cmd == "test":
         if args.from_replay is not None:
             import replay as rp
