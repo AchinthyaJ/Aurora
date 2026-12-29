@@ -240,7 +240,7 @@
 
 **Status:** `RATIFIED` (2026-12-29) with owner decisions below. Partially implemented; see [REPLAY.md](REPLAY.md) §13 for status.
 
-**Pending owner request (2026-12-29, `UNRESOLVED`):** automatic sending of a report as a GitHub issue or to a custom URL that accepts `.zip` files. This conflicts with the ratified decisions above (no uploads, `auto_upload` refused, no external network requests from reports). It is not implemented. It needs an explicit amendment that states the destination, an opt-in per app, a review screen with the exact contents before sending, HTTPS only, a size limit, and no credentials in the request. The owner must ratify or reject that amendment.
+**Owner decision (2026-12-29, amends the "no uploads" decision above):** the default is to save the report and show its location to the user, who sends it themselves. A developer may turn on automatic sending (`[replay] auto_send = true`) to a developer-chosen HTTPS URL. Requirements: HTTPS only; no credentials, tokens or cookies in the request; redirects refused; size-limited; the user is told when a report is sent; screenshots are included only when the user ticks "Include screenshots" in the note popup. GitHub issues cannot take the file directly without a token that must not ship in the app, so a GitHub issue needs a developer-run relay URL.
 
 **Decisions (proposed):**
 - **Opt-in and inactive by default.** `[replay] enabled` defaults to `false`. Recording starts only on an explicit user action (shortcut or menu) and never at launch.
