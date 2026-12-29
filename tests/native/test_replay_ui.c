@@ -121,11 +121,11 @@ int main(int argc, char **argv) {
 
     /* 6. Export: refused while recording, packaged after stop with 0600 permissions and the AURBUG1 magic. */
     char exported[700];
-    CHECK(aurora_replay_export(&cfg, &s, exported, sizeof(exported)) == AURORA_REPLAY_ERR_INVALID_ARG,
+    CHECK(aurora_replay_export(&cfg, &s, 0, exported, sizeof(exported)) == AURORA_REPLAY_ERR_INVALID_ARG,
           "export refused while still recording");
     aurora_replay_session_stop(&s);
     CHECK(s.recording == 0, "stop clears recording flag");
-    CHECK(aurora_replay_export(&cfg, &s, exported, sizeof(exported)) == AURORA_REPLAY_OK, "export succeeds after stop");
+    CHECK(aurora_replay_export(&cfg, &s, 0, exported, sizeof(exported)) == AURORA_REPLAY_OK, "export succeeds after stop");
     CHECK(mode_of(exported) == 0600, "export is 0600");
     FILE *ef = fopen(exported, "rb");
     char magic[8] = {0};

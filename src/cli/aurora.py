@@ -696,6 +696,9 @@ def write_generated_header(project: Path, out_dir: Path, assets_rel: str) -> Pat
         f"    .helper_script = \"{helper_script}\",\n"
         f"    .export_script = \"{REPO_ROOT / 'src' / 'cli' / 'replay_export.py'}\",\n"
         f"    .regions_json = \"{regions_c}\",\n"
+        f"    .send_script = \"{REPO_ROOT / 'src' / 'cli' / 'replay_send.py'}\",\n"
+        f"    .auto_send = {1 if cfg.auto_send else 0},\n"
+        f"    .report_url = {('\"' + cfg.report_url + '\"') if cfg.report_url else 'NULL'},\n"
         "};\n#endif\n",
         encoding="utf-8")
     return header

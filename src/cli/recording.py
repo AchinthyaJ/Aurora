@@ -91,6 +91,8 @@ class ReplayUiConfig:
     capture_screenshots: bool = True
     allow_bug_description: bool = True
     auto_upload: bool = False
+    auto_send: bool = False
+    report_url: str = ""
     sensitive_regions: list[dict[str, int]] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
 
@@ -106,16 +108,37 @@ def validate_regions(regions: Any) -> list[dict[str, int]]:
     return regions
 
 
+MAX_REPORT_URL = 512
+
+
+def validate_report_url(url: Any) -> str:
+    """The developer's report endpoint. HTTPS only, with a host, no credentials, no whitespace or control
+    characters, and no quotes or backslashes (it is embedded in generated C)."""
+    if type(url) is not str or not url or len(url) > MAX_REPORT_URL:
+        raise RecordingError(f"[replay] report_url must be a non-empty string of at most {MAX_REPORT_URL} characters")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f or c in '"\\' for c in url):
+        raise RecordingError("[replay] report_url contains characters that are not allowed")
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise RecordingError("[replay] report_url must be an https:// URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise RecordingError("[replay] report_url must not contain credentials")
+    return url
+
+
 def load_config(raw: dict[str, Any] | None) -> ReplayUiConfig:
     """Validates the [replay] table. Absent table means disabled. Errors are explicit."""
     if raw is None:
         return ReplayUiConfig()
     allowed = {"enabled", "debug_shortcut", "screenshot_shortcut", "allow_user_remapping",
-               "capture_screenshots", "allow_bug_description", "auto_upload", "sensitive_regions"}
+               "capture_screenshots", "allow_bug_description", "auto_upload", "auto_send", "report_url",
+               "sensitive_regions"}
     unknown = set(raw) - allowed
     if unknown:
         raise RecordingError(f"unknown [replay] key(s): {', '.join(sorted(unknown))}")
-    for key in ("enabled", "allow_user_remapping", "capture_screenshots", "allow_bug_description", "auto_upload"):
+    for key in ("enabled", "allow_user_remapping", "capture_screenshots", "allow_bug_description", "auto_upload",
+                "auto_send"):
         if key in raw and type(raw[key]) is not bool:
             raise RecordingError(f"[replay] {key} must be true or false")
     if raw.get("auto_upload") is True:
@@ -130,7 +153,15 @@ def load_config(raw: dict[str, Any] | None) -> ReplayUiConfig:
         capture_screenshots=raw.get("capture_screenshots", True),
         allow_bug_description=raw.get("allow_bug_description", True),
         auto_upload=False,
+        auto_send=raw.get("auto_send", False),
+        report_url="",
     )
+    if cfg.auto_send:
+        if "report_url" not in raw:
+            raise RecordingError("[replay] auto_send = true needs report_url (an https:// endpoint)")
+        cfg.report_url = validate_report_url(raw["report_url"])
+    elif "report_url" in raw:
+        cfg.report_url = validate_report_url(raw["report_url"])
     if cfg.debug_shortcut == cfg.screenshot_shortcut:
         raise RecordingError("debug_shortcut and screenshot_shortcut must differ")
     for sc in (cfg.debug_shortcut, cfg.screenshot_shortcut):

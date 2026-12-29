@@ -659,7 +659,8 @@ def _session(tmp: Path, events: list[str], shots: dict[str, bytes]) -> Path:
 def _export_rc(sess: Path) -> tuple[int, str]:
     import subprocess
     r = subprocess.run([sys.executable, "-I", str(CLI_DIR / "replay_export.py"), "export", "--session", str(sess),
-                        "--dropped", "0", "--refused", "0"], capture_output=True, text=True, timeout=60)
+                        "--dropped", "0", "--refused", "0", "--screenshots", "yes"],
+                       capture_output=True, text=True, timeout=60)
     return r.returncode, r.stderr
 
 
@@ -731,6 +732,30 @@ def test_export_includes_the_user_note_and_refuses_bad_notes() -> None:
         (sess / "description.txt").write_text("x" * 4001, encoding="utf-8")
         rc, err = _export_rc(sess)
         assert rc == 2, (rc, err)
+
+
+def test_export_leaves_screenshots_out_unless_the_user_includes_them() -> None:
+    import tempfile
+    import subprocess
+    import bugreport as _bugreport
+    def run(sess: Path, *extra: str) -> tuple[int, str]:
+        r = subprocess.run([sys.executable, "-I", str(CLI_DIR / "replay_export.py"), "export", "--session", str(sess),
+                            "--dropped", "0", "--refused", "0", *extra], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stderr
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {"shot-001.png": _png(8, 8)})
+        rc, err = run(sess)
+        assert rc == 0, err
+        assert "screenshots/shot-001.png" not in _bugreport.decode((sess / "report.aurbug").read_bytes())
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {"shot-001.png": _png(8, 8)})
+        rc, err = run(sess, "--screenshots", "yes")
+        assert rc == 0, err
+        assert "screenshots/shot-001.png" in _bugreport.decode((sess / "report.aurbug").read_bytes())
+    with tempfile.TemporaryDirectory() as tmp:
+        sess = _session(Path(tmp), [GOOD_EV], {})
+        rc, _err = run(sess, "--screenshots", "maybe")
+        assert rc == 2
 
 
 def main() -> int:

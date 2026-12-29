@@ -33,6 +33,9 @@ typedef struct {
     const char *helper_script;  /* absolute path of replay_capture.py */
     const char *export_script;  /* absolute path of replay_export.py */
     const char *regions_json;   /* validated JSON list of sensitive rectangles, "[]" if none */
+    const char *send_script;    /* absolute path of replay_send.py */
+    int32_t auto_send;          /* 1 only when the developer turned on [replay] auto_send (ADR-020 amendment) */
+    const char *report_url;     /* validated https:// endpoint, or NULL */
 } AuroraReplayConfig;
 
 typedef struct {
@@ -72,11 +75,16 @@ int32_t aurora_replay_commit_shot(AuroraReplaySession *s, const uint8_t *clean, 
 
 /* Thread-safe export from plain values; the host may run it on a worker thread. */
 int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir, uint32_t dropped, uint32_t refused,
-                                 char *out, size_t cap);
+                                 int include_shots, char *out, size_t cap);
+
+/* Sends an exported report to the developer's endpoint through replay_send.py. Only when auto_send is on.
+ * Runs on a worker thread; the user is told the result. */
+int32_t aurora_replay_send_run(const AuroraReplayConfig *cfg, const char *bundle_path);
 
 /* Packages the stopped session into <session>/report.aurbug through replay_export.py. Writes the path to out
  * (cap bytes). Returns AURORA_REPLAY_OK only when the helper accepted the session. */
-int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap);
+int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, int include_shots,
+                             char *out, size_t cap);
 
 /* Removes the session directory and everything in it (cancel or delete). */
 int32_t aurora_replay_session_delete(AuroraReplaySession *s);

@@ -311,7 +311,7 @@ int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySess
 
 /* Thread-safe export: takes plain values, not the session, so it can run on a worker thread. */
 int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir, uint32_t dropped, uint32_t refused,
-                                 char *out, size_t cap) {
+                                 int include_shots, char *out, size_t cap) {
     if (!cfg || !dir || dir[0] != '/' || !out || cap < 2 || !cfg->export_script) return AURORA_REPLAY_ERR_INVALID_ARG;
     char dropped_s[16], refused_s[16];
     snprintf(dropped_s, sizeof(dropped_s), "%u", dropped);
@@ -332,7 +332,8 @@ int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir,
         close(out_p[0]);
         close(out_p[1]);
         execl(cfg->helper_python, cfg->helper_python, "-I", cfg->export_script,
-              "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s, (char *)NULL);
+              "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s,
+              "--screenshots", include_shots ? "yes" : "no", (char *)NULL);
         _exit(127);
     }
     close(out_p[1]);
@@ -369,9 +370,34 @@ int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir,
     return AURORA_REPLAY_OK;
 }
 
-int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, char *out, size_t cap) {
+int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession *s, int include_shots,
+                             char *out, size_t cap) {
     if (!s || s->dir[0] == '\0' || s->recording) return AURORA_REPLAY_ERR_INVALID_ARG;   /* export only after stop */
-    return aurora_replay_export_run(cfg, s->dir, s->dropped_events, s->refused_shots, out, cap);
+    return aurora_replay_export_run(cfg, s->dir, s->dropped_events, s->refused_shots, include_shots, out, cap);
+}
+
+/* Runs replay_send.py with the developer's endpoint. Refused unless auto_send is on and the URL was validated. */
+int32_t aurora_replay_send_run(const AuroraReplayConfig *cfg, const char *bundle_path) {
+    if (!cfg || !cfg->auto_send || !cfg->report_url || !cfg->send_script || !cfg->helper_python || !bundle_path ||
+        bundle_path[0] != '/') {
+        return AURORA_REPLAY_ERR_INVALID_ARG;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return AURORA_REPLAY_ERR_IO;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+        }
+        execl(cfg->helper_python, cfg->helper_python, "-I", cfg->send_script,
+              "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? AURORA_REPLAY_OK : AURORA_REPLAY_ERR_REFUSED;
 }
 
 void aurora_replay_session_stop(AuroraReplaySession *s) {

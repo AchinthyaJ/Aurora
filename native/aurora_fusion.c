@@ -430,6 +430,7 @@ typedef struct {
     guint replay_tick_id;
     int replay_pending;         /* captures being sanitised on worker threads */
     int replay_export_wanted;   /* stop requested; export once no capture is pending */
+    int replay_include_shots;   /* the user ticked "Include screenshots" in the note popup (off by default) */
 } FusionRuntime;
 
 /* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
@@ -489,9 +490,24 @@ typedef struct {
     char dir[512];
     uint32_t dropped;
     uint32_t refused;
+    int include_shots;
     char path[700];
     int32_t rc;
 } ExportJob;
+
+typedef struct {
+    const AuroraReplayConfig *cfg;
+    char path[700];
+    int32_t rc;
+} SendJob;
+
+/* Non-blocking message to the user (the window keeps running). */
+static void replay_message(FusionRuntime *rt, GtkMessageType type, const char *text) {
+    GtkWidget *dlg = gtk_message_dialog_new(GTK_WINDOW(rt->window), GTK_DIALOG_DESTROY_WITH_PARENT, type,
+                                            GTK_BUTTONS_OK, "%s", text);
+    g_signal_connect(dlg, "response", G_CALLBACK(gtk_widget_destroy), NULL);
+    gtk_widget_show_all(dlg);
+}
 
 static void export_done(GObject *src, GAsyncResult *res, gpointer user_data);
 
@@ -499,7 +515,8 @@ static void export_thread(GTask *task, gpointer src, gpointer data, GCancellable
     (void)src;
     (void)cancellable;
     ExportJob *job = data;
-    job->rc = aurora_replay_export_run(job->cfg, job->dir, job->dropped, job->refused, job->path, sizeof(job->path));
+    job->rc = aurora_replay_export_run(job->cfg, job->dir, job->dropped, job->refused, job->include_shots,
+                                       job->path, sizeof(job->path));
     g_task_return_boolean(task, TRUE);
 }
 
@@ -511,26 +528,73 @@ static void replay_start_export(FusionRuntime *rt) {
     snprintf(job->dir, sizeof(job->dir), "%s", rt->replay.dir);
     job->dropped = rt->replay.dropped_events;
     job->refused = rt->replay.refused_shots;
+    job->include_shots = rt->replay_include_shots;
     GTask *task = g_task_new(rt->window, NULL, export_done, rt);
     g_task_set_task_data(task, job, g_free);
     g_task_run_in_thread(task, export_thread);
     g_object_unref(task);
 }
 
+static void send_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancellable) {
+    (void)src;
+    (void)cancellable;
+    SendJob *job = data;
+    job->rc = aurora_replay_send_run(job->cfg, job->path);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void send_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    (void)src;
+    (void)user_data;
+    SendJob *job = g_task_get_task_data(G_TASK(res));
+    FusionRuntime *rt = g_object_get_data(G_OBJECT(res), "aurora-rt");
+    if (job->rc == AURORA_REPLAY_OK) {
+        fprintf(stderr, "[aurora:replay] report sent to the developer\n");
+        if (rt) replay_message(rt, GTK_MESSAGE_INFO, "The report was sent to the app's developer.");
+    } else {
+        fprintf(stderr, "[aurora:replay] report not sent; kept at %s\n", job->path);
+        if (rt) {
+            char text[900];
+            snprintf(text, sizeof(text), "The report could not be sent. It is saved at:\n%s\n\n"
+                     "You can send that file to the developer yourself.", job->path);
+            replay_message(rt, GTK_MESSAGE_WARNING, text);
+        }
+    }
+}
+
+/* Export finished (window thread). Shows where the report is saved. If the developer turned on auto_send, sends
+ * it on a worker thread; otherwise the user shares the file. Nothing is uploaded by default. */
 static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
     (void)src;
     FusionRuntime *rt = (FusionRuntime *)user_data;
     ExportJob *job = g_task_get_task_data(G_TASK(res));
-    if (job->rc == AURORA_REPLAY_OK) {
-        fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", job->path);
-    } else {
+    if (job->rc != AURORA_REPLAY_OK) {
         fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
+        replay_message(rt, GTK_MESSAGE_WARNING, "The report could not be created. The recording was kept on this "
+                       "computer but nothing was packaged.");
+        return;
     }
+    fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", job->path);
+    if (rt->replay_cfg && rt->replay_cfg->auto_send) {
+        SendJob *send = g_new0(SendJob, 1);
+        send->cfg = rt->replay_cfg;
+        snprintf(send->path, sizeof(send->path), "%s", job->path);
+        GTask *task = g_task_new(rt->window, NULL, send_done, NULL);
+        g_object_set_data(G_OBJECT(task), "aurora-rt", rt);
+        g_task_set_task_data(task, send, g_free);
+        g_task_run_in_thread(task, send_thread);
+        g_object_unref(task);
+        return;
+    }
+    char text[900];
+    snprintf(text, sizeof(text), "Report saved:\n%s\n\nSend this file to the app's developer yourself. "
+             "Nothing has been uploaded.", job->path);
+    replay_message(rt, GTK_MESSAGE_INFO, text);
 }
 
 /* Optional note from the user, shown when they stop recording. Nothing is uploaded; the note is saved with the
  * report on this computer. Skipping is always possible. */
-static void replay_ask_note(FusionRuntime *rt) {
+static int replay_ask_note(FusionRuntime *rt) {
     GtkWidget *dlg = gtk_dialog_new_with_buttons("Add a note to this report?", rt->window, GTK_DIALOG_MODAL,
                                                  "Skip", GTK_RESPONSE_CANCEL, "Save note", GTK_RESPONSE_OK, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
@@ -547,8 +611,11 @@ static void replay_ask_note(FusionRuntime *rt) {
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
     gtk_container_add(GTK_CONTAINER(scroll), view);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 6);
+    GtkWidget *shots = gtk_check_button_new_with_label("Include screenshots in the report (off by default)");
+    gtk_box_pack_start(GTK_BOX(box), shots, FALSE, FALSE, 6);
     gtk_widget_show_all(dlg);
     gint response = gtk_dialog_run(GTK_DIALOG(dlg));
+    int include = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(shots)) ? 1 : 0;
     if (response == GTK_RESPONSE_OK) {
         GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
         GtkTextIter start, end;
@@ -560,6 +627,7 @@ static void replay_ask_note(FusionRuntime *rt) {
         }
     }
     gtk_widget_destroy(dlg);
+    return include;
 }
 
 /* Toggle used by the keyboard shortcut and by the developer's button (capability replay.toggle). */
@@ -580,7 +648,7 @@ static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
         g_source_remove(rt->replay_tick_id);
         rt->replay_tick_id = 0;
     }
-    if (!sync) replay_ask_note(rt);
+    rt->replay_include_shots = sync ? 0 : replay_ask_note(rt);
     rt->replay_export_wanted = 1;
     if (sync) {
         if (rt->replay_pending > 0) {
@@ -588,7 +656,7 @@ static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
                     rt->replay_pending);
         }
         char path[700];
-        if (aurora_replay_export(rt->replay_cfg, &rt->replay, path, sizeof(path)) == AURORA_REPLAY_OK) {
+        if (aurora_replay_export(rt->replay_cfg, &rt->replay, rt->replay_include_shots, path, sizeof(path)) == AURORA_REPLAY_OK) {
             fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", path);
         } else {
             fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);

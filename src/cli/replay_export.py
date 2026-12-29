@@ -109,11 +109,12 @@ def read_description(session: Path) -> str:
         raise ExportRefused(f"description refused: {exc}") from exc
 
 
-def export(session: Path, dropped: int, refused: int) -> Path:
+def export(session: Path, dropped: int, refused: int, include_screenshots: bool = False) -> Path:
+    """Packages the session. Screenshots are left out unless the user ticked "Include screenshots" (ADR-020)."""
     if not session.is_dir() or session.is_symlink():
         raise ExportRefused("session is not a directory")
     events = read_events(session)
-    shots = read_screenshots(session)
+    shots = read_screenshots(session) if include_screenshots else {}
     description = read_description(session)
     try:
         blob = bugreport.build_export(
@@ -131,8 +132,14 @@ def export(session: Path, dropped: int, refused: int) -> Path:
 
 
 def main(argv: list[str]) -> int:
+    usage = ("usage: replay_export.py export --session <dir> --dropped <n> --refused <n> "
+             "[--screenshots yes|no]")
+    include = False
+    if len(argv) == 9 and argv[7] == "--screenshots" and argv[8] in ("yes", "no"):
+        include = argv[8] == "yes"
+        argv = argv[:7]
     if len(argv) != 7 or argv[0] != "export" or argv[1] != "--session" or argv[3] != "--dropped" or argv[5] != "--refused":
-        print("usage: replay_export.py export --session <dir> --dropped <n> --refused <n>", file=sys.stderr)
+        print(usage, file=sys.stderr)
         return REFUSED
     try:
         dropped, refused = int(argv[4]), int(argv[6])
@@ -142,7 +149,7 @@ def main(argv: list[str]) -> int:
         print("refused: counts must be non-negative integers", file=sys.stderr)
         return REFUSED
     try:
-        out = export(Path(argv[2]).resolve(), dropped, refused)
+        out = export(Path(argv[2]).resolve(), dropped, refused, include)
     except ExportRefused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return REFUSED

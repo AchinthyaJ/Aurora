@@ -216,9 +216,9 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Recording indicator (in-window label) | `PARTIAL` | Overlay label showing elapsed time, events, screenshots. Verified by screenshot. Excluded from captures (the page snapshot does not include the overlay). The report review and export dialog is `DEFERRED`. |
 | Live recording to review hand-off | `PARTIAL` | Stopping recording (toggle or window close) packages the session as `<session>/report.aurbug` through `src/cli/replay_export.py`. The helper re-validates every event line and screenshot, so the session directory is treated as untrusted. The export is 0600 and nothing is uploaded. Tested in `test_bugreport.py` (hostile-input cases) and `test_native_replay.py`. Sanitising a capture and the export both run on worker threads, so the window does not wait on the Python helpers. Measured on a 1898×1021 capture: validation 15.4 s → 0.04 s after skipping the per-pixel check during validation; export 6.1 s → 0.16 s. Not yet run live from the window after this change. |
 | Visible recording indicator | `IMPLEMENTED` | Solid red pill with a dot, elapsed time, event and screenshot counts, and the F10 hint. It stays on screen for the whole recording. |
-| Note popup on stop | `IMPLEMENTED` | Asked when the user stops recording. Skipping is always allowed. Up to 4000 bytes, control characters removed, saved 0600 as `description.txt` and validated again at export. Not asked when the window is closed. |
+| Note popup on stop | `IMPLEMENTED` | Asked when the user stops recording. Skipping is always allowed. Up to 4000 bytes, control characters removed, saved 0600 as `description.txt` and validated again at export. Includes an "Include screenshots" box, off by default; without it no screenshot leaves the session. Not asked when the window is closed. |
 | Developer button (`replay.toggle`) | `IMPLEMENTED` | Starts or stops recording from the app's own UI. Only works when `[replay] enabled = true` and `replay.toggle` is listed in `[fusion] capabilities`. The build rejects unknown capabilities. |
-| Automatic upload (GitHub issue or custom URL) | `UNRESOLVED` | Requested by the owner. Not implemented. ADR-020 says reports are never uploaded and make no network requests, so this needs an ADR amendment first. |
+| Sharing the report | `IMPLEMENTED` | Default: the report is saved on the user's computer, and a dialog shows its path. The user sends it. Auto-send is developer opt-in (`[replay] auto_send`) to a developer-chosen HTTPS URL; the user is told the result. Live upload to a real endpoint is `UNVERIFIED`. |
 | Report review dialog (GUI) | `DEFERRED` | The export exists; a dialog to preview, describe and choose screenshots is not built. Screenshots are included only on explicit review (ADR-020). |
 | Crash and startup recovery | `DEFERRED` | |
 | Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
@@ -242,6 +242,17 @@ screenshot_shortcut = "F10"
 [fusion]
 capabilities = ["window.minimize", "window.close", "replay.toggle"]   # add replay.toggle for the button
 ```
+
+Sharing is set by the developer:
+
+```toml
+[replay]
+enabled = true
+auto_send = true                                  # default false: the user shares the saved file
+report_url = "https://reports.example.com/upload" # https only, no credentials; required with auto_send
+```
+
+With `auto_send` off (the default), the report is saved and the user sends it. With it on, the report is zipped (one `report.aurbug` inside) and POSTed to `report_url` by `src/cli/replay_send.py`. Redirects are refused, TLS is verified, the bundle must pass its checksum, and the request carries only a fixed User-Agent. Auto-send does not run when the window is closed; the report is kept and the user is told. `auto_upload = true` is still refused.
 
 ```js
 // in the app's settings page, a button that starts or stops recording
