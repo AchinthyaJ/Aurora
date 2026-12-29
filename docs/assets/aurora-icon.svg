@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+  <title id="t">Aurora</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#050b1f"/>
+      <stop offset="0.55" stop-color="#0b1a3d"/>
+      <stop offset="1" stop-color="#132f5c"/>
+    </linearGradient>
+    <linearGradient id="curtainA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5dfdcb" stop-opacity="0"/>
+      <stop offset="0.35" stop-color="#5dfdcb" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#1fb58a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="curtainB" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7cf5ff" stop-opacity="0"/>
+      <stop offset="0.4" stop-color="#38c8ff" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#2468ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="curtainC" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c39bff" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#9b6dff" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#5b2fd6" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <clipPath id="tile">
+      <rect x="16" y="16" width="480" height="480" rx="112"/>
+    </clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#sky)"/>
+
+  <g clip-path="url(#tile)">
+    <!-- stars -->
+    <g fill="#ffffff">
+      <circle cx="82" cy="86" r="3"/>
+      <circle cx="150" cy="58" r="2"/>
+      <circle cx="402" cy="72" r="3"/>
+      <circle cx="440" cy="132" r="2"/>
+      <circle cx="104" cy="176" r="2"/>
+      <circle cx="360" cy="196" r="2.5"/>
+      <circle cx="262" cy="104" r="2"/>
+    </g>
+
+    <!-- aurora curtains: soft glow layer, then crisp layer -->
+    <g filter="url(#glow)" opacity="0.9">
+      <path d="M-20 330 C 70 230, 150 400, 250 290 S 410 170, 532 250 L 532 512 L -20 512 Z" fill="url(#curtainB)"/>
+      <path d="M-20 360 C 90 280, 190 380, 290 300 S 420 230, 532 300 L 532 512 L -20 512 Z" fill="url(#curtainA)"/>
+      <path d="M60 260 C 140 170, 220 300, 300 200 S 400 120, 470 170 L 470 300 C 400 280, 340 330, 270 320 S 150 360, 60 300 Z" fill="url(#curtainC)"/>
+    </g>
+    <path d="M-20 330 C 70 230, 150 400, 250 290 S 410 170, 532 250" fill="none" stroke="#b8fff0" stroke-width="3" stroke-opacity="0.8"/>
+    <path d="M-20 360 C 90 280, 190 380, 290 300 S 420 230, 532 300" fill="none" stroke="#7cf5ff" stroke-width="2.5" stroke-opacity="0.7"/>
+    <path d="M60 260 C 140 170, 220 300, 300 200 S 400 120, 470 170" fill="none" stroke="#e0ccff" stroke-width="2" stroke-opacity="0.6"/>
+
+    <!-- horizon -->
+    <path d="M16 400 Q 256 372 496 400 L 496 496 L 16 496 Z" fill="#050b1f" opacity="0.92"/>
+  </g>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#9fe7ff" stroke-opacity="0.18" stroke-width="3"/>
+</svg>
