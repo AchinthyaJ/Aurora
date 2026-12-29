@@ -39,3 +39,10 @@ Before Milestone 1 can be marked complete, automated tests must pass for:
 
 - Integration, security, and load tests may run via a lightweight Python/Rust test runner talking real TCP/HTTP (testing Aurora from the outside as real browsers and proxies do, including raw malformed byte sequences that high-level HTTP clients refuse to send!).
 - Keep test fixtures isolated in temporary directories with ephemeral ports (`0`) so tests run in parallel without flakiness.
+
+## Replay test suites
+
+- `make test-replay`: Phase 1 record, redaction, bundle, isolation and regression tests (24).
+- `make test-phase2`: diagnostics, environment snapshots, timelines, reports, verdicts, portability (42).
+- `make test-bugreport`: Phase 3 shortcuts, recording state machine, screenshot limits, `AURBUG1` container and adversarial inputs (39). Native Fusion capture and GUI behaviour are not covered yet.
+

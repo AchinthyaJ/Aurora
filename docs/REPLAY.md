@@ -170,3 +170,56 @@ All host-specific calls used by Phase 2 go through `src/cli/hostplat.py`. Today 
 
 Platform work is owned by another contributor. `hostplat.py` is a seam only: it does not change native code, platform adapters, or their documents.
 
+## 13. Phase 3 — End-user bug reports (ADR-020, PROPOSED)
+
+Verified by `tests/unit/test_bugreport.py` (39 tests, `make test-bugreport`). Phase 1 (24) and Phase 2 (42) tests still pass.
+
+### 13.1 Configuration
+
+```toml
+[replay]
+enabled = false                       # default: recording is off
+debug_shortcut = "Super+Shift+F6"     # must include a modifier
+screenshot_shortcut = "F10"           # may be a bare function key F1-F12
+allow_user_remapping = true
+capture_screenshots = true
+allow_bug_description = true
+auto_upload = false                   # true is refused
+# sensitive_regions = [{ x = 0, y = 0, w = 100, h = 40 }]   # refused while capture_screenshots = true (see below)
+```
+
+Refused configurations: unknown keys, non-boolean flags, `auto_upload = true`, identical debug and screenshot shortcuts, reserved shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, `Ctrl+A`, `Alt+F4`, `Ctrl+Alt+Delete`), and sensitive regions while screenshots are enabled.
+
+### 13.2 Container: `AURBUG1`
+
+The report is a single file. The header is the manifest: each entry has a name, size and SHA-256. The whole file ends with a SHA-256 trailer. The strict reader checks the magic, then the trailer, then the header. It rejects duplicate keys, non-finite numbers, unknown names, path traversal, duplicate entries, truncation and trailing bytes. The existing `AURREPL1` Replay bundle is unchanged.
+
+Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `dependencies.lock`, `events.json`, `resources.json`, `redactions.json`, and `screenshots/shot-NNN.png`. The specification's `manifest.json` is the container header, so it is not a separate file.
+
+### 13.3 Status
+
+| Item | Status | Notes |
+|---|---|---|
+| Shortcut parsing and config validation | `IMPLEMENTED` | Pure Python; the Fusion host must call it. |
+| Recording state machine (`IDLE`, `RECORDING`, `REVIEW`, `CLOSED`) | `IMPLEMENTED` | Recording needs `start()`; cancel and delete remove everything. |
+| Bounded events (1000) and indicator data | `IMPLEMENTED` | Drops are counted. |
+| Bounded screenshot store (count, bytes, dimensions, per-session total) | `IMPLEMENTED` | PNG header check only; pixel data is never decoded. Private directory, `0700`/`0600` on POSIX. |
+| Review: preview, delete one screenshot | `IMPLEMENTED` | Review only after stopping. |
+| `AURBUG1` container and strict reader | `IMPLEMENTED` | Adversarial tests in `test_bugreport.py`. |
+| Offline, escaped `report.html` (CSP `default-src 'none'`) | `IMPLEMENTED` | Descriptions and names are escaped. |
+| Sensitive-region masking | `DEFERRED` | Fails closed: the config is refused while screenshots are enabled. |
+| Native shortcut registration in Fusion (GTK key handler) | `DEFERRED` | Requires `native/aurora_fusion.c` changes and a GUI test. |
+| Native window screenshot (WebKit snapshot) | `DEFERRED` | Linux API present (`webkit_web_view_get_snapshot`, verified in the installed library), not wired. |
+| Recording indicator and report dialog (GUI) | `DEFERRED` | |
+| Crash and startup recovery | `DEFERRED` | |
+| Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
+| `reproduce.artha` harness generation | `DEFERRED` | |
+| Benchmarks (startup, idle, active, capture cost) | `DEFERRED` | No measurements have been taken, so none are claimed. |
+| Windows and macOS adapters | `DEFERRED` | Owned by the other contributor; `hostplat.py` is unchanged. |
+
+### 13.4 Open owner decisions
+
+1. Dev builds only, or also release builds (ADR-020).
+2. Whether screenshots are included in exports by default (the specification says yes after review).
+3. Whether `AURBUG1` and `AURREPL1` should eventually share one format version.
+
