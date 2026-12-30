@@ -1200,17 +1200,113 @@ static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent load_eve
     return FALSE;
 }
 
+static char g_crash_marker_path[PATH_MAX];
+
+static void write_str_fd(int fd, const char *s) {
+    size_t len = 0;
+    while (s[len]) len++;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, s + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+
+/* Strictly async-signal-safe: records only the signal name, never memory, registers, or env. */
+static void on_fatal_crash_signal(int sig) {
+    if (g_crash_marker_path[0] == '/') {
+        int fd = open(g_crash_marker_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            const char *msg = "{\"schema\":1,\"signal_name\":\"FATAL\"}\n";
+            if (sig == SIGSEGV) msg = "{\"schema\":1,\"signal_name\":\"SIGSEGV\"}\n";
+            else if (sig == SIGABRT) msg = "{\"schema\":1,\"signal_name\":\"SIGABRT\"}\n";
+            else if (sig == SIGBUS) msg = "{\"schema\":1,\"signal_name\":\"SIGBUS\"}\n";
+            else if (sig == SIGILL) msg = "{\"schema\":1,\"signal_name\":\"SIGILL\"}\n";
+            else if (sig == SIGFPE) msg = "{\"schema\":1,\"signal_name\":\"SIGFPE\"}\n";
+            write_str_fd(fd, msg);
+            close(fd);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void replay_install_crash_handler(const AuroraReplayConfig *replay) {
+    if (!replay || !replay->enabled || !replay->session_root || replay->session_root[0] != '/') return;
+    int n = snprintf(g_crash_marker_path, sizeof(g_crash_marker_path), "%s/crash-marker.json", replay->session_root);
+    if (n <= 0 || (size_t)n >= sizeof(g_crash_marker_path)) {
+        g_crash_marker_path[0] = '\0';
+        return;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_fatal_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+}
+
+static gboolean check_previous_crash_idle(gpointer user_data) {
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (!rt->replay_cfg || !rt->replay_cfg->enabled || g_crash_marker_path[0] != '/') return G_SOURCE_REMOVE;
+    if (rt->replay.recording || rt->replay_export_wanted || rt->replay_pending) return G_SOURCE_REMOVE;
+    struct stat st;
+    if (lstat(g_crash_marker_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_size > 512) {
+        return G_SOURCE_REMOVE;
+    }
+    char buf[512];
+    memset(buf, 0, sizeof(buf));
+    int fd = open(g_crash_marker_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ssize_t got = 0;
+    if (fd >= 0) {
+        got = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+    }
+    unlink(g_crash_marker_path);
+    if (got <= 0) return G_SOURCE_REMOVE;
+    const char *signame = "FATAL";
+    if (strstr(buf, "SIGSEGV")) signame = "SIGSEGV";
+    else if (strstr(buf, "SIGABRT")) signame = "SIGABRT";
+    else if (strstr(buf, "SIGBUS")) signame = "SIGBUS";
+    else if (strstr(buf, "SIGILL")) signame = "SIGILL";
+    else if (strstr(buf, "SIGFPE")) signame = "SIGFPE";
+    if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) return G_SOURCE_REMOVE;
+    replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
+    replay_write_session_meta(rt, "previous run crashed");
+    aurora_replay_sample(&rt->replay);
+    char det[128];
+    snprintf(det, sizeof(det), "previous run crashed (%s)", signame);
+    aurora_replay_event(&rt->replay, "application_crash", "FAILED", det);
+    replay_stop(rt, "previous run crashed", 0);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_web_process_terminated(WebKitWebView *web_view,
                                       WebKitWebProcessTerminationReason reason,
                                       gpointer user_data) {
     (void)web_view;
     FusionRuntime *rt = (FusionRuntime *)user_data;
-    if (!rt->replay.recording) return;
+    if (!rt->replay_cfg || !rt->replay_cfg->enabled) return;
     const char *detail = "web process terminated";
     if (reason == WEBKIT_WEB_PROCESS_CRASHED) detail = "web process crashed";
     else if (reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) detail = "web process exceeded memory limit";
     else if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) detail = "web process terminated by api";
+    if (!rt->replay.recording) {
+        if (rt->replay_export_wanted || rt->replay_pending) return;
+        if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) return;
+        replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
+        replay_write_session_meta(rt, detail);
+        aurora_replay_sample(&rt->replay);
+    }
     aurora_replay_event(&rt->replay, "web_process", "FAILED", detail);
+    if (reason != WEBKIT_WEB_PROCESS_TERMINATED_BY_API) {
+        replay_stop(rt, detail, 0);
+    }
 }
 
 static gboolean on_context_menu(WebKitWebView *web_view,
@@ -1643,6 +1739,7 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
         g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), &rt);
         g_signal_connect(window, "key-press-event", G_CALLBACK(on_replay_key_press), &rt);
         g_signal_connect(window, "destroy", G_CALLBACK(on_replay_window_destroy), &rt);
+        replay_install_crash_handler(replay);
         gtk_container_add(GTK_CONTAINER(window), overlay);
     } else {
         gtk_container_add(GTK_CONTAINER(window), webview);
@@ -1652,6 +1749,9 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
     }
     webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), cfg->start_url);
     gtk_widget_show_all(window);
+    if (replay && replay->enabled) {
+        g_idle_add(check_previous_crash_idle, &rt);
+    }
 
     guint timer_id = 0;
     if (opts && opts->auto_close_ms > 0) {

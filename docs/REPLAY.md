@@ -297,7 +297,7 @@ Entries: `report.html`, `report.json`, `description.txt`, `environment.json`, `d
 | Developer button (`replay.toggle`) | `IMPLEMENTED` | Starts or stops recording from the app's own UI. Only works when `[replay] enabled = true` and `replay.toggle` is listed in `[fusion] capabilities`. The build rejects unknown capabilities. |
 | Sharing the report | `IMPLEMENTED` | Default: the report is saved on the user's computer, and a dialog shows its path. The user sends it. Auto-send is developer opt-in (`[replay] auto_send`) to a developer-chosen HTTPS URL; the user is told the result. Live upload to a real endpoint is `UNVERIFIED`. |
 | Report review dialog (GUI) | `DEFERRED` | The export exists; a dialog to preview, describe and choose screenshots is not built. Screenshots are included only on explicit review (ADR-020). |
-| Crash and startup recovery | `DEFERRED` | |
+| Crash and startup recovery | `PARTIAL` | When `[replay] enabled = true`, WebKit renderer crashes/OOM automatically open the Review & Save dialog (no silent upload, screenshots off by default). Native fatal signals (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE`) write an async-signal-safe signal-only `crash-marker.json` inside the private `0700` session root and offer the Review & Save dialog on next launch. |
 | Resource and event capture from the running Fusion host | `DEFERRED` | `resources.json` is a placeholder and says so. |
 | `reproduce.artha` harness generation | `DEFERRED` | |
 | Benchmarks (startup, idle, active, capture cost) | `DEFERRED` | No measurements have been taken, so none are claimed. |
