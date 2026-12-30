@@ -55,6 +55,8 @@ pub fn str infer_default_target(str project_dir):
         case Result.Ok(m):
             if(m.model == "desktop"):
                 return "desktop"
+            if(m.has_fusion and m.fusion.allowed_origins.contains("aurora://app") and not m.fusion.allowed_origins.contains("http://127.0.0.1")):
+                return "desktop"
         case Result.Err(_):
             return "web"
     return "web"
