@@ -61,5 +61,6 @@ Before Milestone 1 can be marked complete, automated tests must pass for:
 - `make test-bugreport`: Phase 3 shortcuts, recording state machine, screenshot limits, `AURBUG1` container, adversarial inputs, and the sanitiser helper through real pipes (63 tests).
 - `make test-replay-send`: report sender (HTTPS-only endpoints, no credentials, checksum before sending, zip wrapper, redirect refusal, auto_send config). A live upload to a real endpoint is not covered.
 - `make test-native-replay`: the native recording core (`native/aurora_replay_ui.c`) against the real sanitiser, plain and under ASan/UBSan. Requires clang; skips with a notice otherwise.
+- `python3 tests/integration/test_reconstruction.py`: environment reconstruction planner, dependency classification (`MISSING`, `VERSION_MISMATCH`), unsupported OS/arch honesty, `.aurbug` package generation & `INCONCLUSIVE` verdict, cache invalidation, adversarial URL/command refusal, extended snapshot privacy, and `--environment=recorded` / rlimit flags.
 - Live window checks (keys, indicator, WebKit capture) were run by hand under Hyprland with `wtype`, `grim` and `hyprctl`. They are not automated yet; the evidence is in the Phase 3 status table in `docs/REPLAY.md`.
 

@@ -12,6 +12,8 @@ Run `make bootstrap` and use `build/aurora --help`. The working examples under [
 | Generate | `aurora contracts generate examples/showcase --out generated` and `aurora live generate examples/showcase --out live_gen.artha` |
 | Optimize | `aurora aot my-app --out analysis` or `aurora build my-app --embed-assets --aot-report report.json` |
 | Diagnose | `aurora audit my-app --json`, `aurora doctor --toolchain`, `aurora doctor --app my-app --json` |
+| Inspect and reconstruct | `aurora inspect [bug.aurbug] [--text|--json]`, `aurora replay plan <bundle>`, `aurora replay prepare <bundle>`, `aurora replay run <bundle> --environment=recorded` |
+| Associations & completions | `aurora associations install|uninstall|status`, `aurora completions bash|fish|zsh` |
 | Record and reproduce | See [Replay](REPLAY.md) for command lines, trust boundaries and verdicts. |
 
 A successful command exits 0. Build or validation failures usually exit 1 and usage errors exit 2. Replay uses 1 for divergence, 2 for inconclusive results and 3 for rejected inputs or unavailable isolation. `doctor --launch 2` explicitly runs a trusted executable for an observation window. Process survival alone cannot establish readiness.

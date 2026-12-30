@@ -57,6 +57,22 @@ For HTTP reproduction, `aurora replay prepare <bundle>` and `aurora replay run <
 
 The Linux migration is `PARTIAL`. See [the verification report](NATIVE_MIGRATION.md) for remaining differences. ADR-018 and ADR-020 were ratified. ADR-019 remains `PROPOSED`. The current user requirement disables automatic uploads on the native path. No governance decision was changed.
 
+### Environment reconstruction (`reconstruct.artha`)
+
+```bash
+aurora replay plan bug.aurbug                 # compare recorded vs host env, deps & backends (JSON)
+aurora replay prepare bug.aurbug              # build reconstruction package + reconstruction.json
+aurora replay run incident.aurora --environment=recorded \
+  --memory-limit 512MiB --cpu-limit 1 --pid-limit 128 --disk-limit 64MiB --cpu-seconds 30
+```
+
+- **Extended environment snapshot** ([envsnap.artha](../src/toolchain/envsnap.artha)): adds CPU `governor` and `max_mhz`, memory PSI `pressure_some_avg10`, normalized GPU `vendor`/`driver`, sanitized `locale` and `timezone`, and read-only `rlimits` — still excluding hostnames, usernames, credentials, machine IDs, and unrestricted env vars.
+- **Dependency classification**: `EXACT_MATCH`, `COMPATIBLE_SUBSTITUTE`, `VERSION_MISMATCH`, `MISSING`, `UNVERIFIED`. Never silently substitutes a different library version, never downloads from URLs inside a report, and never modifies the host installation.
+- **Isolation backends**: probes `linux_ns` (`unshare`), `bwrap`, `docker`, `systemd-run`, and `cgroup_v2`. Distinguishes userspace container/namespace isolation from full OS/kernel reconstruction (`vm_backend` interface is `DEFERRED`).
+- **Enforced limits** ([aurora_replay_transport.c](../native/aurora_replay_transport.c)): `replay_isolate_v2` verifies user/network namespaces, `sched_setaffinity`, `RLIMIT_AS`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`, and `RLIMIT_CPU` before launch and fails closed on failure.
+- **Cache**: verified `reconstruction.json` plans are cached under `$XDG_CACHE_HOME/aurora/reconstruct/<sha256>/`, keyed by host arch, build fingerprint, dependency inventory, constraints, and backend.
+- **Inspector integration**: the standalone Inspector includes a **Reconstruct** tab displaying backend capabilities, recorded-vs-host comparisons (`Matched`, `Approximated`, `Mismatched`, `Unavailable`, `Unverified`), dependency checks, limitations, and manual next-step commands. Opening a report never runs the app or downloads dependencies.
+
 ---
 
 ## Historical design and Python reference
