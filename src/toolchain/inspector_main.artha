@@ -1,0 +1,134 @@
+// Standalone Aurora Replay Inspector executable (zero arthac, zero project discovery, zero ports).
+// Usage:
+//   aurora-inspector [report.aurbug]
+//   aurora-inspector --decode <report.aurbug> <out_dir>
+//   aurora-inspector --text <report.aurbug>
+//   aurora-inspector --json <report.aurbug>
+
+import artha.core.option
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import util
+import inspector
+import replay
+
+extern "C":
+    fn i32 aurora_inspector_gui_run(*const u8 self_exe, usize self_len, *const u8 assets_dir, usize assets_len, *const u8 icon_path, usize icon_len, *const u8 initial_report, usize report_len)
+
+fn str arg(i32 i):
+    match(arg_at(i)):
+        case Option.Some(s):
+            return move s
+        case Option.None:
+            return ""
+    return ""
+
+fn str find_assets_dir(str self_exe):
+    match(get_env("AURORA_INSPECTOR_ASSETS")):
+        case Option.Some(p):
+            if(exists(join(p, "index.html"))):
+                return move p
+        case Option.None:
+            int _n = 0
+    str exe_dir = parent(self_exe)
+    str c1 = join(exe_dir, "inspector-assets")
+    if(exists(join(c1, "index.html"))):
+        return move c1
+    str root = parent(exe_dir)
+    str c2 = join(root, "src/inspector")
+    if(exists(join(c2, "index.html"))):
+        return move c2
+    match(get_env("AURORA_HOME")):
+        case Option.Some(h):
+            str c3 = join(h, "src/inspector")
+            if(exists(join(c3, "index.html"))):
+                return move c3
+        case Option.None:
+            int _n2 = 0
+    return ""
+
+fn str find_icon_path(str self_exe):
+    str exe_dir = parent(self_exe)
+    str c1 = join(exe_dir, "aurora-icon.svg")
+    if(exists(c1)):
+        return move c1
+    str c2 = join(parent(exe_dir), "docs/assets/aurora-icon.svg")
+    if(exists(c2)):
+        return move c2
+    return ""
+
+fn int main():
+    i32 argc = args_count()
+    str self_exe = ""
+    match(canonicalize("/proc/self/exe")):
+        case Result.Ok(p):
+            self_exe = move p
+        case Result.Err(_):
+            self_exe = arg(0)
+    if(argc >= 2):
+        str a1 = arg(1)
+        if(a1 == "--help" or a1 == "-h"):
+            output("aurora-inspector — Standalone offline Aurora Replay Inspector")
+            output("")
+            output("Usage:")
+            output("  aurora-inspector [report.aurbug]       Open GUI (file picker if omitted)")
+            output("  aurora-inspector --text <report>       Print text summary (headless)")
+            output("  aurora-inspector --json <report>       Print JSON summary (headless)")
+            output("  aurora-inspector --decode <in> <dir>   Validate and unpack for GUI")
+            output("  aurora-inspector --version")
+            return 0
+        if(a1 == "--version" or a1 == "-V"):
+            output("aurora-inspector 0.3.0")
+            return 0
+        if(a1 == "--decode"):
+            if(argc != 4):
+                output("error: usage: aurora-inspector --decode <report.aurbug> <out_dir>")
+                return 2
+            match(decode_aurbug_to_dir(arg(2), arg(3))):
+                case Result.Ok(_):
+                    return 0
+                case Result.Err(e):
+                    output("error: {e}")
+                    return 3
+        if(a1 == "--text"):
+            if(argc != 3):
+                output("error: usage: aurora-inspector --text <report.aurbug>")
+                return 2
+            match(inspect_aurbug(arg(2))):
+                case Result.Ok(txt):
+                    output(txt)
+                    return 0
+                case Result.Err(e):
+                    output("error: {e}")
+                    return 3
+        if(a1 == "--json"):
+            if(argc != 3):
+                output("error: usage: aurora-inspector --json <report.aurbug>")
+                return 2
+            match(inspect_aurbug_json(arg(2))):
+                case Result.Ok(txt):
+                    output(txt)
+                    return 0
+                case Result.Err(e):
+                    output("error: {e}")
+                    return 3
+    str initial = ""
+    if(argc == 2):
+        initial = arg(1)
+    elif(argc > 2):
+        output("error: unexpected arguments; run 'aurora-inspector --help'")
+        return 2
+    str assets = find_assets_dir(self_exe)
+    if(assets.len() == 0usize):
+        output("error: inspector UI assets not found. Set AURORA_INSPECTOR_ASSETS or reinstall Aurora.")
+        return 1
+    str icon = find_icon_path(self_exe)
+    Slice[u8] sb = self_exe.as_slice()
+    Slice[u8] ab = assets.as_slice()
+    Slice[u8] ib = icon.as_slice()
+    Slice[u8] rb = initial.as_slice()
+    unsafe:
+        return aurora_inspector_gui_run(sb.as_ptr(), sb.length, ab.as_ptr(), ab.length, ib.as_ptr(), ib.length, rb.as_ptr(), rb.length)
+    return 1

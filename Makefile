@@ -31,20 +31,30 @@ NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_net.o $(SAN_DIR)/au
 .PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-replay-send test-native-replay examples test-integration test bench ci clean
 
 CLI := build/aurora
-TOOLCHAIN := $(filter-out src/toolchain/replay_send.artha,$(wildcard src/toolchain/*.artha))
+INSPECTOR := build/aurora-inspector
+TOOLCHAIN := $(filter-out src/toolchain/replay_send.artha src/toolchain/inspector_main.artha,$(wildcard src/toolchain/*.artha))
+WEBKIT_OK := $(shell pkg-config --exists gtk+-3.0 webkit2gtk-4.1 2>/dev/null && echo 1 || echo 0)
+WEBKIT_CFLAGS := $(shell pkg-config --cflags gtk+-3.0 webkit2gtk-4.1 2>/dev/null)
+WEBKIT_LIBS := $(shell pkg-config --libs gtk+-3.0 webkit2gtk-4.1 2>/dev/null)
 PREFIX ?= $(HOME)/.local
 export ARTHAC
 
-.PHONY: bootstrap install test-toolchain test-showcase test-flagship
+.PHONY: bootstrap install test-toolchain test-showcase test-flagship inspector
 all: bootstrap check-deps build-native examples
 
+ifeq ($(WEBKIT_OK),1)
+bootstrap: $(CLI) $(INSPECTOR) build/aurora-replay-capture build/aurora-replay-export
+else
 bootstrap: $(CLI) build/aurora-replay-capture build/aurora-replay-export
+endif
+
+inspector: $(INSPECTOR)
 
 ARTHA_STDLIB ?= $(abspath ../torsu/stdlib)
 SHIMS := $(addprefix build/stdlib/,artha_sys_linux.o artha_crypto.o artha_compress.o artha_tls.o)
 build/stdlib/%.o: $(ARTHA_STDLIB)/native/%.c $(ARTHA_STDLIB)/native/artha_sys.h
 	@mkdir -p build/stdlib
-	$(CC) -O2 -fPIC -D_GNU_SOURCE -c $< -o $@
+	$(CC) -O2 -ffunction-sections -fdata-sections -fPIC -D_GNU_SOURCE -c $< -o $@
 
 build/libartha-runtime.a: $(SHIMS)
 	ar rcs $@ $^
@@ -55,6 +65,13 @@ $(CLI): $(TOOLCHAIN) build/libartha-runtime.a native/aurora_replay_transport.c n
 	$(ARTHAC) src/toolchain/main.artha --verify-ir --opt=dev --emit-obj -o $@.o
 	$(CC) -O2 -D_GNU_SOURCE $(LLHTTP_CFLAGS) $@.o native/aurora_replay_transport.c native/aurora_http.c build/libartha-runtime.a $(LINKER) $(LLHTTP_LIBS) -lm -lpthread -lcrypto -lz -o $@
 
+$(INSPECTOR): src/toolchain/inspector_main.artha $(TOOLCHAIN) build/libartha-runtime.a native/aurora_inspector_host.c native/aurora_sys.c native/aurora_sys.h
+	@mkdir -p build
+	$(ARTHAC) src/toolchain/inspector_main.artha --verify-ir --opt=dev --emit-obj -o $@.o
+	$(CC) -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Inative $(WEBKIT_CFLAGS) -c native/aurora_inspector_host.c -o build/aurora_inspector_host.o
+	$(CC) -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Inative -c native/aurora_sys.c -o build/aurora_sys_insp.o
+	$(CC) -O2 -D_GNU_SOURCE $@.o build/aurora_inspector_host.o build/aurora_sys_insp.o build/libartha-runtime.a $(LINKER) -Wl,--gc-sections $(WEBKIT_LIBS) -lm -lpthread -lcrypto -lz -o $@
+
 build/aurora-replay-%: src/toolchain/replay_%.artha $(TOOLCHAIN)
 	@mkdir -p build
 	$(ARTHAC) $< --verify-ir --opt=dev -o $@
@@ -63,6 +80,7 @@ build/aurora-replay-%: src/toolchain/replay_%.artha $(TOOLCHAIN)
 install: bootstrap
 	install -d "$(PREFIX)/bin"
 	ln -sfn "$(CURDIR)/$(CLI)" "$(PREFIX)/bin/aurora"
+	if [ -x "$(CURDIR)/$(INSPECTOR)" ]; then ln -sfn "$(CURDIR)/$(INSPECTOR)" "$(PREFIX)/bin/aurora-inspector"; fi
 
 test-flagship: bootstrap
 	$(PYTHON) tests/unit/test_flagship_tooling.py

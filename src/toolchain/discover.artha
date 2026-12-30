@@ -1,0 +1,123 @@
+// Centralized Aurora project discovery and safe clean (no recursive unrelated search).
+// Resolution order:
+//   1. Explicit project path supplied by the developer.
+//   2. Current directory containing aurora.toml.
+//   3. Nearest parent directory containing aurora.toml.
+
+import artha.core.option
+import artha.fs
+import artha.path
+import artha.string
+import util
+import manifest
+
+fn bool is_regular_manifest(str dir):
+    str mpath = join(dir, "aurora.toml")
+    match(symlink_metadata(mpath)):
+        case Result.Ok(md):
+            return md.is_file()
+        case Result.Err(_):
+            return false
+    return false
+
+pub fn Result[str, str] discover_project(str explicit_path):
+    if(explicit_path.len() > 0usize):
+        match(canonicalize(explicit_path)):
+            case Result.Err(_):
+                return Result::[str, str].Err("project directory not found: {explicit_path}")
+            case Result.Ok(resolved):
+                match(metadata(resolved)):
+                    case Result.Err(_):
+                        return Result::[str, str].Err("project directory is unreadable: {explicit_path}")
+                    case Result.Ok(md):
+                        if(not md.is_dir()):
+                            return Result::[str, str].Err("project path is not a directory: {explicit_path}")
+                        return Result::[str, str].Ok(move resolved)
+    str cur = ""
+    match(canonicalize(".")):
+        case Result.Err(_):
+            return Result::[str, str].Err("cannot determine current directory")
+        case Result.Ok(cwd):
+            cur = move cwd
+    usize depth = 0usize
+    while(depth < 64usize):
+        if(is_regular_manifest(cur)):
+            return Result::[str, str].Ok(move cur)
+        str up = parent(cur)
+        if(up.len() == 0usize or up == cur):
+            break
+        cur = move up
+        depth += 1usize
+    return Result::[str, str].Err("no Aurora project found (no aurora.toml in the current directory or its parents). Run inside a project or pass a project path.")
+
+pub fn str infer_default_target(str project_dir):
+    match(load_manifest(project_dir)):
+        case Result.Ok(m):
+            if(m.model == "desktop"):
+                return "desktop"
+        case Result.Err(_):
+            return "web"
+    return "web"
+
+fn remove_if_exists(str p, bool dry_run, inout i64 removed):
+    if(not exists_no_follow(p)):
+        return
+    if(dry_run):
+        output("[aurora:clean] would remove {p}")
+        removed += 1i64
+        return
+    match(symlink_metadata(p)):
+        case Result.Err(_):
+            return
+        case Result.Ok(md):
+            if(md.is_dir()):
+                match(remove_dir_all(p)):
+                    case Result.Ok(_):
+                        output("[aurora:clean] removed {p}")
+                        removed += 1i64
+                    case Result.Err(e):
+                        output("[aurora:clean] warning: failed to remove {p}: {io_error_message(e)}")
+            else:
+                match(remove_file(p)):
+                    case Result.Ok(_):
+                        output("[aurora:clean] removed {p}")
+                        removed += 1i64
+                    case Result.Err(e):
+                        output("[aurora:clean] warning: failed to remove {p}: {io_error_message(e)}")
+
+// Removes only Aurora-owned generated build outputs and cache directories.
+// Never touches src/, public/, templates/, contracts/, aurora.toml, or user source files.
+pub fn Result[int, str] clean_project(str repo_root, str project_dir, bool dry_run):
+    str dir_name = file_name(project_dir)
+    str mf_name = clone_str(dir_name)
+    str cache_rel = ".aurora-cache"
+    match(load_manifest(project_dir)):
+        case Result.Ok(m):
+            mf_name = clone_str(m.name)
+            cache_rel = clone_str(m.aot.cache_dir)
+        case Result.Err(e):
+            return Result::[int, str].Err(move e)
+    i64 removed = 0i64
+    StrList profiles = split_ws_list("dev release san")
+    usize i = 0usize
+    while(i < profiles.len()):
+        str tag = profiles.get(i)
+        i += 1usize
+        str bdir = join(join(repo_root, "build"), tag)
+        remove_if_exists(join(bdir, dir_name), dry_run, removed)
+        remove_if_exists(join(bdir, "{dir_name}-desktop"), dry_run, removed)
+        remove_if_exists(join(bdir, "{dir_name}-assets"), dry_run, removed)
+        remove_if_exists(join(bdir, "{dir_name}-desktop-assets"), dry_run, removed)
+        remove_if_exists(join(join(bdir, "aot"), mf_name), dry_run, removed)
+        remove_if_exists(join(join(bdir, "stage"), dir_name), dry_run, removed)
+        remove_if_exists(join(join(bdir, "desktop-generated"), dir_name), dry_run, removed)
+        remove_if_exists(join(join(bdir, "desktop-generated"), mf_name), dry_run, removed)
+    if(cache_rel.len() > 0usize and not starts_with(cache_rel, "/") and not contains(cache_rel, "..") and cache_rel != "." and cache_rel != "src" and cache_rel != "public" and cache_rel != "templates" and cache_rel != "contracts"):
+        remove_if_exists(join(project_dir, cache_rel), dry_run, removed)
+    if(removed == 0i64):
+        output("[aurora:clean] nothing to clean for {dir_name}")
+    elif(dry_run):
+        output("[aurora:clean] dry run: {removed} artifact path(s) matched")
+    else:
+        output("[aurora:clean] cleaned {removed} artifact path(s) for {dir_name}")
+    return Result::[int, str].Ok(0)

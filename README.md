@@ -119,7 +119,28 @@ Replay lets a person report a bug with a recording of what they did, not just a 
 enabled = true
 ```
 
-Apps can offer a recording button through the `replay.toggle` capability. Review the summary and masked screenshots before saving. The native toolchain rejects `auto_send = true`. Use `aurora replay inspect-bug report.aurbug` for a text summary or `aurora replay open report.aurbug` to open the Fusion Inspector. HTTP reproduction uses a separate `.aurora` fixture.
+Apps can offer a recording button through the `replay.toggle` capability. Review the summary and masked screenshots before saving. The native toolchain rejects `auto_send = true`. Use `aurora inspect report.aurbug` to open the standalone Aurora Replay Inspector (or `aurora inspect` for a file picker and drag-and-drop), `aurora inspect --text report.aurbug` / `--json` for headless output, or `aurora replay inspect-bug report.aurbug`. Run `aurora associations install` on Linux to register double-click support for `.aurbug` files. HTTP reproduction uses a separate `.aurora` fixture.
+
+### Simplified CLI
+
+Project-dependent commands discover `aurora.toml` automatically (explicit path > current directory > nearest parent):
+
+```bash
+aurora new myapp
+cd myapp
+aurora dev
+aurora build            # or --desktop / --web
+aurora run
+aurora contracts        # defaults to check
+aurora aot
+aurora audit
+aurora doctor
+aurora clean            # removes generated build artifacts only
+aurora inspect bug.aurbug
+aurora replay prepare incident.aurora
+aurora replay run incident.aurora
+aurora completions bash # or fish / zsh
+```
 
 Full design and limits: [docs/REPLAY.md](docs/REPLAY.md).
 

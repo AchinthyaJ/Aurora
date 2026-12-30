@@ -1,0 +1,176 @@
+// Optional .aurbug desktop file association manager.
+// Linux XDG implementation is active here; Windows and macOS hooks define a clean seam
+// without interfering with cross-platform Fusion adapters owned elsewhere.
+
+import artha.core.option
+import artha.fs
+import artha.path
+import artha.process
+import artha.string
+import envsnap
+import util
+
+pub fn str aurbug_mime_type():
+    return "application/x-aurora-bugreport"
+
+// Platform seam: future Windows (HKCU\Software\Classes\.aurbug) and macOS
+// (CFBundleDocumentTypes / UTExportedTypeDeclarations) adapters plug in here.
+pub fn str file_assoc_platform():
+    return host_os()
+
+fn str xdg_data_home():
+    match(get_env("XDG_DATA_HOME")):
+        case Option.Some(p):
+            if(starts_with(p, "/")):
+                return move p
+        case Option.None:
+            int _n = 0
+    match(get_env("HOME")):
+        case Option.Some(h):
+            if(starts_with(h, "/")):
+                return join(h, ".local/share")
+        case Option.None:
+            int _nh = 0
+    return ""
+
+fn str escape_desktop_exec_arg(str path):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_byte(34u8)
+    Slice[u8] bs = path.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c == 34u8 or c == 92u8 or c == 36u8 or c == 96u8):
+            sb.push_byte(92u8)
+        sb.push_byte(c)
+        i += 1usize
+    sb.push_byte(34u8)
+    return sb.to_str()
+
+fn run_optional_db_update(str tool, str dir):
+    if(not has_executable(tool)):
+        return
+    StrList args = StrList.new()
+    args.push(dir)
+    run_cmd(tool, args)
+
+pub fn str find_inspector_binary(str repo_root):
+    match(canonicalize("/proc/self/exe")):
+        case Result.Ok(exe):
+            str sib = join(parent(exe), "aurora-inspector")
+            if(exists(sib)):
+                return move sib
+        case Result.Err(_):
+            int _n = 0
+    str cand = join(repo_root, "build/aurora-inspector")
+    if(exists(cand)):
+        return move cand
+    return ""
+
+pub fn Result[int, str] install_aurbug_association(str repo_root):
+    if(file_assoc_platform() != "linux"):
+        return Result::[int, str].Err("file association installation is currently implemented for Linux XDG desktops only (Windows/macOS interface deferred)")
+    str data_dir = xdg_data_home()
+    if(data_dir.len() == 0usize):
+        return Result::[int, str].Err("cannot resolve XDG_DATA_HOME or HOME")
+    str insp = find_inspector_binary(repo_root)
+    if(insp.len() == 0usize):
+        return Result::[int, str].Err("aurora-inspector binary not found; run 'make bootstrap' first")
+    str abs_insp = clone_str(insp)
+    match(canonicalize(insp)):
+        case Result.Ok(c):
+            abs_insp = move c
+        case Result.Err(_):
+            int _nc = 0
+    str mime_dir = join(data_dir, "mime/packages")
+    str apps_dir = join(data_dir, "applications")
+    str icon_dir = join(data_dir, "icons/hicolor/scalable/apps")
+    create_dir_all(mime_dir)
+    create_dir_all(apps_dir)
+    create_dir_all(icon_dir)
+
+    StringBuilder mxml = StringBuilder.new()
+    mxml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    mxml.push_str("<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n")
+    mxml.push_str("  <mime-type type=\"{aurbug_mime_type()}\">\n")
+    mxml.push_str("    <comment>Aurora Replay Bug Report</comment>\n")
+    mxml.push_str("    <glob pattern=\"*.aurbug\"/>\n")
+    mxml.push_str("    <magic priority=\"80\">\n")
+    mxml.push_str("      <match type=\"string\" value=\"AURBUG1\\n\" offset=\"0\"/>\n")
+    mxml.push_str("    </magic>\n")
+    mxml.push_str("    <icon name=\"aurora\"/>\n")
+    mxml.push_str("  </mime-type>\n")
+    mxml.push_str("</mime-info>\n")
+    str mime_xml = mxml.to_str()
+
+    StringBuilder desk = StringBuilder.new()
+    desk.push_str("[Desktop Entry]\n")
+    desk.push_str("Type=Application\n")
+    desk.push_str("Name=Aurora Replay Inspector\n")
+    desk.push_str("Comment=Inspect Aurora .aurbug diagnostic bundles offline\n")
+    desk.push_str("Exec={escape_desktop_exec_arg(abs_insp)} %f\n")
+    desk.push_str("Icon=aurora\n")
+    desk.push_str("Terminal=false\n")
+    desk.push_str("Categories=Development;Debugger;\n")
+    desk.push_str("MimeType={aurbug_mime_type()};\n")
+    desk.push_str("StartupWMClass=aurora-inspector\n")
+    str desktop_entry = desk.to_str()
+
+    str mime_path = join(mime_dir, "aurora-bugreport.xml")
+    str desk_path = join(apps_dir, "aurora-inspector.desktop")
+    str icon_src = join(repo_root, "docs/assets/aurora-icon.svg")
+    str icon_dst = join(icon_dir, "aurora.svg")
+    try write_private_file(mime_path, mime_xml.as_slice())
+    try write_private_file(desk_path, desktop_entry.as_slice())
+    set_permissions(mime_path, 420u32) // 0644
+    set_permissions(desk_path, 420u32) // 0644
+    if(exists(icon_src)):
+        match(copy_file(icon_src, icon_dst)):
+            case Result.Ok(_):
+                set_permissions(icon_dst, 420u32)
+            case Result.Err(_):
+                int _ni = 0
+    run_optional_db_update("update-mime-database", join(data_dir, "mime"))
+    run_optional_db_update("update-desktop-database", apps_dir)
+    output("[aurora] installed .aurbug file association:")
+    output("  mime    : {mime_path}")
+    output("  desktop : {desk_path}")
+    output("  icon    : {icon_dst}")
+    return Result::[int, str].Ok(0)
+
+pub fn Result[int, str] uninstall_aurbug_association():
+    if(file_assoc_platform() != "linux"):
+        return Result::[int, str].Err("file association removal is currently implemented for Linux XDG desktops only")
+    str data_dir = xdg_data_home()
+    if(data_dir.len() == 0usize):
+        return Result::[int, str].Err("cannot resolve XDG_DATA_HOME or HOME")
+    str mime_path = join(data_dir, "mime/packages/aurora-bugreport.xml")
+    str desk_path = join(data_dir, "applications/aurora-inspector.desktop")
+    str icon_dst = join(data_dir, "icons/hicolor/scalable/apps/aurora.svg")
+    if(exists_no_follow(mime_path)):
+        remove_file(mime_path)
+    if(exists_no_follow(desk_path)):
+        remove_file(desk_path)
+    if(exists_no_follow(icon_dst)):
+        remove_file(icon_dst)
+    run_optional_db_update("update-mime-database", join(data_dir, "mime"))
+    run_optional_db_update("update-desktop-database", join(data_dir, "applications"))
+    output("[aurora] removed .aurbug file association")
+    return Result::[int, str].Ok(0)
+
+pub fn Result[int, str] status_aurbug_association():
+    if(file_assoc_platform() != "linux"):
+        output("platform: {file_assoc_platform()} (not implemented)")
+        return Result::[int, str].Ok(0)
+    str data_dir = xdg_data_home()
+    if(data_dir.len() == 0usize):
+        return Result::[int, str].Err("cannot resolve XDG_DATA_HOME or HOME")
+    str mime_path = join(data_dir, "mime/packages/aurora-bugreport.xml")
+    str desk_path = join(data_dir, "applications/aurora-inspector.desktop")
+    str icon_dst = join(data_dir, "icons/hicolor/scalable/apps/aurora.svg")
+    bool installed = exists(mime_path) and exists(desk_path)
+    output("installed: {installed}")
+    output("mime     : {mime_path}")
+    output("desktop  : {desk_path}")
+    output("icon     : {icon_dst}")
+    return Result::[int, str].Ok(0)

@@ -17,6 +17,7 @@ import redaction
 import replay
 import replay_schema
 import envsnap
+import discover
 import bugreport (render_bugreport_html)
 
 fn str arg(i32 i):
@@ -356,8 +357,9 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
             checks.push(v)
         else:
             return Result::[int,str].Err("unsupported option: {key}")
+    project = try discover_project(project)
     if(not exists(project) or (profile != "dev" and profile != "release") or duration < 1i64 or duration > 3600i64):
-        return Result::[int,str].Err("invalid --project, --profile or --max-duration")
+        return Result::[int,str].Err("invalid project, --profile or --max-duration")
     if(recording):
         return record(project,profile,dest,binary,listen,upstream,max_rows,max_bytes,off,allow,bodies)
     if((expect != "" and expect != "reproduce" and expect != "fixed") or (expect == "fixed" and checks.len() == 0usize) or (expect == "reproduce" and checks.len() > 0usize)):

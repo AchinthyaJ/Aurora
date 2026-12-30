@@ -873,6 +873,21 @@ pub fn int cmd_new(str target, str tmpl):
             return 1
         case Result.Ok(_):
             int _ok = 0
+    str mpath = join(target, "aurora.toml")
+    if(not exists_no_follow(mpath)):
+        str pname = file_name(strip_trailing_slash(target))
+        if(pname.len() == 0usize):
+            pname = "aurora-app"
+        StringBuilder mb = StringBuilder.new()
+        mb.push_str("schema = 1\n")
+        mb.push_str("name = {escape_json_str(pname)}\n")
+        mb.push_str("model = {escape_json_str(tmpl)}\n")
+        match(write_private_file(mpath, mb.to_str().as_slice())):
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+            case Result.Ok(_):
+                set_permissions(mpath, 420u32)
     output("[aurora] created {tmpl} project at {target}")
     return 0
 

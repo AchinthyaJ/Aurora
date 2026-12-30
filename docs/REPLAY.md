@@ -40,12 +40,18 @@ The native proxy handles one HTTP exchange per downstream connection. It uses Au
 Enable `[replay] enabled = true` in the project manifest and rebuild with `--desktop`. Recording starts through the application shortcut or an authorized `replay.toggle` control. F10 captures the visible application WebView only. The capture helper validates the PNG and masks configured rectangles before storage. Stop to review the event count and sanitized previews. Add a note if desired. Screenshot inclusion starts unchecked. Canceling or closing the app leaves local session data without automatically exporting it. The native build refuses automatic sending.
 
 ```bash
+aurora inspect report.aurbug          # standalone GUI (file picker if omitted)
+aurora inspect --text report.aurbug   # headless text summary
+aurora inspect --json report.aurbug   # headless JSON summary
 aurora replay inspect-bug report.aurbug
 aurora replay zip report.aurbug --out report.zip
 aurora replay unzip report.zip --out restored.aurbug
+aurora associations install           # optional Linux .aurbug double-click association
 ```
 
-The ZIP must contain exactly `report.aurbug`. Use fresh output paths. For an interactive review, `aurora replay open report.aurbug` **opens a desktop window**. The Inspector uses installed Fusion assets, displays text and revalidated images, and ignores imported HTML. Resource graphs show cumulative process CPU time and peak RSS samples, excluding separate WebKit processes. Library comparisons resolve local sonames and compare file digests. Missing metadata stays unverified. The Inspector needs the local desktop build dependencies.
+The ZIP must contain exactly `report.aurbug`. Use fresh output paths. `aurora inspect` launches the pre-built standalone `aurora-inspector` desktop window directly (zero `arthac`, zero project discovery, zero network access, zero source project required). It supports launching with no argument (file picker), drag-and-drop of `.aurbug` files, opening additional reports from within the window, and isolated subprocess decoding. The Inspector uses installed Fusion assets, displays text and revalidated images, marks missing metadata unavailable, and ignores imported HTML. Resource graphs show host-process counters (`cpu_ms`, user/sys CPU, peak/current RSS, VmSize, threads, open FDs, page faults, and context switches), excluding separate WebKit processes. Library comparisons resolve local sonames and compare file digests.
+
+For HTTP reproduction, `aurora replay prepare <bundle>` and `aurora replay run <bundle>` automatically discover the nearest `aurora.toml` when `--project` is omitted.
 
 ### Status and earlier reference
 
