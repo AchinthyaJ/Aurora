@@ -410,6 +410,8 @@ details[open] summary { margin-bottom: .75rem; }
 .lightbox-stage.zoomed img { max-width: none; max-height: none; cursor: zoom-out; }
 
 .empty-msg { color: var(--muted); font-style: italic; margin: .5rem 0 0; }
+.tip-line { margin: .6rem 0 0; }
+.hint-line { margin: 1rem 0 0 !important; }
 
 .btn-primary {
   background: var(--teal);

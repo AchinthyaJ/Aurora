@@ -11,17 +11,64 @@
   const isNum = v => typeof v === 'number' && Number.isFinite(v);
   const clear = id => { const n = byId(id); if (n) n.textContent = ''; };
 
+  // Plain-English labels for technical values
+  const STATUS_LABEL = {
+    FAILED: 'Failed',
+    INTERRUPTED: 'Stopped early',
+    TIMED_OUT: 'Timed out',
+    STARTED: 'Started',
+    COMPLETED: 'Done',
+    UNKNOWN: 'Unknown',
+    MATCH: 'Same',
+    MISMATCH: 'Different',
+    MISSING: 'Not installed',
+    UNVERIFIED: 'Could not check',
+  };
+  const KIND_LABEL = {
+    recording: 'Recording',
+    page_load: 'Page load',
+    window_state: 'Window',
+    window_resize: 'Resize',
+    web_process: 'App engine',
+    ipc: 'App action',
+    navigation: 'Navigation',
+    asset: 'File load',
+    settings: 'Settings',
+    screenshot: 'Screenshot',
+    application_shutdown: 'App closed',
+    lifecycle: 'App state',
+  };
+  const TREND_LABEL = {
+    growing: 'Rising',
+    flat: 'Steady',
+    decreasing: 'Dropping',
+    unknown: 'Not enough data',
+  };
+  const EXCLUDED_LABEL = {
+    cookies_and_auth: 'Cookies & logins',
+    http_traffic: 'Web requests',
+    ipc_payloads: 'Message contents',
+    console_text: 'Console logs',
+    environment_variables: 'System settings',
+    user_identifiers: 'Your name & PC name',
+    non_system_paths: 'Private folders',
+  };
+  const friendlyStatus = s => STATUS_LABEL[s] || s || 'Unknown';
+  const friendlyKind = k => KIND_LABEL[k] || (k ? k.replace(/_/g, ' ') : 'Other');
+  const friendlyTrend = t => TREND_LABEL[t] || 'Not enough data';
+  const friendlyYesNo = b => b === true ? 'Yes' : (b === false ? 'No' : 'Not recorded');
+
   function fmtBytes(b) {
     if (!isNum(b) || b < 0) return '—';
     if (b < 1024) return b + ' B';
-    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KiB';
-    if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MiB';
-    return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+    if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+    return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   }
   function fmtKib(k) { return isNum(k) && k >= 0 ? fmtBytes(k * 1024) : '—'; }
   function fmtDurSec(s) {
     if (!isNum(s) || s < 0) return '—';
-    if (s < 60) return s.toFixed(s < 10 ? 2 : 1) + 's';
+    if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + ' sec';
     const m = Math.floor(s / 60);
     const rem = Math.floor(s % 60);
     if (m < 60) return m + 'm ' + rem + 's';
@@ -30,12 +77,11 @@
   }
   function fmtShortHash(h) {
     const s = safeStr(h, 128);
-    return s.length > 16 ? s.slice(0, 12) + '…' + s.slice(-4) : (s || '—');
+    return s.length > 16 ? s.slice(0, 10) + '…' + s.slice(-4) : (s || '—');
   }
   function colorTypeName(ct, bd) {
-    const map = { 0: 'Gray', 2: 'RGB', 3: 'Indexed', 4: 'Gray+A', 6: 'RGBA' };
-    const name = map[ct] || ('Type ' + ct);
-    return (isNum(bd) && bd > 0 ? bd + '-bit ' : '') + name;
+    const map = { 0: 'Black & white', 2: 'Color', 3: 'Palette image', 4: 'Grayscale', 6: 'Color image' };
+    return map[ct] || 'PNG image';
   }
   function statusPillClass(st) {
     if (st === 'FAILED' || st === 'CRASHED' || st === 'MISSING' || st === 'MISMATCH') return 'pill pill-err';
@@ -47,7 +93,7 @@
   function addKv(dl, key, val, mono) {
     const wrap = el('div', 'kv-item');
     wrap.append(el('dt', '', key));
-    wrap.append(el('dd', mono ? 'mono' : '', (val === undefined || val === null || val === '') ? 'Unavailable' : String(val)));
+    wrap.append(el('dd', mono ? 'mono' : '', (val === undefined || val === null || val === '') ? 'Not recorded' : String(val)));
     dl.append(wrap);
   }
   function addKpi(grid, label, value, sub, tone) {
@@ -76,7 +122,7 @@
     byId('empty-state').hidden = false;
     byId('tabbar').hidden = true;
     byId('main-content').hidden = true;
-    byId('bundle-subtitle').textContent = 'No report loaded · Drop a .aurbug file or click Open';
+    byId('bundle-subtitle').textContent = 'Drop a .aurbug file or click Open';
     const ee = byId('empty-error');
     if (errMsg) {
       ee.textContent = safeStr(errMsg, 500);
@@ -92,7 +138,7 @@
       return;
     }
     const banner = byId('alert-banner');
-    banner.textContent = 'Could not open report: ' + safeStr(errMsg, 500);
+    banner.textContent = 'Could not open that file: ' + safeStr(errMsg, 500);
     banner.hidden = false;
   }
 
@@ -104,7 +150,6 @@
     if (id === 'overview') activeStartupDrawer();
   }
 
-  // Lightbox (registered once)
   function openLightbox(idx) {
     if (!currentImages.length) return;
     lbIdx = (idx + currentImages.length) % currentImages.length;
@@ -115,13 +160,13 @@
     img.src = it.file + '?v=' + Date.now();
     img.alt = it.file;
     byId('lb-stage').classList.remove('zoomed');
-    byId('lb-zoom').textContent = '1:1 Zoom';
+    byId('lb-zoom').textContent = 'Full size';
     byId('lightbox').hidden = false;
   }
   function closeLightbox() { byId('lightbox').hidden = true; }
   function toggleZoom() {
     const zoomed = byId('lb-stage').classList.toggle('zoomed');
-    byId('lb-zoom').textContent = zoomed ? 'Fit' : '1:1 Zoom';
+    byId('lb-zoom').textContent = zoomed ? 'Fit to window' : 'Full size';
   }
   byId('lb-close').addEventListener('click', closeLightbox);
   byId('lb-prev').addEventListener('click', () => openLightbox(lbIdx - 1));
@@ -138,7 +183,7 @@
 
   function renderReport(data) {
     if (!data || typeof data !== 'object') {
-      showEmpty('Report data is empty or invalid.');
+      showEmpty('This report file looks empty or unreadable.');
       return;
     }
     hasReport = true;
@@ -158,7 +203,7 @@
     }
     const kindSel = byId('event-kind');
     kindSel.textContent = '';
-    const allOpt = el('option', '', 'All kinds');
+    const allOpt = el('option', '', 'All types');
     allOpt.value = 'ALL';
     kindSel.append(allOpt);
     byId('event-search').value = '';
@@ -203,18 +248,18 @@
     const subParts = [];
     if (bundle.file_name) subParts.push(safeStr(bundle.file_name, 128));
     if (isNum(bundle.bytes)) subParts.push(fmtBytes(bundle.bytes));
-    if (fusion && fusion.started_utc) subParts.push(safeStr(fusion.started_utc, 32));
-    byId('bundle-subtitle').textContent = subParts.join(' · ') || 'Local diagnostic report';
+    if (fusion && fusion.started_utc) subParts.push(safeStr(fusion.started_utc, 32).replace('T', ' ').replace('Z', ' UTC'));
+    byId('bundle-subtitle').textContent = subParts.join(' · ') || 'Bug report viewer';
 
-    // Tabs
+    // Friendly tabs
     const tabDefs = [
-      { id: 'overview', label: 'Overview' },
-      { id: 'events', label: 'Events', count: events.length, alert: failureEvents.length > 0 },
-      { id: 'resources', label: 'Resources', count: samples.length },
-      { id: 'environment', label: 'Environment' },
-      { id: 'dependencies', label: 'Dependencies', count: compDetail ? compDetail.summary.total : 0, alert: compDetail ? (compDetail.summary.mismatch + compDetail.summary.missing > 0) : false },
+      { id: 'overview', label: 'Summary' },
+      { id: 'events', label: 'Activity', count: events.length, alert: failureEvents.length > 0 },
+      { id: 'resources', label: 'Performance', count: samples.length },
+      { id: 'environment', label: 'Device & App' },
+      { id: 'dependencies', label: 'Libraries', count: compDetail ? compDetail.summary.total : 0, alert: compDetail ? (compDetail.summary.mismatch + compDetail.summary.missing > 0) : false },
       { id: 'screenshots', label: 'Screenshots', count: images.length },
-      { id: 'bundle', label: 'Bundle & Privacy', count: Array.isArray(bundle.entries) ? bundle.entries.length : 0 },
+      { id: 'bundle', label: 'Details & Privacy' },
     ];
     tabButtons = [];
     const tabsEl = byId('tabs');
@@ -232,90 +277,90 @@
       tabsEl.append(btn);
     }
 
-    // Alert banner
+    // Friendly alert banner
     const alerts = [];
-    if (failureEvents.length > 0) alerts.push(failureEvents.length + ' failure/interruption event' + (failureEvents.length === 1 ? '' : 's'));
-    if (dropped > 0) alerts.push(dropped + ' dropped event' + (dropped === 1 ? '' : 's'));
-    if (refused > 0) alerts.push(refused + ' refused screenshot' + (refused === 1 ? '' : 's'));
-    if (compDetail && compDetail.summary.mismatch > 0) alerts.push(compDetail.summary.mismatch + ' library digest mismatch' + (compDetail.summary.mismatch === 1 ? '' : 'es'));
+    if (failureEvents.length > 0) alerts.push(failureEvents.length + ' problem' + (failureEvents.length === 1 ? '' : 's') + ' recorded');
+    if (dropped > 0) alerts.push(dropped + ' step' + (dropped === 1 ? '' : 's') + ' skipped (limit reached)');
+    if (refused > 0) alerts.push(refused + ' screenshot' + (refused === 1 ? '' : 's') + ' skipped');
+    if (compDetail && compDetail.summary.mismatch > 0) alerts.push(compDetail.summary.mismatch + ' library version difference' + (compDetail.summary.mismatch === 1 ? '' : 's'));
     if (alerts.length) {
       const banner = byId('alert-banner');
-      banner.textContent = 'Attention: ' + alerts.join(' · ') + '.';
+      banner.textContent = 'Heads up: ' + alerts.join(' · ') + '.';
       banner.hidden = false;
     }
 
-    // Overview KPIs
+    // Summary KPIs
     const kpiGrid = byId('kpi-grid');
-    addKpi(kpiGrid, 'Duration', fmtDurSec(totalDur), fusion && fusion.stop_reason ? safeStr(fusion.stop_reason, 48) : 'Recorded span', '');
-    addKpi(kpiGrid, 'Events', String(events.length), failureEvents.length + ' failures / interruptions', failureEvents.length > 0 ? 'danger' : '');
-    addKpi(kpiGrid, 'Dropped / Refused', dropped + ' / ' + refused, 'Events / screenshots', (dropped > 0 || refused > 0) ? 'warn' : '');
+    addKpi(kpiGrid, 'Recording length', fmtDurSec(totalDur), fusion && fusion.stop_reason ? safeStr(fusion.stop_reason, 48) : '', '');
+    addKpi(kpiGrid, 'Steps recorded', String(events.length), failureEvents.length > 0 ? (failureEvents.length + ' problem' + (failureEvents.length === 1 ? '' : 's')) : 'No problems', failureEvents.length > 0 ? 'danger' : 'ok');
+    addKpi(kpiGrid, 'Skipped', (dropped + refused) > 0 ? (dropped + ' steps · ' + refused + ' images') : 'None', (dropped + refused) > 0 ? 'Some info could not be saved' : 'Everything captured', (dropped > 0 || refused > 0) ? 'warn' : '');
     const capShots = isNum(redactions.screenshots_captured) ? redactions.screenshots_captured : images.length;
-    addKpi(kpiGrid, 'Screenshots', String(images.length), capShots > images.length ? (capShots + ' captured, ' + (capShots - images.length) + ' omitted') : 'Included in report', '');
+    addKpi(kpiGrid, 'Screenshots', String(images.length), capShots > images.length ? ((capShots - images.length) + ' left out by user') : 'Shared in report', '');
     const peakRss = resSummary && isNum(resSummary.peak_rss_kib) ? resSummary.peak_rss_kib
       : (samples.length ? Math.max(...samples.map(s => isNum(s.peak_rss_kib) ? s.peak_rss_kib : 0)) : -1);
-    addKpi(kpiGrid, 'Peak RSS', peakRss >= 0 ? fmtKib(peakRss) : 'Unavailable',
-      resSummary && resSummary.rss_trend && resSummary.rss_trend !== 'unknown' ? ('Trend: ' + resSummary.rss_trend) : (samples.length + ' samples'),
+    addKpi(kpiGrid, 'Most memory used', peakRss >= 0 ? fmtKib(peakRss) : 'Not recorded',
+      resSummary && resSummary.rss_trend && resSummary.rss_trend !== 'unknown' ? ('Usage: ' + friendlyTrend(resSummary.rss_trend)) : '',
       resSummary && resSummary.rss_trend === 'growing' ? 'warn' : '');
     if (resSummary && isNum(resSummary.cpu_ms_delta)) {
       const util = (isNum(resSummary.duration_ms) && resSummary.duration_ms > 0)
-        ? ((resSummary.cpu_ms_delta / resSummary.duration_ms) * 100).toFixed(1) + '% avg CPU'
-        : 'Single sample';
-      addKpi(kpiGrid, 'CPU delta', resSummary.cpu_ms_delta + ' ms', util, '');
+        ? ((resSummary.cpu_ms_delta / resSummary.duration_ms) * 100).toFixed(1) + '% average'
+        : 'From 1 check';
+      addKpi(kpiGrid, 'CPU used', (resSummary.cpu_ms_delta / 1000).toFixed(2) + ' sec', util, '');
     } else {
-      addKpi(kpiGrid, 'CPU samples', samples.length ? String(samples.length) : 'Unavailable', 'Host process only', '');
+      addKpi(kpiGrid, 'CPU used', 'Not recorded', '', '');
     }
     if (compDetail && compDetail.summary.total > 0) {
       const s = compDetail.summary;
       const tone = (s.mismatch > 0 || s.missing > 0) ? 'warn' : (s.match === s.total ? 'ok' : '');
-      addKpi(kpiGrid, 'Libraries', s.match + '/' + s.total + ' match',
-        s.mismatch + ' mismatch · ' + s.missing + ' missing', tone);
+      addKpi(kpiGrid, 'System libraries', s.match + ' of ' + s.total + ' same',
+        (s.mismatch + s.missing) > 0 ? (s.mismatch + ' different · ' + s.missing + ' missing') : 'All match this PC', tone);
     } else {
-      addKpi(kpiGrid, 'Libraries', 'Unavailable', 'No comparable lock in report', '');
+      addKpi(kpiGrid, 'System libraries', 'Not recorded', '', '');
     }
 
-    // Description & failures spotlight
-    byId('description').textContent = safeStr(data.note, 4000) || 'No description provided by the reporter.';
+    // Description & problems found
+    byId('description').textContent = safeStr(data.note, 4000) || 'The user did not add a note.';
     const failEl = byId('failures');
     if (failureEvents.length === 0) {
-      failEl.append(el('p', 'empty-msg', 'No failure, timeout, or interruption events recorded.'));
+      failEl.append(el('p', 'empty-msg', 'No crashes, errors, or interruptions were recorded.'));
     } else {
       byId('jump-failures').hidden = false;
       for (const fe of failureEvents.slice(0, 8)) {
         const item = el('div', 'failure-item');
-        item.append(el('div', 'mono', (isNum(fe.t_s) ? fe.t_s.toFixed(3) + 's' : '—') + '  ' + safeStr(fe.status, 24) + '  ' + safeStr(fe.kind, 40)));
+        item.append(el('div', 'mono', (isNum(fe.t_s) ? fe.t_s.toFixed(1) + 's' : '—') + ' · ' + friendlyStatus(fe.status) + ' · ' + friendlyKind(fe.kind)));
         if (fe.detail) item.append(el('div', '', safeStr(fe.detail, 240)));
         failEl.append(item);
       }
-      if (failureEvents.length > 8) failEl.append(el('p', 'muted small', '+ ' + (failureEvents.length - 8) + ' more in Events tab.'));
+      if (failureEvents.length > 8) failEl.append(el('p', 'muted small', '+ ' + (failureEvents.length - 8) + ' more in Activity tab.'));
     }
 
-    // Quick snapshot (never substitute local host data!)
+    // At a glance (never substitute local PC values)
     const snapDl = byId('overview-snapshot');
     const hw = env.hardware || {};
     const os = hw.os || {};
     const cpu = hw.cpu || {};
     const mem = hw.memory || {};
     const app = env.application || {};
-    addKv(snapDl, 'Application', (app.name || 'Unavailable') + (app.profile ? ' (' + app.profile + ')' : ''));
-    addKv(snapDl, 'OS / Kernel', (os.pretty_name || os.id || 'Unavailable') + (os.kernel ? ' · ' + os.kernel : ''));
-    addKv(snapDl, 'CPU', (cpu.model || 'Unavailable') + (isNum(cpu.logical_cpus) ? ' (' + cpu.logical_cpus + ' threads)' : ''));
-    addKv(snapDl, 'Memory', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) + (isNum(mem.available_bytes) ? ' (' + fmtBytes(mem.available_bytes) + ' free)' : '') : 'Unavailable');
-    addKv(snapDl, 'Display server', os.display_server || (fusion && fusion.display_backend) || 'Unavailable');
+    addKv(snapDl, 'App', (app.name || 'Not recorded') + (app.profile ? ' (' + app.profile + ' build)' : ''));
+    addKv(snapDl, 'System', (os.pretty_name || os.id || 'Not recorded') + (os.kernel ? ' · kernel ' + os.kernel : ''));
+    addKv(snapDl, 'Processor', (cpu.model || 'Not recorded') + (isNum(cpu.logical_cpus) ? ' (' + cpu.logical_cpus + ' threads)' : ''));
+    addKv(snapDl, 'Memory', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) + (isNum(mem.available_bytes) ? ' (' + fmtBytes(mem.available_bytes) + ' free)' : '') : 'Not recorded');
+    addKv(snapDl, 'Display', os.display_server || (fusion && fusion.display_backend) || 'Not recorded');
     if (fusion) {
-      addKv(snapDl, 'GTK / WebKit', (fusion.gtk_version || '?') + ' / ' + (fusion.webkit_version || '?'), true);
-      if (fusion.window) addKv(snapDl, 'Window', fusion.window.width + '×' + fusion.window.height + ' @ ' + (fusion.window.scale_factor || 1) + 'x', true);
-      addKv(snapDl, 'Recorded (UTC)', fusion.started_utc || 'Unavailable', true);
+      addKv(snapDl, 'Window engine', 'GTK ' + (fusion.gtk_version || '?') + ' / WebKit ' + (fusion.webkit_version || '?'));
+      if (fusion.window) addKv(snapDl, 'Window size', fusion.window.width + '×' + fusion.window.height);
+      addKv(snapDl, 'Recorded on', fusion.started_utc ? fusion.started_utc.replace('T', ' ').replace('Z', ' UTC') : 'Not recorded');
     }
 
     activeStartupDrawer = function () {
       if (!fusion || !fusion.startup_ms) return;
       const st = fusion.startup_ms;
       const stages = [
-        ['GTK init', st.gtk_init],
-        ['WebView init', st.webview_init],
-        ['Load started', st.load_started],
-        ['Load committed', st.load_committed],
-        ['Load finished', st.load_finished],
+        ['Window system', st.gtk_init],
+        ['Browser engine', st.webview_init],
+        ['Page loading', st.load_started],
+        ['Page received', st.load_committed],
+        ['Page finished', st.load_finished],
         ['App ready', st.app_ready],
       ].filter(([, v]) => isNum(v) && v >= 0);
       if (!stages.length) return;
@@ -327,7 +372,7 @@
       canvas.height = padT + stages.length * rowH + padB;
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, W, canvas.height);
-      ctx.font = '12px ui-monospace, Menlo, monospace';
+      ctx.font = '12px system-ui, sans-serif';
       stages.forEach(([label, val], idx) => {
         const y = padT + idx * rowH;
         const barW = Math.max(4, (val / maxV) * (W - padL - padR));
@@ -340,11 +385,11 @@
         ctx.fillRect(padL, y + 5, barW, 14);
         ctx.fillStyle = '#122933';
         ctx.textAlign = 'left';
-        ctx.fillText(val.toFixed(1) + ' ms', padL + barW + 8, y + 16);
+        ctx.fillText(val.toFixed(0) + ' ms', padL + barW + 8, y + 16);
       });
     };
 
-    // Events tab
+    // Activity tab
     let eventStatusFilter = 'ALL';
     let eventSortAsc = true;
     const eventCounts = { ALL: events.length, FAILURES: failureEvents.length };
@@ -355,7 +400,7 @@
       if (ev?.kind) eventKinds.add(safeStr(ev.kind, 48));
     }
     for (const k of Array.from(eventKinds).sort()) {
-      const opt = el('option', '', k);
+      const opt = el('option', '', friendlyKind(k));
       opt.value = k;
       kindSel.append(opt);
     }
@@ -366,7 +411,8 @@
     for (const st of ['ALL', 'FAILURES', 'FAILED', 'INTERRUPTED', 'TIMED_OUT', 'STARTED', 'COMPLETED', 'UNKNOWN']) {
       const count = eventCounts[st] || 0;
       if (st !== 'ALL' && count === 0) continue;
-      const btn = el('button', 'chip', (st === 'FAILURES' ? 'Failures' : st) + ' (' + count + ')');
+      const lbl = st === 'ALL' ? 'All' : (st === 'FAILURES' ? 'Problems' : friendlyStatus(st));
+      const btn = el('button', 'chip', lbl + ' (' + count + ')');
       btn.type = 'button';
       btn.dataset.status = st;
       btn.setAttribute('aria-pressed', st === 'ALL' ? 'true' : 'false');
@@ -400,7 +446,8 @@
         if (eventStatusFilter !== 'ALL' && eventStatusFilter !== 'FAILURES' && st !== eventStatusFilter) return false;
         if (kindF !== 'ALL' && safeStr(ev?.kind, 48) !== kindF) return false;
         if (q) {
-          const hay = [ev?.id, ev?.kind, ev?.status, ev?.detail].map(x => safeStr(x, 256)).join(' ').toLowerCase();
+          const hay = [ev?.id, ev?.kind, friendlyKind(ev?.kind), ev?.status, friendlyStatus(ev?.status), ev?.detail]
+            .map(x => safeStr(x, 256)).join(' ').toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -412,17 +459,17 @@
         const isFail = ['FAILED', 'INTERRUPTED', 'TIMED_OUT'].includes(st);
         const tr = el('tr', 'row-click' + (isFail ? ' row-fail' : ''));
         tr.append(el('td', 'mono muted', String(i + 1)));
-        tr.append(el('td', 'mono', isNum(ev?.t_s) ? ev.t_s.toFixed(3) + 's' : '—'));
+        tr.append(el('td', 'mono', isNum(ev?.t_s) ? ev.t_s.toFixed(1) + 's' : '—'));
         let delta = '—';
         if (isNum(ev?.t_s) && prevT !== null) {
           const dms = Math.round((ev.t_s - prevT) * 1000);
-          delta = (dms >= 0 ? '+' : '') + dms + 'ms';
+          delta = dms >= 1000 ? ('+' + (dms / 1000).toFixed(1) + 's') : ('+' + dms + 'ms');
         }
         tr.append(el('td', 'mono muted', delta));
         const stTd = el('td');
-        stTd.append(el('span', statusPillClass(st), st));
+        stTd.append(el('span', statusPillClass(st), friendlyStatus(st)));
         tr.append(stTd);
-        tr.append(el('td', 'mono', safeStr(ev?.kind, 48)));
+        tr.append(el('td', '', friendlyKind(safeStr(ev?.kind, 48))));
         tr.append(el('td', '', safeStr(ev?.detail, 400)));
         const detailTr = el('tr', 'row-detail');
         detailTr.hidden = true;
@@ -436,45 +483,45 @@
     }
     renderEvents();
 
-    // Resources tab
-    if (resources.scope) byId('resource-scope').textContent = safeStr(resources.scope, 120) + ' (excludes separate WebKit child processes)';
+    // Performance tab
+    byId('resource-scope').textContent = 'Measured for the main app window (excludes browser helper processes)';
     const resKpis = byId('resource-kpis');
-    addKpi(resKpis, 'Samples', String(samples.length), resSummary && isNum(resSummary.duration_ms) ? fmtDurSec(resSummary.duration_ms / 1000) : '', '');
+    addKpi(resKpis, 'Checks taken', String(samples.length), resSummary && isNum(resSummary.duration_ms) ? fmtDurSec(resSummary.duration_ms / 1000) : '', '');
     if (resSummary) {
-      if (isNum(resSummary.cpu_ms_delta)) addKpi(resKpis, 'CPU Delta', resSummary.cpu_ms_delta + ' ms', '', '');
-      if (isNum(resSummary.peak_rss_kib)) addKpi(resKpis, 'Peak RSS', fmtKib(resSummary.peak_rss_kib), resSummary.rss_trend ? 'Trend: ' + resSummary.rss_trend : '', resSummary.rss_trend === 'growing' ? 'warn' : '');
-      if (isNum(resSummary.rss_growth_kib)) addKpi(resKpis, 'RSS Growth', (resSummary.rss_growth_kib >= 0 ? '+' : '-') + fmtKib(Math.abs(resSummary.rss_growth_kib)).replace('—', '0 B'), fmtKib(resSummary.rss_start_kib) + ' → ' + fmtKib(resSummary.rss_end_kib), '');
-      if (isNum(resSummary.max_threads)) addKpi(resKpis, 'Max Threads', String(resSummary.max_threads), '', '');
-      if (isNum(resSummary.max_fds)) addKpi(resKpis, 'Max Open FDs', String(resSummary.max_fds), '', '');
-      if (isNum(resSummary.major_faults_delta)) addKpi(resKpis, 'Major Faults Δ', String(resSummary.major_faults_delta), 'Minor Δ: ' + (resSummary.minor_faults_delta ?? '—'), '');
-      if (isNum(resSummary.ctx_switches_delta)) addKpi(resKpis, 'Ctx Switches Δ', String(resSummary.ctx_switches_delta), '', '');
+      if (isNum(resSummary.cpu_ms_delta)) addKpi(resKpis, 'CPU used', (resSummary.cpu_ms_delta / 1000).toFixed(2) + ' sec', '', '');
+      if (isNum(resSummary.peak_rss_kib)) addKpi(resKpis, 'Most memory used', fmtKib(resSummary.peak_rss_kib), resSummary.rss_trend ? friendlyTrend(resSummary.rss_trend) : '', resSummary.rss_trend === 'growing' ? 'warn' : '');
+      if (isNum(resSummary.rss_growth_kib)) addKpi(resKpis, 'Memory change', (resSummary.rss_growth_kib >= 0 ? '+' : '-') + fmtKib(Math.abs(resSummary.rss_growth_kib)).replace('—', '0 B'), fmtKib(resSummary.rss_start_kib) + ' → ' + fmtKib(resSummary.rss_end_kib), '');
+      if (isNum(resSummary.max_threads)) addKpi(resKpis, 'Most threads', String(resSummary.max_threads), '', '');
+      if (isNum(resSummary.max_fds)) addKpi(resKpis, 'Most open files', String(resSummary.max_fds), '', '');
+      if (isNum(resSummary.major_faults_delta)) addKpi(resKpis, 'Disk reads (faults)', String(resSummary.major_faults_delta), 'In-memory: ' + (resSummary.minor_faults_delta ?? '—'), '');
+      if (isNum(resSummary.ctx_switches_delta)) addKpi(resKpis, 'Task switches', String(resSummary.ctx_switches_delta), '', '');
     }
     byId('resources-raw').textContent = JSON.stringify(resources, null, 2);
 
     const chartDefs = [
-      { title: 'CPU time (cumulative ms)', fmt: v => Math.round(v) + ' ms', series: [
+      { title: 'CPU usage over time', fmt: v => (v / 1000).toFixed(2) + 's', series: [
         { key: 'cpu_ms', label: 'Total CPU', color: '#0a7a70', sw: 'sw-teal' },
-        { key: 'user_cpu_ms', label: 'User CPU', color: '#2563eb', sw: 'sw-blue' },
-        { key: 'sys_cpu_ms', label: 'Sys CPU', color: '#d97706', sw: 'sw-amber' },
+        { key: 'user_cpu_ms', label: 'App work', color: '#2563eb', sw: 'sw-blue' },
+        { key: 'sys_cpu_ms', label: 'System work', color: '#d97706', sw: 'sw-amber' },
       ]},
-      { title: 'Memory footprint (RSS)', fmt: v => fmtKib(v), series: [
-        { key: 'peak_rss_kib', label: 'Peak RSS', color: '#b91c1c', sw: 'sw-red' },
-        { key: 'rss_kib', label: 'Current RSS', color: '#0a7a70', sw: 'sw-teal' },
+      { title: 'Memory usage over time', fmt: v => fmtKib(v), series: [
+        { key: 'peak_rss_kib', label: 'Highest used', color: '#b91c1c', sw: 'sw-red' },
+        { key: 'rss_kib', label: 'Current', color: '#0a7a70', sw: 'sw-teal' },
       ]},
-      { title: 'Virtual memory (VmSize)', fmt: v => fmtKib(v), series: [
-        { key: 'vsize_kib', label: 'VmSize', color: '#7c3aed', sw: 'sw-purple' },
+      { title: 'Reserved memory (virtual)', fmt: v => fmtKib(v), series: [
+        { key: 'vsize_kib', label: 'Reserved', color: '#7c3aed', sw: 'sw-purple' },
       ]},
-      { title: 'Threads & Open File Descriptors', fmt: v => String(Math.round(v)), series: [
+      { title: 'Threads & open files', fmt: v => String(Math.round(v)), series: [
         { key: 'threads', label: 'Threads', color: '#2563eb', sw: 'sw-blue' },
-        { key: 'fds', label: 'Open FDs', color: '#d97706', sw: 'sw-amber' },
+        { key: 'fds', label: 'Open files', color: '#d97706', sw: 'sw-amber' },
       ]},
-      { title: 'Page faults (cumulative)', fmt: v => String(Math.round(v)), series: [
-        { key: 'minor_faults', label: 'Minor', color: '#475569', sw: 'sw-slate' },
-        { key: 'major_faults', label: 'Major', color: '#b91c1c', sw: 'sw-red' },
+      { title: 'Memory page faults', fmt: v => String(Math.round(v)), series: [
+        { key: 'minor_faults', label: 'Fast (in memory)', color: '#475569', sw: 'sw-slate' },
+        { key: 'major_faults', label: 'Slow (from disk)', color: '#b91c1c', sw: 'sw-red' },
       ]},
-      { title: 'Context switches (cumulative)', fmt: v => String(Math.round(v)), series: [
-        { key: 'vol_ctx_switches', label: 'Voluntary', color: '#0a7a70', sw: 'sw-teal' },
-        { key: 'invol_ctx_switches', label: 'Involuntary', color: '#d97706', sw: 'sw-amber' },
+      { title: 'Task switches', fmt: v => String(Math.round(v)), series: [
+        { key: 'vol_ctx_switches', label: 'Normal', color: '#0a7a70', sw: 'sw-teal' },
+        { key: 'invol_ctx_switches', label: 'Forced', color: '#d97706', sw: 'sw-amber' },
       ]},
     ];
     activeChartDrawers = [];
@@ -509,7 +556,7 @@
         const xOf = t => pL + ((t - tMin) / (tMax - tMin)) * plotW;
         const yOf = v => pT + plotH - (v / yMax) * plotH;
         ctx.strokeStyle = '#e2ecee'; ctx.lineWidth = 1; ctx.fillStyle = '#526b75';
-        ctx.font = '11px ui-monospace, Menlo, monospace'; ctx.textAlign = 'right';
+        ctx.font = '11px system-ui, sans-serif'; ctx.textAlign = 'right';
         for (let g = 0; g <= 4; g++) {
           const val = yMax * (g / 4), y = yOf(val);
           ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(W - pR, y); ctx.stroke();
@@ -537,7 +584,7 @@
           const hs = samples[hoverIdx], hx = xOf(hs.t_ms);
           ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1; ctx.setLineDash([4, 3]);
           ctx.beginPath(); ctx.moveTo(hx, pT); ctx.lineTo(hx, pT + plotH); ctx.stroke(); ctx.setLineDash([]);
-          const lines = ['t = ' + (hs.t_ms / 1000).toFixed(2) + 's'];
+          const lines = ['At ' + (hs.t_ms / 1000).toFixed(1) + ' sec'];
           for (const sr of activeSeries) {
             if (isNum(hs[sr.key]) && hs[sr.key] >= 0) {
               ctx.fillStyle = sr.color; ctx.beginPath(); ctx.arc(hx, yOf(hs[sr.key]), 3.5, 0, Math.PI * 2); ctx.fill();
@@ -567,9 +614,9 @@
       canvas.addEventListener('mouseleave', () => draw(null));
       activeChartDrawers.push(draw);
     }
-    if (!activeChartDrawers.length) chartsRoot.append(el('div', 'card', 'No resource samples recorded in this report.'));
+    if (!activeChartDrawers.length) chartsRoot.append(el('div', 'card', 'No performance measurements were saved in this report.'));
 
-    // Environment tab
+    // Device & App tab
     const envCards = byId('env-cards');
     function makeEnvCard(title) {
       const c = el('div', 'card');
@@ -577,27 +624,27 @@
       const dl = el('dl', 'kv-grid'); c.append(h, dl); envCards.append(c);
       return { card: c, dl };
     }
-    const osCard = makeEnvCard('Operating System');
-    addKv(osCard.dl, 'Distribution', os.pretty_name || os.id);
-    addKv(osCard.dl, 'ID / Version', os.id ? (os.id + (os.version_id ? ' ' + os.version_id : '')) : null);
-    addKv(osCard.dl, 'Kernel', os.kernel, true);
-    addKv(osCard.dl, 'Display server', os.display_server);
-    if (isNum(os.uptime_s)) addKv(osCard.dl, 'System uptime', fmtDurSec(os.uptime_s));
-    if (hw.loadavg) addKv(osCard.dl, 'Load average', hw.loadavg, true);
+    const osCard = makeEnvCard('Operating system');
+    addKv(osCard.dl, 'System', os.pretty_name || os.id);
+    addKv(osCard.dl, 'Version', os.id ? (os.id + (os.version_id && os.version_id !== 'UNKNOWN' ? ' ' + os.version_id : '')) : null);
+    addKv(osCard.dl, 'Kernel', os.kernel && os.kernel !== 'UNKNOWN' ? os.kernel : null, true);
+    addKv(osCard.dl, 'Display system', os.display_server && os.display_server !== 'UNKNOWN' ? os.display_server : null);
+    if (isNum(os.uptime_s)) addKv(osCard.dl, 'PC uptime', fmtDurSec(os.uptime_s));
+    if (hw.loadavg) addKv(osCard.dl, 'System load (1 / 5 / 15m)', hw.loadavg, true);
 
     const hwCard = makeEnvCard('Hardware');
-    addKv(hwCard.dl, 'CPU model', cpu.model);
-    addKv(hwCard.dl, 'Architecture', cpu.architecture);
-    addKv(hwCard.dl, 'Cores (logical / physical)', (cpu.logical_cpus ?? '—') + ' / ' + (cpu.physical_cores ?? '—'));
-    addKv(hwCard.dl, 'RAM total', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) : 'Unavailable');
-    if (isNum(mem.available_bytes)) addKv(hwCard.dl, 'RAM available', fmtBytes(mem.available_bytes));
+    addKv(hwCard.dl, 'Processor', cpu.model && cpu.model !== 'UNKNOWN' ? cpu.model : null);
+    addKv(hwCard.dl, 'Chip type', cpu.architecture);
+    addKv(hwCard.dl, 'Cores (virtual / real)', (cpu.logical_cpus ?? '—') + ' / ' + (cpu.physical_cores ?? '—'));
+    addKv(hwCard.dl, 'Memory total', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) : null);
+    if (isNum(mem.available_bytes)) addKv(hwCard.dl, 'Memory free', fmtBytes(mem.available_bytes));
     if (isNum(mem.swap_total_bytes)) addKv(hwCard.dl, 'Swap (free / total)', fmtBytes(mem.swap_free_bytes) + ' / ' + fmtBytes(mem.swap_total_bytes));
     if (isNum(mem.total_bytes) && mem.total_bytes > 0 && isNum(mem.available_bytes)) {
       const prog = el('progress', 'mem-bar');
       prog.max = mem.total_bytes;
       prog.value = Math.max(0, mem.total_bytes - mem.available_bytes);
       hwCard.card.append(prog);
-      hwCard.card.append(el('div', 'muted small', 'System memory used at capture: ' + fmtBytes(mem.total_bytes - mem.available_bytes) + ' of ' + fmtBytes(mem.total_bytes)));
+      hwCard.card.append(el('div', 'muted small', fmtBytes(mem.total_bytes - mem.available_bytes) + ' of ' + fmtBytes(mem.total_bytes) + ' memory in use when recorded'));
     }
     if (Array.isArray(cpu.features) && cpu.features.length) {
       const fc = el('div', 'chips chips-static');
@@ -605,65 +652,64 @@
       hwCard.card.append(fc);
     }
 
-    const appCard = makeEnvCard('Application & Build');
-    addKv(appCard.dl, 'Name', app.name);
-    addKv(appCard.dl, 'Profile', app.profile);
-    addKv(appCard.dl, 'Aurora version', app.aurora_version, true);
-    addKv(appCard.dl, 'arthac version', app.arthac, true);
-    addKv(appCard.dl, 'Optimization', app.optimization_flag, true);
-    addKv(appCard.dl, 'Git revision', app.git_revision, true);
-    addKv(appCard.dl, 'Build fingerprint', app.build_fingerprint, true);
-    if (app.target) addKv(appCard.dl, 'Target', (app.target.triple || '') + ' (' + (app.target.abi || '') + ')', true);
+    const appCard = makeEnvCard('App & build');
+    addKv(appCard.dl, 'Name', app.name && app.name !== 'UNKNOWN' ? app.name : null);
+    addKv(appCard.dl, 'Build type', app.profile && app.profile !== 'UNKNOWN' ? app.profile : null);
+    addKv(appCard.dl, 'Aurora version', app.aurora_version && app.aurora_version !== 'UNKNOWN' ? app.aurora_version : null, true);
+    if (app.arthac && app.arthac !== 'UNKNOWN') addKv(appCard.dl, 'Compiler', app.arthac, true);
+    if (app.git_revision && app.git_revision !== 'UNKNOWN') addKv(appCard.dl, 'Code revision', app.git_revision, true);
+    if (app.build_fingerprint && app.build_fingerprint !== 'UNKNOWN') addKv(appCard.dl, 'Build fingerprint', app.build_fingerprint, true);
 
     const bin = env.dependencies && env.dependencies.binary && typeof env.dependencies.binary === 'object' ? env.dependencies.binary : null;
     if (bin) {
-      const binCard = makeEnvCard('Executable Binary');
-      addKv(binCard.dl, 'SHA-256', bin.sha256, true);
-      if (bin.build_id) addKv(binCard.dl, 'GNU Build ID', bin.build_id, true);
-      if (isNum(bin.size_bytes)) addKv(binCard.dl, 'Size', fmtBytes(bin.size_bytes));
+      const binCard = makeEnvCard('App file');
+      addKv(binCard.dl, 'Fingerprint (SHA-256)', bin.sha256, true);
+      if (bin.build_id) addKv(binCard.dl, 'Build ID', bin.build_id, true);
+      if (isNum(bin.size_bytes)) addKv(binCard.dl, 'File size', fmtBytes(bin.size_bytes));
       if (bin.elf && typeof bin.elf === 'object') {
-        addKv(binCard.dl, 'ELF', (bin.elf.class || '') + ' · ' + (bin.elf.type || '') + ' · ' + (bin.elf.machine || ''));
-        if (bin.elf.interpreter) addKv(binCard.dl, 'Interpreter', bin.elf.interpreter, true);
+        addKv(binCard.dl, 'Format', (bin.elf.class || '') + ' · ' + (bin.elf.type || '') + ' · ' + (bin.elf.machine || ''));
       }
     }
     if (fusion) {
-      const fc = makeEnvCard('Fusion Runtime');
+      const fc = makeEnvCard('Window & engine');
       addKv(fc.dl, 'Framework', fusion.framework);
-      addKv(fc.dl, 'GTK / WebKit', (fusion.gtk_version || '?') + ' / ' + (fusion.webkit_version || '?'), true);
-      addKv(fc.dl, 'Display backend', fusion.display_backend);
-      addKv(fc.dl, 'Dev mode', fusion.dev_mode ? 'true' : 'false');
+      addKv(fc.dl, 'Engine versions', 'GTK ' + (fusion.gtk_version || '?') + ' / WebKit ' + (fusion.webkit_version || '?'));
+      addKv(fc.dl, 'Display system', fusion.display_backend);
+      addKv(fc.dl, 'Developer mode', friendlyYesNo(fusion.dev_mode));
       if (fusion.window) {
         const w = fusion.window;
-        addKv(fc.dl, 'Window', w.width + '×' + w.height + ' (scale ' + (w.scale_factor || 1) + 'x)', true);
-        addKv(fc.dl, 'Window flags', ['borderless=' + w.borderless, 'composited=' + w.composited, 'maximized=' + w.maximized, 'fullscreen=' + w.fullscreen].join(', '), true);
+        addKv(fc.dl, 'Window size', w.width + '×' + w.height + (w.scale_factor > 1 ? ' (' + w.scale_factor + 'x)' : ''));
+        addKv(fc.dl, 'Full screen / Maximized', friendlyYesNo(w.fullscreen) + ' / ' + friendlyYesNo(w.maximized));
+        addKv(fc.dl, 'Frameless window', friendlyYesNo(w.borderless));
       }
       if (fusion.screen && fusion.screen.width > 0) {
-        addKv(fc.dl, 'Primary monitor', fusion.screen.width + '×' + fusion.screen.height + ' (scale ' + (fusion.screen.scale_factor || 1) + 'x)', true);
+        addKv(fc.dl, 'Screen size', fusion.screen.width + '×' + fusion.screen.height + (fusion.screen.scale_factor > 1 ? ' (' + fusion.screen.scale_factor + 'x)' : ''));
       }
-      if (isNum(fusion.capabilities_count)) addKv(fc.dl, 'Allowed capabilities', String(fusion.capabilities_count));
-      if (fusion.replay) addKv(fc.dl, 'Masked regions', String(fusion.replay.masked_regions_count ?? 0));
-      addKv(fc.dl, 'Started (UTC)', fusion.started_utc || 'Unavailable', true);
-      addKv(fc.dl, 'Stopped (UTC)', fusion.stopped_utc || 'Unavailable', true);
-      addKv(fc.dl, 'Stop reason', fusion.stop_reason || 'Unavailable');
+      if (isNum(fusion.capabilities_count)) addKv(fc.dl, 'Allowed app actions', String(fusion.capabilities_count));
+      if (fusion.replay) addKv(fc.dl, 'Hidden screenshot areas', String(fusion.replay.masked_regions_count ?? 0));
+      addKv(fc.dl, 'Started', fusion.started_utc ? fusion.started_utc.replace('T', ' ').replace('Z', ' UTC') : null);
+      addKv(fc.dl, 'Ended', fusion.stopped_utc ? fusion.stopped_utc.replace('T', ' ').replace('Z', ' UTC') : null);
+      addKv(fc.dl, 'Why recording stopped', fusion.stop_reason);
     }
     byId('environment-raw').textContent = JSON.stringify(env, null, 2);
 
-    // Dependencies tab
+    // Libraries tab
     byId('dependencies-raw').textContent = JSON.stringify(deps, null, 2);
     let depStatusFilter = 'ALL';
     if (compDetail && compDetail.summary.total > 0) {
       const s = compDetail.summary;
       const dk = byId('dep-kpis');
-      addKpi(dk, 'Total', String(s.total), '', '');
-      addKpi(dk, 'Match', String(s.match), '', s.match > 0 ? 'ok' : '');
-      addKpi(dk, 'Mismatch', String(s.mismatch), '', s.mismatch > 0 ? 'danger' : '');
-      addKpi(dk, 'Missing', String(s.missing), '', s.missing > 0 ? 'warn' : '');
-      addKpi(dk, 'Unverified', String(s.unverified), '', '');
+      addKpi(dk, 'Checked', String(s.total), '', '');
+      addKpi(dk, 'Same', String(s.match), '', s.match > 0 ? 'ok' : '');
+      addKpi(dk, 'Different', String(s.mismatch), '', s.mismatch > 0 ? 'danger' : '');
+      addKpi(dk, 'Not installed', String(s.missing), '', s.missing > 0 ? 'warn' : '');
+      addKpi(dk, 'Could not check', String(s.unverified), '', '');
       const depBtns = [];
       for (const st of ['ALL', 'MISMATCH', 'MISSING', 'UNVERIFIED', 'MATCH']) {
         const cnt = st === 'ALL' ? s.total : (s[st.toLowerCase()] || 0);
         if (st !== 'ALL' && cnt === 0) continue;
-        const b = el('button', 'chip', st + ' (' + cnt + ')');
+        const lbl = st === 'ALL' ? 'All' : friendlyStatus(st);
+        const b = el('button', 'chip', lbl + ' (' + cnt + ')');
         b.type = 'button'; b.dataset.status = st;
         b.setAttribute('aria-pressed', st === 'ALL' ? 'true' : 'false');
         b.addEventListener('click', () => {
@@ -684,7 +730,7 @@
         byId('dep-empty').hidden = rows.length > 0;
         for (const row of rows) {
           const tr = el('tr');
-          const stTd = el('td'); stTd.append(el('span', statusPillClass(row.status), row.status)); tr.append(stTd);
+          const stTd = el('td'); stTd.append(el('span', statusPillClass(row.status), friendlyStatus(row.status))); tr.append(stTd);
           tr.append(el('td', 'mono', safeStr(row.soname, 128)));
           const expTd = el('td', 'mono', fmtShortHash(row.expected_sha256)); expTd.title = safeStr(row.expected_sha256, 128); tr.append(expTd);
           const locTd = el('td', 'mono', row.local_sha256 ? fmtShortHash(row.local_sha256) : '—'); locTd.title = safeStr(row.local_sha256, 128); tr.append(locTd);
@@ -701,36 +747,37 @@
       byId('dep-table-wrap').hidden = true;
       byId('dep-search').hidden = true;
       const fb = byId('dependencies-fallback');
-      fb.textContent = safeStr(data.comparison, 16000) || 'No comparable library inventory recorded in this report.';
+      fb.textContent = safeStr(data.comparison, 16000) || 'No library list was saved in this report.';
       fb.hidden = false;
     }
 
     // Screenshots tab
     const shotsGrid = byId('shots-grid');
-    byId('shots-meta').textContent = images.length + ' included · ' + refused + ' refused' +
-      (isNum(redactions.masked_regions_count) ? ' · ' + redactions.masked_regions_count + ' masked regions configured' : '');
+    byId('shots-meta').textContent = images.length + ' shown · ' + refused + ' skipped' +
+      (isNum(redactions.masked_regions_count) && redactions.masked_regions_count > 0
+        ? ' · ' + redactions.masked_regions_count + ' private area' + (redactions.masked_regions_count === 1 ? '' : 's') + ' hidden'
+        : '');
     byId('shots-empty').hidden = images.length > 0;
     images.forEach((it, idx) => {
       const card = el('button', 'shot-card'); card.type = 'button';
       const img = new Image(); img.className = 'shot-thumb'; img.src = it.file + cacheBust; img.alt = it.file;
       const info = el('div', 'shot-info');
-      info.append(el('span', 'shot-name', it.file));
+      info.append(el('span', 'shot-name', 'Screenshot ' + (idx + 1)));
       const meta = [];
       if (isNum(it.width) && isNum(it.height)) meta.push(it.width + '×' + it.height);
       if (isNum(it.bytes)) meta.push(fmtBytes(it.bytes));
       if (isNum(it.color_type)) meta.push(colorTypeName(it.color_type, it.bit_depth));
-      info.append(el('div', 'muted', meta.join(' · ') || 'Validated PNG'));
-      if (it.sha256) info.append(el('div', 'mono muted small', fmtShortHash(it.sha256)));
+      info.append(el('div', 'muted', meta.join(' · ') || 'Image'));
       card.append(img, info);
       card.addEventListener('click', () => openLightbox(idx));
       shotsGrid.append(card);
     });
 
-    // Bundle & Privacy tab
+    // Details & Privacy tab
     const bKv = byId('bundle-kv');
-    addKv(bKv, 'File', bundle.file_name || 'Unavailable', true);
-    addKv(bKv, 'Size', isNum(bundle.bytes) ? fmtBytes(bundle.bytes) + ' (' + bundle.bytes + ' B)' : 'Unavailable');
-    addKv(bKv, 'Bundle SHA-256', bundle.sha256 || 'Unavailable', true);
+    addKv(bKv, 'File name', bundle.file_name, true);
+    addKv(bKv, 'File size', isNum(bundle.bytes) ? fmtBytes(bundle.bytes) : null);
+    addKv(bKv, 'Fingerprint (SHA-256)', bundle.sha256, true);
     const manBody = byId('manifest-body');
     for (const en of (Array.isArray(bundle.entries) ? bundle.entries : [])) {
       const tr = el('tr');
@@ -740,15 +787,16 @@
       manBody.append(tr);
     }
     const rKv = byId('redactions-kv');
-    addKv(rKv, 'Policy', redactions.policy);
-    addKv(rKv, 'Screenshots included', redactions.screenshots_included === true ? 'yes' : (redactions.screenshots_included === false ? 'no' : null));
-    addKv(rKv, 'Screenshots captured / refused', (redactions.screenshots_captured ?? '—') + ' / ' + (redactions.screenshots_refused ?? refused));
-    addKv(rKv, 'Masked regions configured', redactions.masked_regions_count !== undefined ? String(redactions.masked_regions_count) : null);
-    addKv(rKv, 'Dropped events', String(redactions.dropped_events ?? dropped));
+    addKv(rKv, 'Privacy rule', redactions.policy);
+    addKv(rKv, 'Screenshots included', friendlyYesNo(redactions.screenshots_included));
+    addKv(rKv, 'Screenshots taken / skipped', (redactions.screenshots_captured ?? '—') + ' / ' + (redactions.screenshots_refused ?? refused));
+    addKv(rKv, 'Hidden screenshot areas', redactions.masked_regions_count !== undefined ? String(redactions.masked_regions_count) : null);
+    addKv(rKv, 'Skipped steps', String(redactions.dropped_events ?? dropped));
     for (const cat of (Array.isArray(redactions.excluded_categories) ? redactions.excluded_categories : [])) {
-      byId('excluded-chips').append(el('span', 'chip-static', 'excluded: ' + safeStr(cat, 64)));
+      const key = safeStr(cat, 64);
+      byId('excluded-chips').append(el('span', 'chip-static', 'Left out: ' + (EXCLUDED_LABEL[key] || key.replace(/_/g, ' '))));
     }
-    byId('limits').textContent = safeStr(data.limits, 2000);
+    byId('limits').textContent = 'Skipped steps: ' + dropped + ' · Skipped screenshots: ' + refused;
     byId('report-raw').textContent = JSON.stringify(report, null, 2);
     byId('redactions-raw').textContent = JSON.stringify(redactions, null, 2);
 
@@ -777,7 +825,7 @@
     try {
       renderReport(JSON.parse(embedded.textContent));
     } catch (_) {
-      showEmpty('Embedded report data could not be parsed.');
+      showEmpty('This report could not be read.');
     }
   } else {
     showEmpty('');
