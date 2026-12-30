@@ -49,6 +49,10 @@ int32_t aurora_errno_is_again(int64_t rc);
 int32_t aurora_errno_is_intr(int64_t rc);
 
 int32_t aurora_open_dir(const char *path);
+int32_t aurora_has_embedded_assets(void);
+int32_t aurora_embedded_lookup(const uint8_t *rel, uint64_t len, AuroraFileStat *st);
+int64_t aurora_write_embedded(int32_t fd, int32_t index, uint64_t offset, uint64_t count);
+
 int32_t aurora_open_confined(int32_t root_fd, const uint8_t *rel_path, uint64_t rel_len,
                              int32_t allow_dotfiles, AuroraFileStat *out_stat);
 int32_t aurora_stat_is_dir_confined(int32_t root_fd, const uint8_t *rel_path, uint64_t rel_len,

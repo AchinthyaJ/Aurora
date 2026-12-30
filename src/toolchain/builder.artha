@@ -1,0 +1,952 @@
+// Aurora native project builder, packager, scaffolder, and Fusion desktop builder.
+// Replaces build/new/run/dev/package/Fusion-header codegen in src/cli/aurora.py.
+// Zero Python runtime or build dependency!
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import artha.time
+import util
+import manifest
+import templates
+import contracts
+import live
+import aot
+import envsnap
+
+pub fn str aurora_version():
+    return "0.3.0"
+pub fn str fusion_origin():
+    return "aurora://app"
+pub fn str fusion_start_url():
+    return "aurora://app/index.html"
+
+pub fn str find_repo_root():
+    match(get_env("AURORA_HOME")):
+        case Option.Some(h):
+            if(exists(join(h, "native/aurora_http.c"))):
+                return move h
+        case Option.None:
+            int _n1 = 0
+    // Resolve the installed symlink even when argv[0] has no directory.
+    match(canonicalize("/proc/self/exe")):
+        case Result.Ok(exe):
+            str root = parent(parent(exe))
+            if(exists(join(root, "src/web/mod.artha"))):
+                return move root
+        case Result.Err(_):
+            int _noexe = 0
+    return ""
+
+fn StrList find_linker_flags():
+    StrList fl = StrList.new()
+    if(has_executable("mold")):
+        fl.push("-fuse-ld=mold")
+    elif(has_executable("lld")):
+        fl.push("-fuse-ld=lld")
+    return move fl
+
+fn Result[StrList, str] pkg_config_flags(str flag, str pkg):
+    StrList args = StrList.new()
+    args.push(flag)
+    args.push(pkg)
+    CmdOutput r = run_cmd("pkg-config", args)
+    if(not r.ok):
+        return Result::[StrList, str].Err("{pkg} not found via pkg-config")
+    return Result::[StrList, str].Ok(split_ws_list(r.stdout))
+
+fn bool needs_recompile(str obj, str src, str hdr):
+    if(not exists(obj)):
+        return true
+    i64 om = 0i64
+    i64 sm = 0i64
+    i64 hm = 0i64
+    match(metadata(obj)):
+        case Result.Ok(md):
+            om = md.mtime_sec
+        case Result.Err(_):
+            return true
+    match(metadata(src)):
+        case Result.Ok(md):
+            sm = md.mtime_sec
+        case Result.Err(_):
+            return true
+    if(exists(hdr)):
+        match(metadata(hdr)):
+            case Result.Ok(md):
+                hm = md.mtime_sec
+            case Result.Err(_):
+                hm = 0i64
+    if(sm >= om or hm >= om):
+        return true
+    return false
+
+pub fn Result[StrList, str] compile_native_objs(str repo_root, str build_dir, str profile, bool sanitize):
+    StrList ll_cf = StrList.new()
+    match(pkg_config_flags("--cflags", "libllhttp")):
+        case Result.Ok(f):
+            ll_cf = move f
+        case Result.Err(e):
+            return Result::[StrList, str].Err(move e)
+    create_dir_all(build_dir)
+    StrList names = StrList.new()
+    names.push("aurora_sys")
+    names.push("aurora_net")
+    names.push("aurora_http")
+    names.push("aurora_shield")
+    StrList objs = StrList.new()
+    str native_dir = join(repo_root, "native")
+    usize i = 0usize
+    while(i < names.len()):
+        str nm = names.get(i)
+        i += 1usize
+        str src = join(native_dir, "{nm}.c")
+        str hdr = join(native_dir, "{nm}.h")
+        str obj = join(build_dir, "{nm}.o")
+        if(needs_recompile(obj, src, hdr)):
+            Command cmd = Command.new("clang")
+            if(sanitize):
+                cmd.arg("-O1")
+                cmd.arg("-g")
+                cmd.arg("-fsanitize=address,undefined")
+                cmd.arg("-fno-omit-frame-pointer")
+            elif(profile == "release"):
+                cmd.arg("-O2")
+                cmd.arg("-fstack-protector-strong")
+                cmd.arg("-fPIE")
+            else:
+                cmd.arg("-O1")
+                cmd.arg("-g")
+                cmd.arg("-fstack-protector-strong")
+            cmd.arg("-Wall")
+            cmd.arg("-Wextra")
+            cmd.arg("-Werror")
+            cmd.arg("-Wpedantic")
+            cmd.arg("-Wconversion")
+            cmd.arg("-Wshadow")
+            cmd.arg("-std=c11")
+            cmd.arg("-D_GNU_SOURCE")
+            usize ci = 0usize
+            while(ci < ll_cf.len()):
+                str cf = ll_cf.get(ci)
+
+                cmd.arg(cf)
+                ci += 1usize
+            cmd.arg("-c")
+            cmd.arg(src)
+            cmd.arg("-o")
+            cmd.arg(obj)
+            match(cmd.spawn()):
+                case Result.Err(e):
+                    return Result::[StrList, str].Err("failed to launch clang: {process_error_message(e)}")
+                case Result.Ok(ch_val):
+                    Child ch = move ch_val
+                    match(ch.wait()):
+                        case Result.Ok(st):
+                            if(not st.success()):
+                                return Result::[StrList, str].Err("failed to compile {src}")
+                        case Result.Err(e):
+                            return Result::[StrList, str].Err("clang wait failed: {process_error_message(e)}")
+        objs.push(move obj)
+    return Result::[StrList, str].Ok(move objs)
+
+fn Result[(), str] stage_aurora_link(str repo_root, str stage_dir):
+    str stdlib_dir = join(stage_dir, "stdlib")
+    create_dir_all(stdlib_dir)
+    str link = join(stdlib_dir, "aurora")
+    str src_dir = join(repo_root, "src")
+    if(exists_no_follow(link)):
+        match(symlink_metadata(link)):
+            case Result.Ok(md):
+                if(md.is_symlink()):
+                    match(read_link(link)):
+                        case Result.Ok(target):
+                            if(target == src_dir):
+                                return Result::[(), str].Ok(())
+                        case Result.Err(_):
+                            int _n = 0
+                    remove_file(link)
+                else:
+                    return Result::[(), str].Err("unexpected non-symlink at {link}")
+            case Result.Err(_):
+                remove_file(link)
+    match(symlink(src_dir, link)):
+        case Result.Ok(_):
+            return Result::[(), str].Ok(())
+        case Result.Err(e):
+            return Result::[(), str].Err("symlink failed: {io_error_message(e)}")
+    return Result::[(), str].Ok(())
+
+fn Result[(),str] copy_tree(str src, str dst):
+    match(create_dir_all(dst)):
+        case Result.Err(e):
+            return Result::[(),str].Err(io_error_message(e))
+        case Result.Ok(_):
+            int _ok = 0
+    StrList files = list_files_recursive(src)
+    usize i = 0usize
+    while(i < files.len()):
+        str fp = files.get(i)
+        i += 1usize
+        str rel = relative_to(src, fp)
+        str out_p = join(dst, rel)
+        str pd = parent(out_p)
+        if(pd.len() > 0usize):
+            create_dir_all(pd)
+        match(copy_file(fp, out_p)):
+            case Result.Err(e):
+                return Result::[(),str].Err("copy {fp}: {io_error_message(e)}")
+            case Result.Ok(_):
+                int _copied = 0
+    return Result::[(),str].Ok(())
+
+pub fn Result[str, str] build_artha_binary(
+    str repo_root,
+    str entry_file,
+    str out_bin,
+    str profile,
+    str opt_override,
+    bool verify_ir,
+    bool sanitize,
+    str templates_dir,
+    str stage_name,
+    str embedded_c,
+    str project_root
+):
+    str arthac = find_arthac()
+    if(arthac.len() == 0usize):
+        return Result::[str, str].Err("arthac not found. Set ARTHAC=/path/to/arthac or add arthac to PATH.")
+    StrList ll_libs = StrList.new()
+    match(pkg_config_flags("--libs", "libllhttp")):
+        case Result.Ok(l):
+            ll_libs = move l
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    StrList linker = find_linker_flags()
+    str opt = clone_str(opt_override)
+    if(opt.len() == 0usize):
+        opt = "dev"
+        if(profile == "release"):
+            opt = "o3"
+    str name = clone_str(stage_name)
+    if(name.len() == 0usize):
+        name = file_stem(entry_file)
+    str tag = clone_str(profile)
+    if(sanitize):
+        tag = "san"
+    str native_build = join(join(repo_root, "build"), tag)
+    StrList native_objs = StrList.new()
+    match(compile_native_objs(repo_root, native_build, profile, sanitize)):
+        case Result.Ok(objs):
+            native_objs = move objs
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+
+    str stage_dir = join(join(native_build, "stage"), name)
+    match(stage_aurora_link(repo_root, stage_dir)):
+        case Result.Ok(_):
+            int _ok = 0
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+
+    str entry_abs = clone_str(entry_file)
+    match(canonicalize(entry_file)):
+        case Result.Ok(p):
+            entry_abs = move p
+        case Result.Err(_):
+            entry_abs = clone_str(entry_file)
+    str entry_dir = parent(entry_abs)
+    if(entry_dir != stage_dir):
+        StrList old = list_dir_files_with_suffix(stage_dir, ".artha")
+        usize oi = 0usize
+        while(oi < old.len()):
+            remove_file(old.get(oi))
+            oi += 1usize
+    StrList siblings = list_dir_files_with_suffix(entry_dir, ".artha")
+    usize si = 0usize
+    while(si < siblings.len()):
+        str af = siblings.get(si)
+        si += 1usize
+        str dst = join(stage_dir, file_name(af))
+        if(af != dst):
+            match(copy_file(af,dst)):
+                case Result.Err(e):
+                    return Result::[str,str].Err("stage {af}: {io_error_message(e)}")
+                case Result.Ok(_):
+                    int _copied = 0
+
+    if(templates_dir.len() > 0usize and exists(templates_dir)):
+        str tpl_out = join(stage_dir, "templates_gen.artha")
+        StrList reachable = find_referenced_templates(entry_dir,templates_dir)
+        match(compile_selected(templates_dir,tpl_out,reachable,project_root.len() > 0usize)):
+            case Result.Ok(cnt):
+                if(cnt > 0usize):
+                    output("[aurora] compiled {cnt} template(s) -> {tpl_out}")
+            case Result.Err(e):
+                return Result::[str, str].Err(move e)
+
+    str proj_root = clone_str(entry_dir)
+    if(file_name(entry_dir) == "src"):
+        proj_root = parent(entry_dir)
+    if(project_root.len() > 0usize):
+        proj_root = clone_str(project_root)
+    str cdir = join(proj_root, "contracts")
+    match(load_manifest(proj_root)):
+        case Result.Ok(cfg):
+            cdir = join(proj_root, cfg.contracts_dir)
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    if(exists(cdir)):
+        StrList cfiles = list_dir_files_with_suffix(cdir, ".contracts.toml")
+        if(cfiles.len() > 0usize):
+            LoadContractsResult cres = load_contracts(cdir)
+            StrList template_errors = validate_templates_against_contracts(templates_dir, cres.cset)
+            if(template_errors.len() > 0usize):
+                return Result::[str, str].Err(template_errors.join("\n"))
+            if(cres.diags.len() > 0usize):
+                usize di = 0usize
+                while(di < cres.diags.len()):
+                    str d = cres.diags.get(di)
+
+                    output(cres.diags.get(di))
+                    di += 1usize
+                return Result::[str, str].Err("{cres.diags.len()} contract error(s); build aborted")
+            atomic_write(join(stage_dir, "contracts_gen.artha"), generate_artha_contracts(cres.cset))
+
+    str mpath = join(proj_root, "aurora.toml")
+    if(exists(mpath)):
+        match(load_manifest(proj_root)):
+            case Result.Ok(mf):
+                if(mf.has_live):
+                    LiveSpec lspec = load_live_spec_toml(mf.raw_toml)
+                    if(lspec.errors.len() > 0usize):
+                        usize li = 0usize
+                        while(li < lspec.errors.len()):
+                            str le = lspec.errors.get(li)
+
+                            output("[aurora:live] error: {le}")
+                            li += 1usize
+                        return Result::[str, str].Err("{lspec.errors.len()} live contract error(s); build aborted")
+                    atomic_write(join(stage_dir, "live_gen.artha"), generate_artha_live_dispatch(lspec))
+            case Result.Err(e):
+                return Result::[str, str].Err(move e)
+
+    str staged_entry = join(stage_dir, file_name(entry_abs))
+    str obj_out = join(stage_dir, "{file_stem(entry_abs)}.o")
+
+    Command acmd = Command.new(arthac)
+    acmd.cwd(stage_dir)
+    acmd.arg(staged_entry)
+    acmd.arg("--emit-obj")
+    acmd.arg("--opt={opt}")
+    acmd.arg("-o")
+    acmd.arg(obj_out)
+    if(verify_ir):
+        acmd.arg("--verify-ir")
+    if(sanitize):
+        acmd.arg("--sanitize=address,undefined")
+    match(acmd.spawn()):
+        case Result.Err(e):
+            return Result::[str, str].Err("failed to spawn arthac: {process_error_message(e)}")
+        case Result.Ok(ch_val):
+            Child ch = move ch_val
+            match(ch.wait()):
+                case Result.Ok(st):
+                    if(not st.success()):
+                        return Result::[str, str].Err("arthac failed on {entry_file}")
+                case Result.Err(e):
+                    return Result::[str, str].Err("arthac wait failed: {process_error_message(e)}")
+
+    str out_abs = clone_str(out_bin)
+    if(not is_absolute(out_abs)):
+        match(getcwd()):
+            case Result.Ok(cwd):
+                out_abs = normalize(join(cwd, out_abs))
+            case Result.Err(_):
+                out_abs = clone_str(out_bin)
+    str out_par = parent(out_abs)
+    if(out_par.len() > 0usize):
+        create_dir_all(out_par)
+
+    Command lcmd = Command.new("clang")
+    usize i = 0usize
+    while(i < linker.len()):
+        str lf = linker.get(i)
+
+        lcmd.arg(lf)
+        i += 1usize
+    if(sanitize):
+        lcmd.arg("-fsanitize=address,undefined")
+    elif(profile == "release"):
+        lcmd.arg("-pie")
+        lcmd.arg("-Wl,-z,relro,-z,now")
+    lcmd.arg(obj_out)
+    if(embedded_c.len() > 0usize):
+        lcmd.arg(embedded_c)
+    i = 0usize
+    while(i < native_objs.len()):
+        str o = native_objs.get(i)
+
+        lcmd.arg(o)
+        i += 1usize
+    i = 0usize
+    while(i < ll_libs.len()):
+        str ll = ll_libs.get(i)
+
+        lcmd.arg(ll)
+        i += 1usize
+    // --emit-obj omits the stdlib C adapters. Archive extraction links
+    // only objects referenced by the application.
+    lcmd.arg(join(repo_root,"build/libartha-runtime.a"))
+    lcmd.arg("-Wl,--as-needed")
+    lcmd.arg("-lssl")
+    lcmd.arg("-lcrypto")
+    lcmd.arg("-lz")
+    lcmd.arg("-lm")
+    lcmd.arg("-lpthread")
+    lcmd.arg("-o")
+    lcmd.arg(out_abs)
+    match(lcmd.spawn()):
+        case Result.Err(e):
+            return Result::[str, str].Err("failed to spawn clang linker: {process_error_message(e)}")
+        case Result.Ok(ch_val):
+            Child ch = move ch_val
+            match(ch.wait()):
+                case Result.Ok(st):
+                    if(not st.success()):
+                        return Result::[str, str].Err("link failed for {out_abs}")
+                case Result.Err(e):
+                    return Result::[str, str].Err("link wait failed: {process_error_message(e)}")
+    return Result::[str, str].Ok(move out_abs)
+
+fn bool is_known_fusion_cap(str cap):
+    return cap == "window.minimize" or cap == "window.toggle_maximize" or cap == "window.toggle_fullscreen" or cap == "window.close" or cap == "window.begin_drag" or cap == "window.get_state" or cap == "app.ready" or cap == "app.get_info" or cap == "settings.load" or cap == "settings.save" or cap == "dialog.alert" or cap == "replay.toggle"
+
+fn bool is_safe_c_str(str v, usize limit):
+    if(v.len() == 0usize or v.len() > limit):
+        return false
+    Slice[u8] bs = v.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c < 32u8 or c >= 127u8 or c == 34u8 or c == 92u8):
+            return false
+        i += 1usize
+    return true
+
+fn str gdk_key_for(str key):
+    str k = to_ascii_upper(key)
+    if(starts_with(k, "F") and k.len() >= 2usize and k.len() <= 3usize):
+        return "GDK_KEY_{k}"
+    if(k.len() == 1usize):
+        return "GDK_KEY_{to_ascii_lower(k)}"
+    return "GDK_KEY_F6"
+
+fn str gdk_mods_for(str shortcut):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("(")
+    bool any = false
+    str low = to_ascii_lower(shortcut)
+    if(contains(low, "ctrl")):
+        sb.push_str("GDK_CONTROL_MASK")
+        any = true
+    if(contains(low, "alt")):
+        if(any):
+            sb.push_str(" | ")
+        sb.push_str("GDK_MOD1_MASK")
+        any = true
+    if(contains(low, "shift")):
+        if(any):
+            sb.push_str(" | ")
+        sb.push_str("GDK_SHIFT_MASK")
+        any = true
+    if(contains(low, "super")):
+        if(any):
+            sb.push_str(" | ")
+        sb.push_str("GDK_SUPER_MASK")
+        any = true
+    if(not any):
+        return "0"
+    sb.push_str(")")
+    return sb.to_str()
+
+fn str shortcut_key_part(str shortcut):
+    match(rfind_byte(shortcut, 43u8)):
+        case Option.Some(p):
+            return trim(substr_bytes(shortcut, p + 1usize, shortcut.len()))
+        case Option.None:
+            return trim(shortcut)
+    return trim(shortcut)
+
+fn Result[(), str] install_helpers(str src, str dst):
+    StrList names = split_ws_list("aurora-replay-capture aurora-replay-export")
+    usize i = 0usize
+    while(i < names.len()):
+        str name = names.get(i)
+        str out = join(dst, name)
+        match(copy_file(join(src, name), out)):
+            case Result.Err(e):
+                return Result::[(), str].Err("install {name}: {io_error_message(e)} (run make bootstrap)")
+            case Result.Ok(_):
+                int _ok = 0
+        match(set_permissions(out, 493u32)):
+            case Result.Err(e):
+                return Result::[(), str].Err(io_error_message(e))
+            case Result.Ok(_):
+                int _mode = 0
+        i += 1usize
+    return Result::[(), str].Ok(())
+
+pub fn Result[str, str] build_desktop_launcher(str repo_root, str web_bin, str profile, str project_dir):
+    str name = file_name(web_bin)
+    str bin_dir = parent(web_bin)
+    str assets_rel = "{name}-assets/public"
+    str assets_dir = join(bin_dir, assets_rel)
+    if(not exists(assets_dir)):
+        return Result::[str, str].Err("AOT assets missing at {assets_dir}")
+    AuroraManifest mf = default_manifest(file_name(project_dir))
+    match(load_manifest(project_dir)):
+        case Result.Ok(m):
+            mf = move m
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+
+    // Strict zero-port origin enforcement (ADR-017)
+    if(mf.has_fusion):
+        if(mf.fusion.allowed_origins.len() != 1usize):
+            return Result::[str, str].Err("[fusion] allowed_origins must be [\"{fusion_origin()}\"]")
+        if(mf.fusion.allowed_origins.get(0usize) != fusion_origin()):
+            return Result::[str, str].Err("[fusion] allowed_origins must be [\"{fusion_origin()}\"]")
+        usize ci = 0usize
+        while(ci < mf.fusion.capabilities.len()):
+            str cap = mf.fusion.capabilities.get(ci)
+
+            if(not is_known_fusion_cap(cap)):
+                return Result::[str, str].Err("[fusion] unknown capability: {cap}")
+            ci += 1usize
+
+    if(not is_safe_c_str(mf.fusion.title, 80usize)):
+        return Result::[str, str].Err("[fusion] title must be printable ASCII <= 80 chars without quotes/backslashes")
+    str app_id = clone_str(mf.fusion.desktop_id)
+    if(app_id.len() == 0usize):
+        app_id = file_name(project_dir)
+    str icon_rel = ""
+    if(mf.fusion.icon.len() > 0usize):
+        if(not starts_with(mf.fusion.icon, "public/") or contains(mf.fusion.icon, "..")):
+            return Result::[str, str].Err("[fusion] icon must be under public/ with no '..'")
+        icon_rel = substr_bytes(mf.fusion.icon, 7usize, mf.fusion.icon.len())
+
+    // Native Artha Replay helpers (NO Python interpreter required!)
+    str build_bin_dir = join(repo_root, "build")
+    if(not is_safe_c_str(app_id, 48usize) or contains(app_id, "/") or app_id == ".." or not is_safe_c_str(assets_rel, 200usize) or (icon_rel.len() > 0usize and not is_safe_c_str(icon_rel, 200usize))):
+        return Result::[str, str].Err("invalid desktop_id, assets path or icon")
+    if(mf.fusion.width < 1i64 or mf.fusion.height < 1i64 or mf.fusion.width > 16384i64 or mf.fusion.height > 16384i64 or mf.fusion.min_width < 0i64 or mf.fusion.min_height < 0i64 or mf.fusion.min_width > mf.fusion.width or mf.fusion.min_height > mf.fusion.height):
+        return Result::[str, str].Err("invalid window size")
+    if(mf.replay.enabled):
+        try install_helpers(build_bin_dir, bin_dir)
+
+    str gen_dir = join(join(bin_dir, "desktop-generated"), name)
+    create_dir_all(gen_dir)
+    StringBuilder h = StringBuilder.new()
+    h.push_str("/* Generated by native aurora build from aurora.toml ([fusion], [replay]). Do not edit. */\n")
+    h.push_str("#ifndef AURORA_GENERATED_H\n#define AURORA_GENERATED_H\n")
+    h.push_str("#include <gdk/gdk.h>\n#include <gdk/gdkkeysyms.h>\n#include \"aurora_replay_ui.h\"\n")
+    h.push_str("#define AURORA_GEN_TITLE \"{mf.fusion.title}\"\n")
+    h.push_str("#define AURORA_GEN_WIDTH {mf.fusion.width}\n")
+    h.push_str("#define AURORA_GEN_HEIGHT {mf.fusion.height}\n")
+    h.push_str("#define AURORA_GEN_MIN_WIDTH {mf.fusion.min_width}\n")
+    h.push_str("#define AURORA_GEN_MIN_HEIGHT {mf.fusion.min_height}\n")
+    if(mf.fusion.resizable):
+        h.push_str("#define AURORA_GEN_RESIZABLE 1\n")
+    else:
+        h.push_str("#define AURORA_GEN_RESIZABLE 0\n")
+    if(mf.fusion.borderless):
+        h.push_str("#define AURORA_GEN_BORDERLESS 1\n")
+    else:
+        h.push_str("#define AURORA_GEN_BORDERLESS 0\n")
+    if(mf.fusion.rounded_corners):
+        h.push_str("#define AURORA_GEN_ROUNDED_CORNERS 1\n")
+    else:
+        h.push_str("#define AURORA_GEN_ROUNDED_CORNERS 0\n")
+    if(mf.fusion.start_fullscreen):
+        h.push_str("#define AURORA_GEN_START_FULLSCREEN 1\n")
+    else:
+        h.push_str("#define AURORA_GEN_START_FULLSCREEN 0\n")
+    h.push_str("#define AURORA_GEN_APP_ID \"{app_id}\"\n")
+    h.push_str("#define AURORA_GEN_ORIGIN \"{fusion_origin()}\"\n")
+    h.push_str("#define AURORA_GEN_START_URL \"{fusion_start_url()}\"\n")
+    h.push_str("#define AURORA_GEN_ASSETS_REL \"{assets_rel}\"\n")
+    if(icon_rel.len() > 0usize):
+        h.push_str("#define AURORA_GEN_ICON_REL \"{icon_rel}\"\n")
+    else:
+        h.push_str("#define AURORA_GEN_ICON_REL NULL\n")
+    h.push_str("static const char *const aurora_gen_caps[] = {{")
+    if(mf.fusion.capabilities.len() == 0usize):
+        h.push_str("NULL")
+    else:
+        usize ci = 0usize
+        while(ci < mf.fusion.capabilities.len()):
+            if(ci > 0usize):
+                h.push_str(", ")
+            str cap = mf.fusion.capabilities.get(ci)
+
+            h.push_str("\"{cap}\"")
+            ci += 1usize
+    h.push_str("}};\n")
+    i64 cap_count = mf.fusion.capabilities.len() as i64
+    h.push_str("#define AURORA_GEN_CAP_COUNT {cap_count}u\n")
+    i32 rp_en = 0
+    if(mf.replay.enabled):
+        rp_en = 1
+    h.push_str("#define AURORA_REPLAY_GEN_ENABLED {rp_en}\n")
+    h.push_str("static const AuroraReplayConfig aurora_replay_gen = {{\n")
+    h.push_str("    .enabled = {rp_en},\n")
+    h.push_str("    .debug_keyval = {gdk_key_for(shortcut_key_part(mf.replay.debug_shortcut))},\n")
+    h.push_str("    .debug_mods = {gdk_mods_for(mf.replay.debug_shortcut)},\n")
+    h.push_str("    .shot_keyval = {gdk_key_for(shortcut_key_part(mf.replay.screenshot_shortcut))},\n")
+    h.push_str("    .shot_mods = {gdk_mods_for(mf.replay.screenshot_shortcut)},\n")
+    h.push_str("    .relevant_mods = GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SHIFT_MASK | GDK_SUPER_MASK,\n")
+    h.push_str("    .session_root = NULL,\n")
+    h.push_str("    .helper_python = NULL,\n")
+    h.push_str("    .regions_json = \"{escape_c_str_content(mf.replay.regions_json)}\",\n")
+    if(not mf.replay.capture_screenshots):
+        h.push_str("    .disable_shots = 1,\n")
+    if(not mf.replay.allow_bug_description):
+        h.push_str("    .disable_note = 1,\n")
+    h.push_str("}};\n#endif\n")
+    atomic_write(join(gen_dir, "aurora_generated.h"), h.to_str())
+
+    StrList wk_cf = StrList.new()
+    StrList wk_lf = StrList.new()
+    match(pkg_config_flags("--cflags", "webkit2gtk-4.1")):
+        case Result.Ok(f):
+            wk_cf = move f
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    match(pkg_config_flags("--cflags", "gtk+-3.0")):
+        case Result.Ok(f):
+            usize xi = 0usize
+            while(xi < f.len()):
+                str v = f.get(xi)
+
+                wk_cf.push(v)
+                xi += 1usize
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    match(pkg_config_flags("--libs", "webkit2gtk-4.1")):
+        case Result.Ok(f):
+            wk_lf = move f
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    match(pkg_config_flags("--libs", "gtk+-3.0")):
+        case Result.Ok(f):
+            usize xi = 0usize
+            while(xi < f.len()):
+                str v = f.get(xi)
+
+                wk_lf.push(v)
+                xi += 1usize
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+
+    str native_dir = join(repo_root, "native")
+    str out_bin = join(bin_dir, "{name}-desktop")
+    Command cmd = Command.new("clang")
+    if(profile == "release"):
+        cmd.arg("-O2")
+    else:
+        cmd.arg("-O1")
+        cmd.arg("-g")
+    cmd.arg("-Wall")
+    cmd.arg("-Wextra")
+    cmd.arg("-Werror")
+    cmd.arg("-std=c11")
+    cmd.arg("-D_GNU_SOURCE")
+    cmd.arg("-DAURORA_FUSION_ENABLE_WEBKIT")
+    cmd.arg("-I{native_dir}")
+    cmd.arg("-I{gen_dir}")
+    usize i = 0usize
+    while(i < wk_cf.len()):
+        str f = wk_cf.get(i)
+
+        cmd.arg(f)
+        i += 1usize
+    cmd.arg(join(native_dir, "aurora_fusion.c"))
+    cmd.arg(join(native_dir, "aurora_fusion_desktop.c"))
+    cmd.arg(join(native_dir, "aurora_sys.c"))
+    cmd.arg(join(native_dir, "aurora_replay_ui.c"))
+    StrList lflags = find_linker_flags()
+    i = 0usize
+    while(i < lflags.len()):
+        str lf = lflags.get(i)
+
+        cmd.arg(lf)
+        i += 1usize
+    i = 0usize
+    while(i < wk_lf.len()):
+        str lf = wk_lf.get(i)
+
+        cmd.arg(lf)
+        i += 1usize
+    cmd.arg("-o")
+    cmd.arg(out_bin)
+    match(cmd.spawn()):
+        case Result.Err(e):
+            return Result::[str, str].Err("failed to spawn clang for desktop: {process_error_message(e)}")
+        case Result.Ok(ch_val):
+            Child ch = move ch_val
+            match(ch.wait()):
+                case Result.Ok(st):
+                    if(not st.success()):
+                        return Result::[str, str].Err("desktop build failed for {out_bin}")
+                case Result.Err(e):
+                    return Result::[str, str].Err("desktop wait failed: {process_error_message(e)}")
+    output("[aurora:fusion] built desktop app {out_bin}")
+    return Result::[str, str].Ok(move out_bin)
+
+pub struct BuildProjectResult:
+    pub str bin_path
+    pub str public_dir
+
+pub fn Result[BuildProjectResult, str] build_project(str repo_root, str project_dir_in, str profile, bool sanitize, bool run_aot_flag, bool embed_assets, str aot_report_path):
+    str project_dir = clone_str(project_dir_in)
+    match(canonicalize(project_dir_in)):
+        case Result.Ok(p):
+            project_dir = move p
+        case Result.Err(_):
+            return Result::[BuildProjectResult, str].Err("project directory '{project_dir_in}' not found")
+    AuroraManifest mf = default_manifest(file_name(project_dir))
+    match(load_manifest(project_dir)):
+        case Result.Ok(m):
+            mf = move m
+        case Result.Err(e):
+            return Result::[BuildProjectResult, str].Err(move e)
+    str tag = clone_str(profile)
+    if(sanitize):
+        tag = "san"
+
+    bool use_aot = run_aot_flag and mf.aot.enabled
+    str embedded_c = ""
+    if(embed_assets and not use_aot):
+        return Result::[BuildProjectResult,str].Err("--embed-assets requires AOT")
+    if(use_aot):
+        str aot_out = join(join(join(join(repo_root, "build"), tag), "aot"), mf.name)
+        // Clean only Aurora-owned build output, never a user-specified --out directory.
+        if(exists_no_follow(aot_out)):
+            match(remove_dir_all(aot_out)):
+                case Result.Err(e):
+                    return Result::[BuildProjectResult,str].Err(io_error_message(e))
+                case Result.Ok(_):
+                    int _ok_clean = 0
+        if(embed_assets or mf.aot.embed_assets):
+            embedded_c = join(aot_out, "assets_embedded.c")
+        str cache_dir = join(project_dir, mf.aot.cache_dir)
+        u64 t0 = monotonic_ns()
+        str live_asset = ""
+        if(mf.has_live):
+            live_asset = join(repo_root,"src/live/aurora-live.js")
+        match(run_aot_analysis(project_dir, aot_out, cache_dir, mf.aot.minify_assets, embed_assets or mf.aot.embed_assets, mf.aot.embed_warn_bytes, mf.aot.static_pages, mf.templates_dir, mf.public_dir, live_asset)):
+            case Result.Err(e):
+                return Result::[BuildProjectResult, str].Err(move e)
+            case Result.Ok(rep_val):
+                AotReport rep = move rep_val
+                rep.build_duration_ms = ((monotonic_ns() - t0) / 1000000u64) as i64
+                if(aot_report_path.len() > 0usize):
+                    str rpar = parent(aot_report_path)
+                    if(rpar.len() > 0usize):
+                        create_dir_all(rpar)
+                    atomic_write(aot_report_path, aot_report_json(rep))
+                output(format_aot_report(rep))
+
+    str entry = join(project_dir, mf.entry)
+    if(mf.entry != "src/main.artha" and not exists(entry)):
+        return Result::[BuildProjectResult,str].Err("configured entry is missing: {entry}")
+    str templates_dir = join(project_dir, mf.templates_dir)
+    str public_dir = join(project_dir, mf.public_dir)
+    str out_bin = join(join(join(repo_root, "build"), tag), file_name(project_dir))
+    str stage_name = file_name(project_dir)
+
+    if(not exists(entry)):
+        if(not exists(public_dir)):
+            if(not exists(join(project_dir, "index.html"))):
+                return Result::[BuildProjectResult, str].Err("expected {entry}, a public directory or index.html")
+            public_dir = clone_str(project_dir)
+        str gen_dir = join(join(join(join(repo_root, "build"), tag), "stage"), stage_name)
+        create_dir_all(gen_dir)
+        entry = join(gen_dir, "main.artha")
+        str dev_flag = "true"
+        if(profile == "release"):
+            dev_flag = "false"
+        StringBuilder msb = StringBuilder.new()
+        msb.push_str("import aurora.web (WebConfig, web_config_default, apply_env_overrides, aurora_serve_static)\n\n")
+        msb.push_str("fn int main():\n")
+        msb.push_str("    WebConfig cfg = web_config_default(\"public\")\n")
+        msb.push_str("    cfg.dev_mode = {dev_flag}\n")
+        msb.push_str("    apply_env_overrides(cfg)\n")
+        msb.push_str("    return aurora_serve_static(move cfg)\n")
+        atomic_write(entry, msb.to_str())
+        templates_dir = ""
+
+    // Route conflict check
+    RouteAnalysis ra = analyze_routes(parent(entry))
+    if(ra.conflicts.len() > 0usize):
+        usize ci = 0usize
+        while(ci < ra.conflicts.len()):
+            str c = ra.conflicts.get(ci)
+
+            output("[aurora:aot] error: {c}")
+            ci += 1usize
+        return Result::[BuildProjectResult, str].Err("{ra.conflicts.len()} conflicting route(s); build aborted")
+
+    u64 t0 = monotonic_ns()
+    str bin_path = ""
+    match(build_artha_binary(repo_root, entry, out_bin, profile, "", true, sanitize, templates_dir, stage_name, embedded_c, project_dir)):
+        case Result.Ok(p):
+            bin_path = move p
+        case Result.Err(e):
+            return Result::[BuildProjectResult, str].Err(move e)
+    u64 elapsed_ms = (monotonic_ns() - t0) / 1000000u64
+    output("[aurora] built {bin_path} ({profile}) in {elapsed_ms} ms")
+
+    // Mirror optimized public assets next to binary as <bin>-assets/public
+    str assets_public = join("{bin_path}-assets", "public")
+    if(exists(assets_public)):
+        match(remove_dir_all(assets_public)):
+            case Result.Err(e):
+                return Result::[BuildProjectResult,str].Err(io_error_message(e))
+            case Result.Ok(_):
+                int _clean = 0
+    if(exists(public_dir)):
+        str aot_dir = join(join(join(join(repo_root, "build"), tag), "aot"), mf.name)
+        str aot_public = join(aot_dir, "public")
+        str src_public = clone_str(public_dir)
+        if(use_aot and exists(aot_public) and public_dir != project_dir):
+            src_public = move aot_public
+        if(public_dir == project_dir):
+            create_dir_all(assets_public)
+            StrList standalone = list_files_recursive(project_dir)
+            usize pi = 0usize
+            while(pi < standalone.len()):
+                str fp = standalone.get(pi)
+                pi += 1usize
+                str rel = relative_to(project_dir, fp)
+                if(starts_with(rel, ".") or contains(rel, "/.") or ends_with(rel, ".artha") or ends_with(rel, ".toml") or starts_with(rel, "build/") or starts_with(rel, "src/") or starts_with(rel, "contracts/") or starts_with(rel, "templates/")):
+                    continue
+                str dst = join(assets_public, rel)
+                create_dir_all(parent(dst))
+                copy_file(fp, dst)
+        else:
+            try copy_tree(src_public, assets_public)
+        public_dir = clone_str(assets_public)
+        if(mf.has_live):
+            str live_js = join(repo_root, "src/live/aurora-live.js")
+            if(exists(live_js)):
+                copy_file(live_js, join(assets_public, "aurora-live.js"))
+        str sp_dir = join(aot_dir, "static_pages")
+        if(use_aot and exists(sp_dir)):
+            StrList sps = list_dir_files_with_suffix(sp_dir, ".html")
+            usize si = 0usize
+            while(si < sps.len()):
+                str sp = sps.get(si)
+
+                copy_file(sp, join(assets_public, file_name(sp)))
+                si += 1usize
+    return Result::[BuildProjectResult, str].Ok(BuildProjectResult(bin_path: move bin_path, public_dir: move public_dir))
+
+pub fn int cmd_new(str target, str tmpl):
+    if(tmpl != "static" and tmpl != "fullstack" and tmpl != "ui"):
+        output("error: unknown template '{tmpl}'")
+        return 2
+    if(exists_no_follow(target)):
+        output("error: target '{target}' already exists")
+        return 1
+    str scaffold = join(join(find_repo_root(),"src/toolchain/scaffolds"),tmpl)
+    if(not exists(scaffold)):
+        output("error: missing project scaffold")
+        return 1
+    match(copy_tree(scaffold,target)):
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+        case Result.Ok(_):
+            int _ok = 0
+    output("[aurora] created {tmpl} project at {target}")
+    return 0
+
+pub fn int cmd_package(str repo_root, str project_dir, str out_dir, bool desktop):
+    BuildProjectResult bres = BuildProjectResult(bin_path: "", public_dir: "")
+    match(build_project(repo_root, project_dir, "release", false, true, false, "")):
+        case Result.Ok(r):
+            bres = move r
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    str bin_to_pkg = clone_str(bres.bin_path)
+    if(desktop):
+        match(build_desktop_launcher(repo_root, bres.bin_path, "release", project_dir)):
+            case Result.Ok(dbin):
+                bin_to_pkg = move dbin
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+    if(exists_no_follow(out_dir)):
+        output("error: package destination must be new: {out_dir}")
+        return 1
+    match(create_dir_all(out_dir)):
+        case Result.Err(e):
+            output("error: {io_error_message(e)}")
+            return 1
+        case Result.Ok(_):
+            int _ok = 0
+    if(desktop):
+        match(load_manifest(project_dir)):
+            case Result.Err(_):
+                return 1
+            case Result.Ok(m):
+                if(m.replay.enabled):
+                    match(install_helpers(parent(bin_to_pkg), out_dir)):
+                        case Result.Err(e):
+                            output("error: {e}")
+                            return 1
+                        case Result.Ok(_):
+                            int _installed = 0
+    str bname = file_name(bin_to_pkg)
+    str dst_bin = join(out_dir, bname)
+    match(copy_file(bin_to_pkg, dst_bin)):
+        case Result.Err(e):
+            output("error: {io_error_message(e)}")
+            return 1
+        case Result.Ok(_):
+            int _ok2 = 0
+    set_permissions(dst_bin, 493u32) // 0755
+    str assets_src = join("{bres.bin_path}-assets", "public")
+    if(exists(assets_src)):
+        str dest = join(out_dir, "public")
+        if(desktop):
+            dest = join("{out_dir}/{file_name(bres.bin_path)}-assets", "public")
+        match(copy_tree(assets_src,dest)):
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+            case Result.Ok(_):
+                int _ok_copy = 0
+    str mpath = join(project_dir, "aurora.toml")
+
+    u64 total_bytes = 0u64
+    StrList pfiles = list_files_recursive(out_dir)
+    usize i = 0usize
+    while(i < pfiles.len()):
+        str fp = pfiles.get(i)
+        match(metadata(fp)):
+            case Result.Ok(md):
+                total_bytes += md.size
+            case Result.Err(_):
+                int _n = 0
+        i += 1usize
+    output("[aurora:package] packaged {out_dir} ({total_bytes} bytes total)")
+    if(total_bytes > 10485760u64):
+        output("[aurora:package] warning: package exceeds 10 MB target ({total_bytes} bytes)")
+    return 0

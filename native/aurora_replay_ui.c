@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -73,7 +74,7 @@ int32_t aurora_replay_match(const AuroraReplayConfig *cfg, uint32_t keyval, uint
     uint32_t held = state & cfg->relevant_mods;
     if (keyval == cfg->debug_keyval && held == cfg->debug_mods) {
         *action = AURORA_REPLAY_ACTION_TOGGLE;
-    } else if (keyval == cfg->shot_keyval && held == cfg->shot_mods) {
+    } else if (!cfg->disable_shots && keyval == cfg->shot_keyval && held == cfg->shot_mods) {
         *action = AURORA_REPLAY_ACTION_SHOT;
     }
     return AURORA_REPLAY_OK;
@@ -103,6 +104,25 @@ int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySe
     s->recording = 1;
     s->started_ms = now_ms();
     return AURORA_REPLAY_OK;
+}
+
+/* Process-only counters. No global process names or window information. */
+void aurora_replay_sample(AuroraReplaySession *s) {
+    if (!s || !s->recording || s->samples >= 3600u) return;
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru)) return;
+    long cpu_ms = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000L
+        + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000L;
+    char path[600], sample[160];
+    snprintf(path, sizeof path, "%s/resources.jsonl", s->dir);
+    int n = snprintf(sample, sizeof sample, "{\"t_ms\":%ld,\"cpu_ms\":%ld,\"peak_rss_kib\":%ld}\n",
+                     (long)(now_ms() - s->started_ms), cpu_ms, ru.ru_maxrss);
+    if (n <= 0 || (size_t)n >= sizeof sample) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        if (write(fd, sample, (size_t)n) == n) s->samples++;
+        close(fd);
+    }
 }
 
 int32_t aurora_replay_event(AuroraReplaySession *s, const char *kind, const char *status, const char *detail) {
@@ -159,8 +179,13 @@ static int run_sanitiser(const AuroraReplayConfig *cfg, const uint8_t *png, size
         dup2(out_p[1], STDOUT_FILENO);
         /* stderr is inherited: the helper prints only short refusal reasons, never image bytes. */
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
-        execl(cfg->helper_python, cfg->helper_python, "-I", cfg->helper_script,
-              "mask", "--regions", cfg->regions_json, (char *)NULL);
+        if (cfg->helper_python && cfg->helper_python[0] != '\0') {
+            execl(cfg->helper_python, cfg->helper_python, "-I", cfg->helper_script,
+                  "mask", "--regions", cfg->regions_json, (char *)NULL);
+        } else {
+            execl(cfg->helper_script, cfg->helper_script,
+                  "mask", "--regions", cfg->regions_json, (char *)NULL);
+        }
         _exit(127);
     }
     close(in_p[0]);
@@ -331,9 +356,15 @@ int32_t aurora_replay_export_run(const AuroraReplayConfig *cfg, const char *dir,
         dup2(out_p[1], STDOUT_FILENO);
         close(out_p[0]);
         close(out_p[1]);
-        execl(cfg->helper_python, cfg->helper_python, "-I", cfg->export_script,
-              "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s,
-              "--screenshots", include_shots ? "yes" : "no", (char *)NULL);
+        if (cfg->helper_python && cfg->helper_python[0] != '\0') {
+            execl(cfg->helper_python, cfg->helper_python, "-I", cfg->export_script,
+                  "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s,
+                  "--screenshots", include_shots ? "yes" : "no", (char *)NULL);
+        } else {
+            execl(cfg->export_script, cfg->export_script,
+                  "export", "--session", dir, "--dropped", dropped_s, "--refused", refused_s,
+                  "--screenshots", include_shots ? "yes" : "no", (char *)NULL);
+        }
         _exit(127);
     }
     close(out_p[1]);
@@ -376,9 +407,10 @@ int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession 
     return aurora_replay_export_run(cfg, s->dir, s->dropped_events, s->refused_shots, include_shots, out, cap);
 }
 
-/* Runs replay_send.py with the developer's endpoint. Refused unless auto_send is on and the URL was validated. */
+/* Runs replay_send (native helper when helper_python is NULL, or Python script when set).
+ * Refused unless auto_send is on and the URL was validated. */
 int32_t aurora_replay_send_run(const AuroraReplayConfig *cfg, const char *bundle_path) {
-    if (!cfg || !cfg->auto_send || !cfg->report_url || !cfg->send_script || !cfg->helper_python || !bundle_path ||
+    if (!cfg || !cfg->auto_send || !cfg->report_url || !cfg->send_script || !bundle_path ||
         bundle_path[0] != '/') {
         return AURORA_REPLAY_ERR_INVALID_ARG;
     }
@@ -390,8 +422,13 @@ int32_t aurora_replay_send_run(const AuroraReplayConfig *cfg, const char *bundle
             dup2(devnull, STDIN_FILENO);
             dup2(devnull, STDOUT_FILENO);
         }
-        execl(cfg->helper_python, cfg->helper_python, "-I", cfg->send_script,
-              "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
+        if (cfg->helper_python && cfg->helper_python[0] != '\0') {
+            execl(cfg->helper_python, cfg->helper_python, "-I", cfg->send_script,
+                  "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
+        } else {
+            execl(cfg->send_script, cfg->send_script,
+                  "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
+        }
         _exit(127);
     }
     int status = 0;

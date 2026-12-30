@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src aurora:; script-src aurora:; img-src aurora:; base-uri 'none'; form-action 'none'">
+<title>Replay Inspector</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="inspect.js"></script>
+<header><strong>Aurora</strong> / Replay Inspector <span>Local report · Untrusted data</span></header>
+<main>
+<h1>Recording summary</h1>
+<p id="description"></p>
+<div class="columns">
+<section><h2>Application events</h2><ol id="events"></ol></section>
+<section><h2>Failures and interruptions</h2><div id="failures"></div>
+<h2>Resource timeline</h2><div id="resources"></div></section>
+</div>
+<section><h2>Dependency comparison</h2><pre id="dependencies"></pre></section>
+<details><summary>Environment and library inventory</summary><pre id="environment"></pre></details>
+<section><h2>Application screenshots</h2><div id="shots"></div></section>
+<section><h2>Reproduction limits</h2>
+<p>This recording describes UI events. It cannot reproduce HTTP requests, user input or external services. Missing samples and omitted screenshots cannot be recovered. Checksums detect corruption and do not identify the reporter.</p>
+<pre id="limits"></pre></section>
+</main>

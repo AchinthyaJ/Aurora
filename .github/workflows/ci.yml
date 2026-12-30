@@ -22,7 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check pinned toolchain and native dependencies
-        run: python3 scripts/check_deps.py
+        run: make check-deps
+      - name: Native CLI, reference parity and Showcase
+        run: make test-toolchain test-flagship test-replay test-phase2 test-bugreport test-replay-send test-native-replay test-showcase
       - name: Native adapter tests (ASan + UBSan)
         run: make test-native
       - name: Artha unit tests (dev, o3, ASan + UBSan)

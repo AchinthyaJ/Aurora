@@ -1,5 +1,5 @@
 # Project Aurora — Reproducible Build, Test & Benchmark Makefile
-# Requires: arthac 0.2.0 (e329766), clang, mold (or lld), pkg-config, libllhttp 9.3.x, python3 >= 3.10.
+# Requires: arthac 0.3.0 (a149cf5), clang, mold (or lld), pkg-config, libllhttp 9.3.x, OpenSSL, zlib. Python is for reference tests and benchmarks.
 
 ARTHAC ?= $(shell command -v arthac 2>/dev/null || echo $(HOME)/.local/bin/arthac)
 CC := clang
@@ -30,10 +30,55 @@ NATIVE_SAN_OBJS := $(SAN_DIR)/aurora_sys.o $(SAN_DIR)/aurora_net.o $(SAN_DIR)/au
 
 .PHONY: all check-deps build-native build-native-san test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-replay-send test-native-replay examples test-integration test bench ci clean
 
-all: check-deps build-native examples
+CLI := build/aurora
+TOOLCHAIN := $(filter-out src/toolchain/replay_send.artha,$(wildcard src/toolchain/*.artha))
+PREFIX ?= $(HOME)/.local
+export ARTHAC
 
-check-deps:
-	ARTHAC="$(ARTHAC)" $(PYTHON) scripts/check_deps.py
+.PHONY: bootstrap install test-toolchain test-showcase test-flagship
+all: bootstrap check-deps build-native examples
+
+bootstrap: $(CLI) build/aurora-replay-capture build/aurora-replay-export
+
+ARTHA_STDLIB ?= $(abspath ../torsu/stdlib)
+SHIMS := $(addprefix build/stdlib/,artha_sys_linux.o artha_crypto.o artha_compress.o artha_tls.o)
+build/stdlib/%.o: $(ARTHA_STDLIB)/native/%.c $(ARTHA_STDLIB)/native/artha_sys.h
+	@mkdir -p build/stdlib
+	$(CC) -O2 -fPIC -D_GNU_SOURCE -c $< -o $@
+
+build/libartha-runtime.a: $(SHIMS)
+	ar rcs $@ $^
+
+
+$(CLI): $(TOOLCHAIN) build/libartha-runtime.a native/aurora_replay_transport.c native/aurora_http.c native/aurora_http.h
+	@mkdir -p build
+	$(ARTHAC) src/toolchain/main.artha --verify-ir --opt=dev --emit-obj -o $@.o
+	$(CC) -O2 -D_GNU_SOURCE $(LLHTTP_CFLAGS) $@.o native/aurora_replay_transport.c native/aurora_http.c build/libartha-runtime.a $(LINKER) $(LLHTTP_LIBS) -lm -lpthread -lcrypto -lz -o $@
+
+build/aurora-replay-%: src/toolchain/replay_%.artha $(TOOLCHAIN)
+	@mkdir -p build
+	$(ARTHAC) $< --verify-ir --opt=dev -o $@
+
+# Source-linked install. The checkout supplies the framework sources and native adapters.
+install: bootstrap
+	install -d "$(PREFIX)/bin"
+	ln -sfn "$(CURDIR)/$(CLI)" "$(PREFIX)/bin/aurora"
+
+test-flagship: bootstrap
+	$(PYTHON) tests/unit/test_flagship_tooling.py
+	$(PYTHON) tests/unit/test_zero_port.py
+	$(PYTHON) tests/test_windows_fusion.py
+
+test-toolchain: bootstrap
+	$(PYTHON) tests/integration/test_toolchain.py
+
+test-showcase: bootstrap
+	$(CLI) build examples/showcase --profile=release
+	$(PYTHON) tests/integration/test_showcase.py
+
+
+check-deps: bootstrap
+	$(CLI) doctor --toolchain
 
 $(BUILD_DIR)/%.o: native/%.c native/%.h
 	@mkdir -p $(BUILD_DIR)
@@ -70,17 +115,17 @@ test-native: build-native-san $(SAN_DIR)/aurora_shield.o $(SAN_DIR)/aurora_fusio
 		$(LINKER) $(SAN_FLAGS) -o $(SAN_DIR)/test_fusion_policy
 	$(SAN_DIR)/test_fusion_policy
 
-test-unit: build-native
+test-unit: bootstrap build-native
 	@mkdir -p build/unit
-	$(PYTHON) src/cli/aurora.py build-file tests/unit/test_aurora_core.artha --opt=dev --verify-ir -o build/unit/test_aurora_core_dev
+	$(CLI) build-file tests/unit/test_aurora_core.artha --opt=dev --verify-ir -o build/unit/test_aurora_core_dev
 	build/unit/test_aurora_core_dev
 
-test-unit-o3: build-native
+test-unit-o3: bootstrap build-native
 	@mkdir -p build/unit
-	$(PYTHON) src/cli/aurora.py build-file tests/unit/test_aurora_core.artha --opt=o3 --verify-ir -o build/unit/test_aurora_core_o3
+	$(CLI) build-file tests/unit/test_aurora_core.artha --opt=o3 --verify-ir -o build/unit/test_aurora_core_o3
 	build/unit/test_aurora_core_o3
 
-test-native-replay:
+test-native-replay: bootstrap
 	$(PYTHON) tests/unit/test_native_replay.py
 
 test-bugreport:
@@ -95,34 +140,36 @@ test-phase2:
 test-replay:
 	$(PYTHON) tests/unit/test_replay.py
 
-test-unit-san: build-native-san
+test-unit-san: bootstrap build-native-san
 	@mkdir -p $(SAN_DIR)
-	$(PYTHON) src/cli/aurora.py build-file tests/unit/test_aurora_core.artha --opt=dev --verify-ir --sanitize -o $(SAN_DIR)/test_aurora_core_san
+	$(CLI) build-file tests/unit/test_aurora_core.artha --opt=dev --verify-ir --sanitize -o $(SAN_DIR)/test_aurora_core_san
 	$(SAN_DIR)/test_aurora_core_san
 
 examples: check-deps
-	$(PYTHON) src/cli/aurora.py build examples/static-site --profile=$(PROFILE)
-	$(PYTHON) src/cli/aurora.py build examples/fullstack-app --profile=$(PROFILE)
-	$(PYTHON) src/cli/aurora.py build examples/artha-ui-app --profile=$(PROFILE)
-	$(PYTHON) src/cli/aurora.py build benchmarks/bench_app --profile=$(PROFILE)
+	$(CLI) build examples/static-site --profile=$(PROFILE)
+	$(CLI) build examples/fullstack-app --profile=$(PROFILE)
+	$(CLI) build examples/artha-ui-app --profile=$(PROFILE)
+	$(CLI) build benchmarks/bench_app --profile=$(PROFILE)
 
 test-integration: examples
 	$(PYTHON) tests/integration/run_integration.py --profile=$(PROFILE)
 
-test: check-deps test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-replay-send test-native-replay test-integration
+test: check-deps test-toolchain test-flagship test-native test-unit test-unit-o3 test-unit-san test-replay test-phase2 test-bugreport test-replay-send test-native-replay test-integration test-showcase
 
 bench:
 	$(MAKE) PROFILE=release examples
 	$(PYTHON) benchmarks/run_benchmarks.py
 
 ci:
-	$(MAKE) check-deps
-	$(MAKE) test-native
-	$(MAKE) test-unit
-	$(MAKE) test-unit-o3
-	$(MAKE) test-unit-san
-	$(MAKE) PROFILE=dev test-integration
+	$(MAKE) PROFILE=dev test
 	$(MAKE) PROFILE=release test-integration
 
 clean:
 	rm -rf build/
+
+.PHONY: fuzz-http
+fuzz-http:
+	@mkdir -p build/fuzz/corpus
+	printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' > build/fuzz/corpus/get
+	$(CC) -O1 -g -D_GNU_SOURCE -Inative $(SAN_FLAGS) -fsanitize=fuzzer $(LLHTTP_CFLAGS) tests/native/fuzz_http.c native/aurora_http.c $(LLHTTP_LIBS) -o build/fuzz/http
+	build/fuzz/http -runs=1000000 -max_len=4096 -seed=42 build/fuzz/corpus

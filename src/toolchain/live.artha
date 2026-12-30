@@ -1,0 +1,289 @@
+// Aurora Live — explicit state ownership contract validator & Artha dispatch codegen.
+// Replaces src/cli/live.py with zero Python dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.toml as toml
+import artha.toml (TomlDoc, toml_error_format)
+import util
+
+pub struct LiveSpec:
+    pub StrList action_names
+    pub Vec[i64] action_ids
+    pub Vec[bool] action_csrf
+    pub Vec[bool] action_auth
+    pub StrList state_names
+    pub StrList errors
+
+impl LiveSpec:
+    pub fn Self new():
+        return LiveSpec(
+            action_names: StrList.new(),
+            action_ids: Vec::[i64].new(),
+            action_csrf: Vec::[bool].new(),
+            action_auth: Vec::[bool].new(),
+            state_names: StrList.new(),
+            errors: StrList.new()
+        )
+
+fn bool valid_scope(str s):
+    return s == "REQUEST" or s == "SESSION" or s == "COMPONENT" or s == "APP_SHARED" or s == "BROWSER"
+
+fn bool valid_visibility(str s):
+    return s == "public" or s == "private"
+
+fn bool valid_mutability(str s):
+    return s == "read_only" or s == "read_write"
+
+fn bool seen_action_id(Vec[i64] ids, i64 id):
+    usize i = 0usize
+    while(i < ids.len):
+        match(ids.get(i)):
+            case Option.Some(v):
+                if(v == id):
+                    return true
+            case Option.None:
+                break
+        i += 1usize
+    return false
+
+pub fn LiveSpec load_live_spec_toml(str raw_toml):
+    LiveSpec spec = LiveSpec.new()
+    if(raw_toml.len() == 0usize):
+        return move spec
+    TomlDoc doc = TomlDoc.empty()
+    match(toml.parse(raw_toml)):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            spec.errors.push("invalid TOML: " + toml_error_format(e))
+            return move spec
+    usize live_idx = 0usize
+    match(doc.table_get(doc.root, "live")):
+        case Option.Some(i):
+            if(not toml_is_table(doc, i)):
+                spec.errors.push("[live] section must be a table")
+                return move spec
+            live_idx = i
+        case Option.None:
+            return move spec
+
+    match(doc.table_get(live_idx, "state")):
+        case Option.Some(st_idx):
+            StrList skeys = toml_table_keys(doc, st_idx)
+            usize i = 0usize
+            while(i < skeys.len()):
+                str sname = skeys.get(i)
+                i += 1usize
+                if(not is_valid_ident(sname)):
+                    spec.errors.push("live.state.{sname}: invalid identifier")
+                    continue
+                match(doc.table_get(st_idx, sname)):
+                    case Option.Some(cfg_idx):
+                        if(not toml_is_table(doc, cfg_idx)):
+                            spec.errors.push("live.state.{sname}: must be an explicit table declaring scope, visibility, mutability, and requires_auth (shorthand strings removed)")
+                            continue
+                        bool missing = false
+                        match(doc.table_get(cfg_idx, "scope")):
+                            case Option.None:
+                                spec.errors.push("live.state.{sname}: missing required contract field 'scope'")
+                                missing = true
+                            case Option.Some(_):
+                                int _o1 = 0
+                        match(doc.table_get(cfg_idx, "visibility")):
+                            case Option.None:
+                                spec.errors.push("live.state.{sname}: missing required contract field 'visibility'")
+                                missing = true
+                            case Option.Some(_):
+                                int _o2 = 0
+                        match(doc.table_get(cfg_idx, "mutability")):
+                            case Option.None:
+                                spec.errors.push("live.state.{sname}: missing required contract field 'mutability'")
+                                missing = true
+                            case Option.Some(_):
+                                int _o3 = 0
+                        match(doc.table_get(cfg_idx, "requires_auth")):
+                            case Option.None:
+                                spec.errors.push("live.state.{sname}: missing required contract field 'requires_auth'")
+                                missing = true
+                            case Option.Some(_):
+                                int _o4 = 0
+                        if(missing):
+                            continue
+                        str scope_s = to_ascii_upper(toml_get_str_or(doc, cfg_idx, "scope", ""))
+                        str vis_s = to_ascii_lower(toml_get_str_or(doc, cfg_idx, "visibility", ""))
+                        str mut_s = to_ascii_lower(toml_get_str_or(doc, cfg_idx, "mutability", ""))
+                        bool req_auth = toml_get_bool_or(doc, cfg_idx, "requires_auth", false)
+                        if(not valid_scope(scope_s)):
+                            spec.errors.push("live.state.{sname}: invalid scope '{scope_s}'")
+                            continue
+                        if(not valid_visibility(vis_s)):
+                            spec.errors.push("live.state.{sname}: invalid visibility '{vis_s}' (expected 'public' or 'private')")
+                            continue
+                        if(not valid_mutability(mut_s)):
+                            spec.errors.push("live.state.{sname}: invalid mutability '{mut_s}' (expected 'read_only' or 'read_write')")
+                            continue
+                        if(scope_s == "APP_SHARED" and vis_s == "private"):
+                            spec.errors.push("live.state.{sname}: APP_SHARED state cannot have visibility = 'private'; use SESSION, COMPONENT, or REQUEST")
+                            continue
+                        if(scope_s == "APP_SHARED" and req_auth):
+                            spec.errors.push("live.state.{sname}: APP_SHARED state cannot set requires_auth = true; per-user authenticated state must use SESSION or REQUEST")
+                            continue
+                        if(scope_s == "BROWSER" and vis_s == "private" and req_auth):
+                            spec.errors.push("live.state.{sname}: authenticated private state must not rely on BROWSER-local storage")
+                            continue
+                        spec.state_names.push(sname)
+                    case Option.None:
+                        continue
+        case Option.None:
+            int _nst = 0
+
+    match(doc.table_get(live_idx, "actions")):
+        case Option.Some(act_idx):
+            StrList akeys = toml_table_keys(doc, act_idx)
+            usize j = 0usize
+            while(j < akeys.len()):
+                str aname = akeys.get(j)
+                j += 1usize
+                if(not is_valid_ident(aname)):
+                    spec.errors.push("live.actions.{aname}: invalid identifier")
+                    continue
+                match(doc.table_get(act_idx, aname)):
+                    case Option.Some(adata):
+                        if(not toml_is_table(doc, adata)):
+                            spec.errors.push("live.actions.{aname}: expected table")
+                            continue
+                        i64 aid = toml_get_i64_or(doc, adata, "id", 0i64)
+                        if(aid <= 0i64):
+                            spec.errors.push("live.actions.{aname}: action id must be a positive integer")
+                            continue
+                        if(seen_action_id(spec.action_ids, aid)):
+                            spec.errors.push("live.actions.{aname}: duplicate action id {aid}")
+                            continue
+                        bool mutates = toml_get_bool_or(doc, adata, "mutates", true)
+                        bool csrf = toml_get_bool_or(doc, adata, "csrf_required", mutates)
+                        bool req_auth = toml_get_bool_or(doc, adata, "requires_auth", false)
+                        str scope_s = to_ascii_upper(toml_get_str_or(doc, adata, "scope", "SESSION"))
+                        if(mutates and not csrf):
+                            spec.errors.push("live.actions.{aname}: mutating Live action must enforce csrf_required = true")
+                        if(not valid_scope(scope_s)):
+                            spec.errors.push("live.actions.{aname}: invalid state scope '{scope_s}'")
+                        spec.action_names.push(aname)
+                        spec.action_ids.push(aid)
+                        spec.action_csrf.push(csrf)
+                        spec.action_auth.push(req_auth)
+                    case Option.None:
+                        continue
+        case Option.None:
+            int _na = 0
+    return move spec
+
+fn i64 get_i64_at(Vec[i64] v, usize i):
+    match(v.get(i)):
+        case Option.Some(x):
+            return x
+        case Option.None:
+            return 0i64
+    return 0i64
+
+fn bool get_bool_at(Vec[bool] v, usize i):
+    match(v.get(i)):
+        case Option.Some(x):
+            return x
+        case Option.None:
+            return false
+    return false
+
+pub fn str generate_artha_live_dispatch(LiveSpec spec):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("// GENERATED BY aurora live — DO NOT EDIT.\n")
+    sb.push_str("// Strict integer Action-ID allowlist (no dynamic native function calls).\n\n")
+    usize n = spec.action_names.len()
+    Vec[usize] order = Vec::[usize].new()
+    usize i = 0usize
+    while(i < n):
+        order.push(i)
+        i += 1usize
+    i = 1usize
+    while(i < order.len):
+        usize key_i = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                key_i = v
+            case Option.None:
+                break
+        i64 key_id = get_i64_at(spec.action_ids, key_i)
+        usize j = i
+        while(j > 0usize):
+            usize prev_i = 0usize
+            match(order.get(j - 1usize)):
+                case Option.Some(v):
+                    prev_i = v
+                case Option.None:
+                    break
+            if(get_i64_at(spec.action_ids, prev_i) > key_id):
+                order.set(j, prev_i)
+                j -= 1usize
+            else:
+                break
+        order.set(j, key_i)
+        i += 1usize
+
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        str uname = to_ascii_upper(spec.action_names.get(idx))
+        i64 aid = get_i64_at(spec.action_ids, idx)
+        sb.push_str("pub const int LIVE_ACTION_{uname} = {aid}\n")
+        i += 1usize
+
+    sb.push_str("\npub fn bool live_action_is_allowed(int action_id):\n")
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        i64 aid = get_i64_at(spec.action_ids, idx)
+        sb.push_str("    if(action_id == {aid}):\n        return true\n")
+        i += 1usize
+    sb.push_str("    return false\n\n")
+
+    sb.push_str("pub fn bool live_action_requires_csrf(int action_id):\n")
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        if(get_bool_at(spec.action_csrf, idx)):
+            i64 aid = get_i64_at(spec.action_ids, idx)
+            sb.push_str("    if(action_id == {aid}):\n        return true\n")
+        i += 1usize
+    sb.push_str("    return false\n\n")
+
+    sb.push_str("pub fn bool live_action_requires_auth(int action_id):\n")
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        if(get_bool_at(spec.action_auth, idx)):
+            i64 aid = get_i64_at(spec.action_ids, idx)
+            sb.push_str("    if(action_id == {aid}):\n        return true\n")
+        i += 1usize
+    sb.push_str("    return false\n")
+    return sb.to_str()

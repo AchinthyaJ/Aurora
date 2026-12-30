@@ -1,0 +1,481 @@
+// Aurora Doctor — external startup & toolchain diagnostics.
+// Replaces src/cli/doctor.py and scripts/check_deps.py with zero Python dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import artha.toml as toml
+import artha.toml (TomlDoc, toml_error_format)
+import artha.json as json
+import artha.json (JsonWriter)
+import util
+import envsnap
+
+pub fn str status_req_ok():
+    return "REQUIRED AND AVAILABLE"
+pub fn str status_req_miss():
+    return "REQUIRED BUT MISSING"
+pub fn str status_ver_mismatch():
+    return "VERSION MISMATCH"
+pub fn str status_opt_ok():
+    return "OPTIONAL AND AVAILABLE"
+pub fn str status_opt_miss():
+    return "OPTIONAL BUT MISSING"
+pub fn str status_unverified():
+    return "UNKNOWN OR UNVERIFIED"
+
+struct ItemStore:
+    StrList cats
+    StrList names
+    Vec[bool] reqs
+    StrList statuses
+    StrList details
+
+impl ItemStore:
+    fn Self new():
+        return ItemStore(cats: StrList.new(), names: StrList.new(), reqs: Vec::[bool].new(), statuses: StrList.new(), details: StrList.new())
+    fn add(inout self, str cat, str name, bool req, str st, str det):
+        self.cats.push(cat)
+        self.names.push(name)
+        self.reqs.push(req)
+        self.statuses.push(st)
+        self.details.push(det)
+    fn usize len(self):
+        return self.names.len()
+    fn bool is_req(self, usize i):
+        match(self.reqs.get(i)):
+            case Option.Some(v):
+                return v
+            case Option.None:
+                return false
+        return false
+
+struct FindingStore:
+    StrList sevs
+    StrList cats
+    StrList msgs
+
+impl FindingStore:
+    fn Self new():
+        return FindingStore(sevs: StrList.new(), cats: StrList.new(), msgs: StrList.new())
+    fn add(inout self, str sev, str cat, str msg):
+        self.sevs.push(sev)
+        self.cats.push(cat)
+        self.msgs.push(msg)
+    fn usize len(self):
+        return self.msgs.len()
+
+fn check_lib(str soname, str machine, LdCache cache, bool req, inout ItemStore items):
+    match(resolve_library(soname, cache)):
+        case Option.None:
+            str st = status_opt_miss()
+            if(req):
+                st = status_req_miss()
+            items.add("library", soname, req, st, "not found by dynamic loader cache or system library dirs")
+        case Option.Some(rpath):
+            ElfHeader eh = read_elf_header(rpath)
+            if(not eh.valid):
+                items.add("library", soname, req, status_unverified(), "found, but ELF header could not be read")
+                return
+            if(eh.elf_class != "ELF64" or (machine.len() > 0usize and machine != "UNKNOWN" and eh.machine != machine)):
+                items.add("library", soname, req, status_ver_mismatch(), "ABI incompatible: {eh.elf_class} / {eh.machine}, expects {machine}")
+                return
+            str st = status_opt_ok()
+            if(req):
+                st = status_req_ok()
+            items.add("library", soname, req, st, "resolved, ELF64 and machine type match")
+
+fn check_pkg(str name, bool req, LdCache cache, str machine, inout ItemStore items):
+    if(not has_executable("pkg-config")):
+        items.add("pkgconfig", name, req, status_unverified(), "pkg-config is not installed; cannot verify")
+        return
+    StrList args = StrList.new()
+    args.push("--modversion")
+    args.push(name)
+    CmdOutput ver_r = run_cmd("pkg-config", args)
+    if(not ver_r.ok):
+        str st = status_opt_miss()
+        if(req):
+            st = status_req_miss()
+        items.add("pkgconfig", name, req, st, "package not found by pkg-config")
+        return
+    str ver = trim(ver_r.stdout)
+    if(name == "libllhttp"):
+        StrList bounds = StrList.new()
+        bounds.push("--exists")
+        bounds.push("libllhttp >= 9.3.0")
+        bounds.push("libllhttp < 10")
+        if(not run_cmd("pkg-config", bounds).ok):
+            items.add("pkgconfig", name, true, status_req_miss(), "need >=9.3.0 and <10, got {ver}")
+            return
+    StrList largs = StrList.new()
+    largs.push("--libs-only-l")
+    largs.push(name)
+    CmdOutput lib_r = run_cmd("pkg-config", largs)
+    StrList flags = split_ws_list(lib_r.stdout)
+    usize fi = 0usize
+    while(fi < flags.len()):
+        str fl = flags.get(fi)
+        fi += 1usize
+        if(starts_with(fl, "-l")):
+            str base = substr_bytes(fl, 2usize, fl.len())
+            match(find_soname_prefix(cache, base)):
+                case Option.None:
+                    str st = status_opt_miss()
+                    if(req):
+                        st = status_req_miss()
+                    items.add("pkgconfig", name, req, st, "pkg-config reports {ver} but lib{base} is not resolvable")
+                    return
+                case Option.Some(sn):
+                    ItemStore tmp = ItemStore.new()
+                    check_lib(sn, machine, cache, req, tmp)
+                    if(tmp.len() > 0usize):
+                        str tst = tmp.statuses.get(0usize)
+                        if(tst != status_req_ok() and tst != status_opt_ok()):
+                            items.add("pkgconfig", name, req, tst, "{sn}: {tmp.details.get(0usize)}")
+                            return
+    str st = status_opt_ok()
+    if(req):
+        st = status_req_ok()
+    items.add("pkgconfig", name, req, st, "version {ver}; libraries resolved and ABI-compatible")
+
+fn requirements(TomlDoc doc, usize table, bool req, LdCache cache, str machine, inout ItemStore items):
+    StrList exes = toml_get_str_list(doc,table,"executables")
+    usize i = 0usize
+    while(i < exes.len()):
+        str ex = exes.get(i)
+        i += 1usize
+        bool ok = has_executable(ex)
+        str status = status_opt_miss()
+        if(req):
+            status = status_req_miss()
+        if(ok):
+            status = status_opt_ok()
+            if(req):
+                status = status_req_ok()
+        items.add("executable",ex,req,status,"PATH lookup")
+    StrList libs = toml_get_str_list(doc,table,"libraries")
+    i = 0usize
+    while(i < libs.len()):
+        check_lib(libs.get(i),machine,cache,req,items)
+        i += 1usize
+    match(doc.table_get(table,"pkgconfig")):
+        case Option.None:
+            return
+        case Option.Some(arr):
+            i = 0usize
+            while(i < doc.array_len(arr)):
+                match(doc.array_get(arr,i)):
+                    case Option.None:
+                        return
+                    case Option.Some(row):
+                        str name = toml_get_str_or(doc,row,"name","")
+                        str minimum = toml_get_str_or(doc,row,"min","")
+                        if(name.len() == 0usize or starts_with(name,"-")):
+                            items.add("pkgconfig",name,req,status_req_miss(),"invalid package name")
+                        else:
+                            check_pkg(name,req,cache,machine,items)
+                            if(minimum.len() > 0usize):
+                                StrList args = StrList.new()
+                                args.push("--atleast-version={minimum}")
+                                args.push(name)
+                                if(not run_cmd("pkg-config",args).ok):
+                                    items.add("pkgconfig",name,req,status_ver_mismatch(),"need >= {minimum}")
+                i += 1usize
+
+fn bool kernel_ok(str version, str minimum):
+    StrList actual = split_non_empty(version,"-")
+    if(actual.len() == 0usize):
+        return false
+    StrList parts = split_non_empty(actual.get(0usize),".")
+    StrList limits = split_non_empty(minimum,".")
+    usize i = 0usize
+    while(i < limits.len()):
+        if(i >= parts.len()):
+            return false
+        match(to_i64(parts.get(i))):
+            case Result.Err(_):
+                return false
+            case Result.Ok(a):
+                match(to_i64(limits.get(i))):
+                    case Result.Err(_):
+                        return false
+                    case Result.Ok(b):
+                        if(a != b):
+                            return a > b
+        i += 1usize
+    return limits.len() > 0usize
+
+fn hardware(TomlDoc doc, usize table, inout ItemStore items):
+    StrList archs = toml_get_str_list(doc,table,"architectures")
+    if(archs.len() > 0usize):
+        CpuInfo cpu = read_cpu_info()
+        str arch = clone_str(cpu.arch)
+        str st = status_req_miss()
+        if(archs.contains(arch)):
+            st = status_req_ok()
+        items.add("architecture",arch,true,st,archs.join(", "))
+    str minimum = toml_get_str_or(doc,table,"os_min_kernel","")
+    if(minimum.len() > 0usize):
+        OsInfo os = read_os_info()
+        str cur = clone_str(os.kernel)
+        str st = status_ver_mismatch()
+        if(kernel_ok(cur,minimum)):
+            st = status_req_ok()
+        items.add("operating_system","kernel",true,st,"need >= {minimum}, observed {cur}")
+    StrList required = toml_get_str_list(doc,table,"cpu_features")
+    if(required.len() == 0usize):
+        return
+    StrList flags = StrList.new()
+    match(read("/proc/cpuinfo")):
+        case Result.Err(_):
+            items.add("cpu_feature","flags",true,status_unverified(),"cannot read cpuinfo")
+            return
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize j = 0usize
+            while(j < lines.len()):
+                str line = lines.get(j)
+                if(starts_with(line,"flags") or starts_with(line,"Features")):
+                    flags = split_ws_list(line)
+                    break
+                j += 1usize
+    usize i = 0usize
+    while(i < required.len()):
+        str feat = required.get(i)
+        str st = status_req_miss()
+        if(flags.len() == 0usize):
+            st = status_unverified()
+        elif(flags.contains(feat)):
+            st = status_req_ok()
+        items.add("cpu_feature",feat,true,st,"/proc/cpuinfo")
+        i += 1usize
+
+fn supervise(str bin, i32 ms, inout FindingStore findings):
+    if(bin.len() == 0usize):
+        findings.add("ERROR","startup","--launch needs an existing application binary")
+        return
+    Command cmd = Command.new(bin)
+    cmd.env_clear()
+    cmd.capture_stdout(true)
+    cmd.capture_stderr(true)
+    match(cmd.spawn()):
+        case Result.Err(e):
+            findings.add("ERROR","startup",process_error_message(e))
+        case Result.Ok(child):
+            Child ch = move child
+            match(ch.wait_timeout(ms)):
+                case Result.Err(e):
+                    findings.add("ERROR","startup",process_error_message(e))
+                case Result.Ok(st):
+                    if(not st.timed_out):
+                        if(not st.success()):
+                            findings.add("ERROR","startup","exit {st.code}, signal {st.signal}")
+                        else:
+                            findings.add("INFO","startup","application exited successfully")
+                        return
+                    findings.add("INFO","startup","process survived observation window, readiness unverified")
+            ch.kill_group(15)
+            match(ch.wait_timeout(1000)):
+                case Result.Ok(done):
+                    if(not done.timed_out):
+                        return
+                case Result.Err(_):
+                    findings.add("ERROR","startup","failed to wait for application")
+            ch.kill_group(9)
+            ch.wait()
+
+pub fn int run_doctor_cmd(str project_dir, str app_bin, bool as_json, bool check_toolchain, i32 launch_ms):
+    ItemStore items = ItemStore.new()
+    FindingStore findings = FindingStore.new()
+    LdCache cache = load_ld_cache()
+
+    if(check_toolchain):
+        str arthac_bin = find_arthac()
+        if(arthac_bin.len() == 0usize):
+            items.add("toolchain", "arthac", true, status_req_miss(), "set ARTHAC=/path/to/arthac or add arthac to PATH")
+        else:
+            StrList vargs = StrList.new()
+            vargs.push("--version")
+            CmdOutput vr = run_cmd(arthac_bin, vargs)
+            if(vr.ok and starts_with(vr.stdout, "arthac 0.3.0 ")):
+                items.add("toolchain", "arthac", true, status_req_ok(), trim(vr.stdout))
+            else:
+                items.add("toolchain", "arthac", true, status_req_miss(), "need arthac 0.3.0, got {trim(vr.stdout)}")
+        if(has_executable("clang")):
+            items.add("toolchain", "clang", true, status_req_ok(), "on PATH")
+        else:
+            items.add("toolchain", "clang", true, status_req_miss(), "install clang for native C adapters and linking")
+        if(has_executable("mold")):
+            items.add("toolchain", "mold", false, status_opt_ok(), "fast ELF linker available")
+        elif(has_executable("lld")):
+            items.add("toolchain", "lld", false, status_opt_ok(), "fallback ELF linker available")
+        else:
+            items.add("toolchain", "mold/lld", false, status_opt_miss(), "system default linker will be used")
+        check_pkg("libllhttp", true, cache, "", items)
+        check_pkg("webkit2gtk-4.1", false, cache, "", items)
+        check_pkg("gtk+-3.0", false, cache, "", items)
+
+    StrList tools = StrList.new()
+    tools.push("readelf")
+    tools.push("ldconfig")
+    tools.push("pkg-config")
+    usize ti = 0usize
+    while(ti < tools.len()):
+        str tool = tools.get(ti)
+        ti += 1usize
+        if(has_executable(tool)):
+            items.add("tool", tool, true, status_req_ok(), "available")
+        else:
+            items.add("tool", tool, true, status_req_miss(), "needed to verify dependencies")
+
+    str machine = ""
+    if(app_bin.len() > 0usize):
+        if(not exists(app_bin)):
+            findings.add("ERROR", "application", "application binary not found: {app_bin} (build it first)")
+        else:
+            str fmt = detect_bin_format(app_bin)
+            if(fmt != "elf"):
+                findings.add("ERROR", "application", "not an ELF executable (format: {fmt}); static dependency check applies to ELF only")
+            else:
+                ElfHeader eh = read_elf_header(app_bin)
+                if(eh.valid):
+                    machine = clone_str(eh.machine)
+                else:
+                    findings.add("ERROR","application","readelf could not read the ELF header")
+                StrList needed = needed_libraries(app_bin)
+                usize ni = 0usize
+                while(ni < needed.len()):
+                    check_lib(needed.get(ni), machine, cache, true, items)
+                    ni += 1usize
+
+    if(project_dir.len() > 0usize):
+        str mpath = join(project_dir, "aurora.toml")
+        if(exists(mpath)):
+            match(read(mpath)):
+                case Result.Ok(raw):
+                    match(toml.parse(raw)):
+                        case Result.Err(e):
+                            findings.add("ERROR", "configuration", "invalid aurora.toml: {toml_error_format(e)}")
+                        case Result.Ok(doc):
+                            match(doc.table_get(doc.root, "requires")):
+                                case Option.Some(ridx):
+                                    requirements(doc,ridx,true,cache,machine,items)
+                                    hardware(doc,ridx,items)
+                                    match(doc.table_get(ridx,"optional")):
+                                        case Option.Some(opt):
+                                            requirements(doc,opt,false,cache,machine,items)
+                                        case Option.None:
+                                            int _optional = 0
+                                    match(doc.table_get(ridx, "webview")):
+                                        case Option.Some(wi):
+                                            match(doc.as_str(wi)):
+                                                case Option.Some(wv):
+                                                    check_pkg(wv, true, cache, machine, items)
+                                                case Option.None:
+                                                    int _n = 0
+                                        case Option.None:
+                                            int _n2 = 0
+                                    StrList assets = toml_get_str_list(doc, ridx, "assets")
+                                    usize i = 0usize
+                                    while(i < assets.len()):
+                                        str rel = assets.get(i)
+                                        i += 1usize
+                                        match(resolve_confined(project_dir, rel)):
+                                            case Result.Ok(full):
+                                                if(exists(full)):
+                                                    items.add("asset", rel, true, status_req_ok(), "present")
+                                                else:
+                                                    items.add("asset", rel, true, status_req_miss(), "missing")
+                                            case Result.Err(_):
+                                                items.add("asset", rel, true, status_req_miss(), "path escapes project dir (refused)")
+                                case Option.None:
+                                    int _nr = 0
+                case Result.Err(e):
+                    findings.add("ERROR", "configuration", "failed to read aurora.toml: {io_error_message(e)}")
+
+    bool blocking = false
+    usize i = 0usize
+    while(i < items.len()):
+        str st = items.statuses.get(i)
+        if(items.is_req(i) and (st == status_req_miss() or st == status_ver_mismatch())):
+            blocking = true
+        i += 1usize
+    if(launch_ms > 0 and not blocking and findings.len() == 0usize):
+        supervise(app_bin,launch_ms,findings)
+    i = 0usize
+    while(i < findings.len()):
+        if(findings.sevs.get(i) == "ERROR"):
+            blocking = true
+        i += 1usize
+
+    str summary = "no blocking problems found"
+    if(blocking):
+        summary = "blocking problems found"
+
+    if(as_json):
+        JsonWriter jw = JsonWriter.new()
+        jw.begin_object()
+        jw.key("findings")
+        jw.begin_array()
+        i = 0usize
+        while(i < findings.len()):
+            jw.begin_object()
+            jw.key("category")
+            jw.val_str(findings.cats.get(i))
+            jw.key("message")
+            jw.val_str(findings.msgs.get(i))
+            jw.key("severity")
+            jw.val_str(findings.sevs.get(i))
+            jw.end_object()
+            i += 1usize
+        jw.end_array()
+        jw.key("items")
+        jw.begin_array()
+        i = 0usize
+        while(i < items.len()):
+            jw.begin_object()
+            jw.key("category")
+            jw.val_str(items.cats.get(i))
+            jw.key("detail")
+            jw.val_str(items.details.get(i))
+            jw.key("name")
+            jw.val_str(items.names.get(i))
+            jw.key("required")
+            jw.val_bool(items.is_req(i))
+            jw.key("status")
+            jw.val_str(items.statuses.get(i))
+            jw.end_object()
+            i += 1usize
+        jw.end_array()
+        jw.key("schema")
+        jw.val_i64(1i64)
+        jw.key("summary")
+        jw.val_str(summary)
+        jw.end_object()
+        str compact = jw.finish()
+        match(json.parse(compact)):
+            case Result.Ok(doc):
+                output(doc.stringify_pretty(doc.root))
+            case Result.Err(_):
+                output(compact)
+    else:
+        output("aurora doctor: {summary}")
+        output("")
+        i = 0usize
+        while(i < items.len()):
+            output("  [{items.statuses.get(i)}] {items.cats.get(i)} {items.names.get(i)}  {items.details.get(i)}")
+            i += 1usize
+        if(findings.len() > 0usize):
+            output("")
+            output("findings:")
+            i = 0usize
+            while(i < findings.len()):
+                output("  {findings.sevs.get(i)}: [{findings.cats.get(i)}] {findings.msgs.get(i)}")
+                i += 1usize
+    if(blocking):
+        return 1
+    return 0

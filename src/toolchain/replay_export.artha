@@ -1,0 +1,349 @@
+// Standalone native Replay export helper for Aurora Fusion (ADR-020).
+// Replaces src/cli/replay_export.py with ZERO Python runtime dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.json
+import artha.process
+import util
+import pngsafe
+import bugreport
+import envsnap
+import replay_schema
+
+extern "C":
+    fn i32 getppid()
+
+fn str resource_samples(str dir):
+    str path = join(dir,"resources.jsonl")
+    StrList samples = StrList.new()
+    if(bounded_regular(path,600000u64)):
+        match(read(path)):
+            case Result.Ok(raw):
+                StrList lines = split_lines_list(raw)
+                usize i = 0usize
+                while(i < lines.len() and i < 3600usize):
+                    str line = lines.get(i)
+                    i += 1usize
+                    match(parse(line)):
+                        case Result.Err(_):
+                            continue
+                        case Result.Ok(doc):
+                            i64 t = json_get_i64_or(doc,doc.root,"t_ms",-1i64)
+                            i64 cpu = json_get_i64_or(doc,doc.root,"cpu_ms",-1i64)
+                            i64 rss = json_get_i64_or(doc,doc.root,"peak_rss_kib",-1i64)
+                            if(t >= 0i64 and cpu >= 0i64 and rss >= 0i64):
+                                samples.push("{{\"t_ms\":{t},\"cpu_ms\":{cpu},\"peak_rss_kib\":{rss}}}")
+            case Result.Err(_):
+                int _e = 0
+    return "{{\"samples\":[" + samples.join(",") + "],\"scope\":\"Fusion host process\"}}"
+
+
+const usize MAX_EVENTS_BYTES = 1048576usize
+const usize MAX_SHOTS = 10usize
+
+fn str arg_or_empty(i32 idx):
+    match(arg_at(idx)):
+        case Option.Some(s):
+            return move s
+        case Option.None:
+            return ""
+    return ""
+
+fn bool is_shot_file_name(str name):
+    if(name.len() != 12usize):
+        return false
+    if(not starts_with(name, "shot-") or not ends_with(name, ".png")):
+        return false
+    Slice[u8] bs = name.as_slice()
+    return is_ascii_digit(bs[5usize]) and is_ascii_digit(bs[6usize]) and is_ascii_digit(bs[7usize])
+
+fn bool valid_status(str s):
+    return s == "STARTED" or s == "COMPLETED" or s == "FAILED" or s == "TIMED_OUT" or s == "INTERRUPTED" or s == "UNKNOWN"
+
+fn bool valid_event_id(str s):
+    if(s.len() != 9usize or not starts_with(s, "ev-")):
+        return false
+    Slice[u8] bs = s.as_slice()
+    usize i = 3usize
+    while(i < 9usize):
+        if(not is_ascii_digit(bs[i])):
+            return false
+        i += 1usize
+    return true
+
+fn bool valid_kind(str s):
+    if(s.len() == 0usize or s.len() > 32usize):
+        return false
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(not ((c >= 97u8 and c <= 122u8) or c == 95u8)):
+            return false
+        i += 1usize
+    return true
+
+fn bool valid_detail(str s):
+    if(s.len() > 200usize):
+        return false
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c < 32u8 or c >= 127u8 or c == 34u8 or c == 92u8):
+            return false
+        i += 1usize
+    return true
+
+fn Result[str, str] read_and_validate_events(str session_dir):
+    str epath = join(session_dir, "events.jsonl")
+    if(not exists_no_follow(epath)):
+        return Result::[str, str].Err("events log missing")
+    match(symlink_metadata(epath)):
+        case Result.Err(_):
+            return Result::[str, str].Err("events log unreadable")
+        case Result.Ok(md):
+            if(not md.is_file() or md.size > (MAX_EVENTS_BYTES as u64)):
+                return Result::[str, str].Err("events log invalid or exceeds size limit")
+    str raw = ""
+    match(read(epath)):
+        case Result.Ok(s):
+            raw = move s
+        case Result.Err(e):
+            return Result::[str, str].Err("events read error: {io_error_message(e)}")
+    StrList lines = split_lines_list(raw)
+    StringBuilder out = StringBuilder.new()
+    out.push_byte(91u8)
+    usize count = 0usize
+    usize i = 0usize
+    while(i < lines.len()):
+        str ln = lines.get(i)
+        i += 1usize
+        if(ln.len() == 0usize):
+            continue
+        if(ln.len() > 512usize):
+            return Result::[str, str].Err("event line too long")
+        JsonDoc edoc = JsonDoc.empty()
+        match(parse_with_options(ln, JsonOptions.strict())):
+            case Result.Ok(d):
+                edoc = move d
+            case Result.Err(_):
+                return Result::[str, str].Err("event line is not valid JSON")
+        StrList ks = json_object_keys(edoc, edoc.root)
+        if(ks.len() != 6usize or not ks.contains("id") or not ks.contains("t_s") or not ks.contains("kind") or not ks.contains("status") or not ks.contains("detail") or not ks.contains("confirmed")):
+            return Result::[str, str].Err("event has unexpected fields")
+        if(not valid_event_id(json_get_str_or(edoc, edoc.root, "id", ""))):
+            return Result::[str, str].Err("event id is malformed")
+        if(not valid_kind(json_get_str_or(edoc, edoc.root, "kind", ""))):
+            return Result::[str, str].Err("event kind is not in the allowed vocabulary")
+        if(not valid_status(json_get_str_or(edoc, edoc.root, "status", ""))):
+            return Result::[str, str].Err("event status is not in the allowed vocabulary")
+        match(edoc.as_f64(field(edoc,edoc.root,"t_s"))):
+            case Option.Some(t):
+                if(t < 0.0):
+                    return Result::[str,str].Err("negative time")
+            case Option.None:
+                return Result::[str,str].Err("invalid time")
+        match(edoc.as_str(field(edoc,edoc.root,"detail"))):
+            case Option.None:
+                return Result::[str,str].Err("invalid detail")
+            case Option.Some(_):
+                int _ok_detail = 0
+        if(not valid_detail(json_get_str_or(edoc, edoc.root, "detail", ""))):
+            return Result::[str, str].Err("event detail is not plain printable text")
+        if(not json_get_bool_or(edoc, edoc.root, "confirmed", false)):
+            return Result::[str, str].Err("event is not marked as confirmed")
+        if(count > 0usize):
+            out.push_byte(44u8)
+        out.push_str(ln)
+        count += 1usize
+        if(count > 1000usize):
+            return Result::[str, str].Err("too many events")
+    out.push_byte(93u8)
+    return Result::[str, str].Ok(out.to_str())
+
+fn Result[str, str] read_description(str session_dir):
+    str dpath = join(session_dir, "description.txt")
+    if(not exists_no_follow(dpath)):
+        return Result::[str, str].Ok("")
+    match(symlink_metadata(dpath)):
+        case Result.Err(_):
+            return Result::[str, str].Err("description unreadable")
+        case Result.Ok(md):
+            if(not md.is_file() or md.size > 65536u64):
+                return Result::[str, str].Err("description invalid or exceeds size limit")
+    match(read(dpath)):
+        case Result.Err(e):
+            return Result::[str, str].Err("description read failed: {io_error_message(e)}")
+        case Result.Ok(s):
+            return validate_description(s)
+    return Result::[str, str].Ok("")
+
+fn int main():
+    i32 argc = args_count()
+    bool include_shots = false
+    if(argc == 10):
+        str f = arg_or_empty(8)
+        str v = arg_or_empty(9)
+        if(f != "--screenshots" or (v != "yes" and v != "no")):
+            output("usage: aurora-replay-export export --session <dir> --dropped <n> --refused <n> [--screenshots yes|no]")
+            return 2
+        include_shots = (v == "yes")
+    elif(argc != 8):
+        output("usage: aurora-replay-export export --session <dir> --dropped <n> --refused <n> [--screenshots yes|no]")
+        return 2
+
+    str cmd = arg_or_empty(1)
+    str k_ses = arg_or_empty(2)
+    str sdir = arg_or_empty(3)
+    str k_drp = arg_or_empty(4)
+    str drp_s = arg_or_empty(5)
+    str k_ref = arg_or_empty(6)
+    str ref_s = arg_or_empty(7)
+    if(cmd != "export" or k_ses != "--session" or k_drp != "--dropped" or k_ref != "--refused"):
+        return 2
+    i64 dropped = 0i64
+    i64 refused = 0i64
+    match(to_i64(drp_s)):
+        case Result.Ok(v):
+            if(v < 0i64 or v > 1000000i64):
+                return 2
+            dropped = v
+        case Result.Err(_):
+            return 2
+    match(to_i64(ref_s)):
+        case Result.Ok(v):
+            if(v < 0i64 or v > 1000000i64):
+                return 2
+            refused = v
+        case Result.Err(_):
+            return 2
+    if(not exists_no_follow(sdir)):
+        return 2
+    match(symlink_metadata(sdir)):
+        case Result.Err(_):
+            return 2
+        case Result.Ok(md):
+            if(not md.is_dir()):
+                return 2
+
+    str events_json = ""
+    match(read_and_validate_events(sdir)):
+        case Result.Ok(ev):
+            events_json = move ev
+        case Result.Err(e):
+            output("refused: {e}")
+            return 2
+    str desc = ""
+    match(read_description(sdir)):
+        case Result.Ok(d):
+            desc = move d
+        case Result.Err(e):
+            output("refused: {e}")
+            return 2
+
+    BugEntryStore entries = BugEntryStore.new()
+    StrList shot_names = StrList.new()
+    if(include_shots):
+        match(DirIter.open(sdir)):
+            case Result.Err(_):
+                return 2
+            case Result.Ok(it_val):
+                DirIter it = move it_val
+                StrList names = StrList.new()
+                loop:
+                    match(it.next_name()):
+                        case Result.Err(_):
+                            break
+                        case Result.Ok(opt):
+                            match(opt):
+                                case Option.None:
+                                    break
+                                case Option.Some(nm):
+                                    if(starts_with(nm, "shot-")):
+                                        names.push(nm)
+                names.sort()
+                usize si = 0usize
+                while(si < names.len()):
+                    str nm = names.get(si)
+                    si += 1usize
+                    if(not is_shot_file_name(nm)):
+                        output("refused: unexpected screenshot entry: {nm}")
+                        return 2
+                    if(shot_names.len() >= MAX_SHOTS):
+                        output("refused: too many screenshots")
+                        return 2
+                    str sp = join(sdir, nm)
+                    match(symlink_metadata(sp)):
+                        case Result.Err(_):
+                            return 2
+                        case Result.Ok(smd):
+                            if(not smd.is_file() or smd.size > 4194304u64):
+                                output("refused: screenshot is not a regular file: {nm}")
+                                return 2
+                    Vec[u8] sbytes = Vec::[u8].new()
+                    match(read_bytes(sp)):
+                        case Result.Ok(b):
+                            sbytes = move b
+                        case Result.Err(_):
+                            return 2
+                    match(validate_png(sbytes.as_slice())):
+                        case Result.Err(e):
+                            output("refused: screenshot {nm} failed validation: {e}")
+                            return 2
+                        case Result.Ok(_):
+                            int _ok = 0
+                    str ename = "screenshots/{nm}"
+                    shot_names.push(ename)
+                    entries.add_bytes(ename, sbytes.as_slice())
+
+    str redactions = "{{\"policy\":\"screenshots are the application window only; sensitive regions were masked at capture\"}}"
+    str resources = resource_samples(sdir)
+    i32 pid = 0
+    unsafe:
+        pid = getppid()
+    str exe = "/proc/{pid}/exe"
+    str env_json = build_environment_snapshot_json("",exe,"UNKNOWN","0.3.0","","Fusion")
+    str deps_lock = "{{\"schema\":1,\"loaded_libraries\":\"UNKNOWN\"}}"
+    match(parse(env_json)):
+        case Result.Ok(doc):
+            usize libs = field(doc,field(doc,doc.root,"dependencies"),"libraries")
+            deps_lock = "{{\"schema\":1,\"loaded_libraries\":" + doc.stringify(libs) + "}}"
+        case Result.Err(_):
+            return 2
+    StrList shots = StrList.new()
+    usize si = 0usize
+    while(si < shot_names.len()):
+        shots.push("{{\"name\":{escape_json_str(shot_names.get(si))},\"bytes\":{entries.size_at(si)}}}")
+        si += 1usize
+    str shot_list = shots.join(",")
+    str report = "{{\"schema\":1,\"events\":{events_json},\"screenshots\":[{shot_list}],\"redactions\":{redactions},\"dropped_events\":{dropped},\"refused_screenshots\":{refused}}}"
+    entries.add_str("report.json", report + "\n")
+    entries.add_str("report.html", render_bugreport_html(desc, events_json, shot_names, redactions))
+    entries.add_str("description.txt", desc)
+    entries.add_str("environment.json", env_json + "\n")
+    entries.add_str("dependencies.lock", deps_lock + "\n")
+    entries.add_str("events.json", events_json + "\n")
+    entries.add_str("resources.json", resources + "\n")
+    entries.add_str("redactions.json", redactions + "\n")
+
+    Vec[u8] blob = Vec::[u8].new()
+    match(encode_aurbug(entries)):
+        case Result.Ok(b):
+            blob = move b
+        case Result.Err(e):
+            output("refused: {e}")
+            return 2
+    str out_path = join(sdir, "report.aurbug")
+    match(write_private_file(out_path, blob.as_slice())):
+        case Result.Err(e):
+            output("refused: {e}")
+            return 2
+        case Result.Ok(_):
+            output(out_path)
+            return 0
+    return 0

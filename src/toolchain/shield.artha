@@ -1,0 +1,231 @@
+// Aurora Shield Audit — static policy & security posture checks (`aurora audit`).
+// Replaces audit_project() in src/cli/aurora.py with zero Python dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.json
+import util
+import manifest
+import contracts
+import aot
+import live
+
+struct AuditStore:
+    StrList sevs
+    StrList cats
+    StrList msgs
+
+impl AuditStore:
+    fn Self new():
+        return AuditStore(sevs: StrList.new(), cats: StrList.new(), msgs: StrList.new())
+    fn add(inout self, str sev, str cat, str msg):
+        self.sevs.push(sev)
+        self.cats.push(cat)
+        self.msgs.push(msg)
+    fn usize len(self):
+        return self.msgs.len()
+
+fn bool is_forbidden_fusion_cap(str cap):
+    str low = to_ascii_lower(cap)
+    return contains(low, "*") or starts_with(low, "shell") or starts_with(low, "exec") or starts_with(low, "system") or starts_with(low, "eval") or starts_with(low, "process.")
+
+pub fn int audit_project(str project_dir, str profile, bool as_json):
+    AuditStore findings = AuditStore.new()
+    StrList warnings = StrList.new()
+
+    AuroraManifest mf = default_manifest(file_name(project_dir))
+    bool manifest_ok = false
+    match(load_manifest(project_dir)):
+        case Result.Ok(m):
+            mf = move m
+            manifest_ok = true
+        case Result.Err(e):
+            findings.add("high", "manifest", e)
+
+    str src_dir = join(project_dir, "src")
+    if(exists(src_dir)):
+        bool sets_dev_false = false
+        StrList files = list_dir_files_with_suffix(src_dir, ".artha")
+        usize fi = 0usize
+        while(fi < files.len()):
+            str af = files.get(fi)
+            fi += 1usize
+            str rel = relative_to(project_dir, af)
+            match(read(af)):
+                case Result.Ok(text):
+                    StrList lines = split_lines_list(text)
+                    usize li = 0usize
+                    while(li < lines.len()):
+                        str ln = lines.get(li)
+                        i64 lineno = (li + 1usize) as i64
+                        li += 1usize
+                        if(contains(ln, ".dev_mode = false") or contains(ln, ".dev_mode=false")):
+                            sets_dev_false = true
+                        if(contains(ln, ".allow_dotfiles = true") or contains(ln, ".allow_dotfiles=true")):
+                            findings.add("medium", "web_config", "{rel}:{lineno}: allow_dotfiles = true: dotfiles under public_dir are served; verify this is intended")
+                        if(contains(ln, ".trust_proxy_headers = true") or contains(ln, ".trust_proxy_headers=true")):
+                            findings.add("medium", "web_config", "{rel}:{lineno}: trust_proxy_headers = true: X-Forwarded-* headers are trusted; only safe directly behind a trusted reverse proxy")
+                        if(contains(ln, ".log_requests = true") or contains(ln, ".log_requests=true")):
+                            findings.add("medium", "web_config", "{rel}:{lineno}: log_requests = true: confirm access logs do not capture sensitive query/path data for this app")
+                case Result.Err(_):
+                    continue
+        if(profile == "release" and not sets_dev_false):
+            findings.add("high", "web_config", "no `cfg.dev_mode = false` found for a --profile=release build: WebConfig's default dev_mode is true, which weakens static-asset Cache-Control headers in production")
+    else:
+        warnings.push("{project_dir} has no src/ (Model A static site): skipping Artha source checks")
+
+    if(manifest_ok and mf.has_source):
+        if(mf.permissions.process):
+            findings.add("medium", "shield.permissions", "permissions.process = true enables subprocess spawning (execve/fork seccomp block disabled)")
+        usize wi = 0usize
+        while(wi < mf.permissions.filesystem_write.len()):
+            str rw = mf.permissions.filesystem_write.get(wi)
+            wi += 1usize
+            str nrw = strip_trailing_slash(rw)
+            usize ri = 0usize
+            while(ri < mf.permissions.filesystem_read.len()):
+                str ro = mf.permissions.filesystem_read.get(ri)
+                ri += 1usize
+                if(nrw == strip_trailing_slash(ro)):
+                    findings.add("high", "shield.permissions", "directory '{rw}' appears in both filesystem_read and filesystem_write; avoid writable static asset roots")
+            if(nrw == "." or nrw == "" or nrw == "./public" or nrw == "public"):
+                findings.add("high", "shield.permissions", "overly broad or public filesystem_write path '{rw}'")
+
+        usize ni = 0usize
+        while(ni < mf.permissions.network.len()):
+            str ne = mf.permissions.network.get(ni)
+            ni += 1usize
+            if(contains(ne, "*")):
+                findings.add("high", "shield.permissions", "wildcard network permission '{ne}' is overly broad")
+            else:
+                warnings.push("network rule '{ne}': Linux Landlock ABI v4 enforces TCP ports only, NOT DNS hostnames (egress proxy required for hostname enforcement)")
+
+        if(mf.limits.request_size_bytes > 52428800i64):
+            findings.add("medium", "shield.limits", "large limits.request_size ({mf.limits.request_size_bytes} bytes) increases DoS memory risk")
+        if(mf.limits.connections > 16384i64):
+            findings.add("medium", "shield.limits", "very high limits.connections ({mf.limits.connections}); verify OS ulimit -n and memory budget")
+
+        str cdir = join(project_dir, mf.contracts_dir)
+        str tdir = join(project_dir, mf.templates_dir)
+        if(exists(cdir)):
+            LoadContractsResult cres = load_contracts(cdir)
+            StrList tdiags = validate_templates_against_contracts(tdir, cres.cset)
+            usize di = 0usize
+            while(di < cres.diags.len()):
+                findings.add("high", "contracts", replace(cres.diags.get(di), "\n", " "))
+                di += 1usize
+            di = 0usize
+            while(di < tdiags.len()):
+                findings.add("high", "contracts", replace(tdiags.get(di), "\n", " "))
+                di += 1usize
+
+        if(exists(tdir)):
+            StrList tfiles = list_dir_files_with_suffix(tdir, ".aurora.html")
+            usize ti = 0usize
+            while(ti < tfiles.len()):
+                str tf = tfiles.get(ti)
+                ti += 1usize
+                if(not starts_with(file_name(tf), "layout")):
+                    match(classify_template(tf, mf.aot.static_pages)):
+                        case Result.Ok(_):
+                            int _ok = 0
+                        case Result.Err(e):
+                            findings.add("high", "aot", e)
+
+        if(mf.has_live):
+            LiveSpec lspec = load_live_spec_toml(mf.raw_toml)
+            usize li = 0usize
+            while(li < lspec.errors.len()):
+                findings.add("high", "live", lspec.errors.get(li))
+                li += 1usize
+
+    if(manifest_ok and mf.has_fusion):
+        usize oi = 0usize
+        while(oi < mf.fusion.allowed_origins.len()):
+            str orig = mf.fusion.allowed_origins.get(oi)
+            oi += 1usize
+            if(contains(orig, "*") or starts_with(orig, "javascript:") or starts_with(orig, "data:") or starts_with(orig, "file:")):
+                findings.add("high", "fusion", "unsafe fusion.allowed_origins entry '{orig}'")
+        usize ci = 0usize
+        while(ci < mf.fusion.capabilities.len()):
+            str cap = mf.fusion.capabilities.get(ci)
+            ci += 1usize
+            if(is_forbidden_fusion_cap(cap)):
+                findings.add("high", "fusion", "forbidden fusion capability '{cap}'")
+
+    if(as_json):
+        JsonWriter jw = JsonWriter.new()
+        jw.begin_object()
+        jw.key("certified_secure")
+        jw.val_bool(false)
+        jw.key("coverage")
+        jw.begin_array()
+        jw.val_str("literal WebConfig assignments in src/*.artha")
+        jw.val_str("aurora.toml [permissions], [limits], [aot], [live], [fusion] policy rules")
+        jw.val_str("Aurora Contracts DTO secret-field leakage & template field validation")
+        jw.val_str("AOT @static safety against private/request-dependent templates")
+        jw.end_array()
+        jw.key("findings")
+        jw.begin_array()
+        usize i = 0usize
+        while(i < findings.len()):
+            jw.begin_object()
+            jw.key("category")
+            jw.val_str(findings.cats.get(i))
+            jw.key("message")
+            jw.val_str(findings.msgs.get(i))
+            jw.key("severity")
+            jw.val_str(findings.sevs.get(i))
+            jw.end_object()
+            i += 1usize
+        jw.end_array()
+        jw.key("not_covered")
+        jw.begin_array()
+        jw.val_str("live host kernel Landlock/seccomp enforcement status (run native shield probe at runtime)")
+        jw.val_str("native dependency CVE vulnerability database lookup (no offline CVE feed bundled)")
+        jw.val_str("non-literal/dynamic Artha config, arbitrary C FFI code, and business-logic authz flaws")
+        jw.val_str("independent human security review (required before production-ready status)")
+        jw.end_array()
+        jw.key("profile")
+        jw.val_str(profile)
+        jw.key("project")
+        jw.val_str(project_dir)
+        jw.key("warnings")
+        jw.begin_array()
+        i = 0usize
+        while(i < warnings.len()):
+            jw.val_str(warnings.get(i))
+            i += 1usize
+        jw.end_array()
+        jw.end_object()
+        str compact = jw.finish()
+        match(parse(compact)):
+            case Result.Ok(doc):
+                output(doc.stringify_pretty(doc.root))
+            case Result.Err(_):
+                output(compact)
+        if(findings.len() > 0usize):
+            return 1
+        return 0
+
+    output("[aurora:audit] {project_dir} ({profile})")
+    if(findings.len() == 0usize):
+        output("[aurora:audit] no issues found by this audit's checks (NOT a security certification)")
+    else:
+        usize i = 0usize
+        while(i < findings.len()):
+            output("[aurora:audit] [{to_ascii_upper(findings.sevs.get(i))}] [{findings.cats.get(i)}] {findings.msgs.get(i)}")
+            i += 1usize
+    usize wi2 = 0usize
+    while(wi2 < warnings.len()):
+        output("[aurora:audit] [NOTE] {warnings.get(wi2)}")
+        wi2 += 1usize
+    output("[aurora:audit] {findings.len()} finding(s), {warnings.len()} note(s).")
+    output("[aurora:audit] Covered: literal WebConfig assignments in src/*.artha; aurora.toml [permissions], [limits], [aot], [live], [fusion] policy rules; Aurora Contracts DTO secret-field leakage & template field validation; AOT @static safety against private/request-dependent templates.")
+    output("[aurora:audit] NOT covered: live host kernel Landlock/seccomp enforcement status (run native shield probe at runtime); native dependency CVE vulnerability database lookup (no offline CVE feed bundled); non-literal/dynamic Artha config, arbitrary C FFI code, and business-logic authz flaws; independent human security review (required before production-ready status).")
+    if(findings.len() > 0usize):
+        return 1
+    return 0

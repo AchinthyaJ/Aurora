@@ -1,0 +1,195 @@
+// Validation for imported AURREPL1 data. Missing fields use an out-of-arena index.
+import artha.core.option
+import artha.string
+import artha.json
+import util
+
+pub fn usize field(JsonDoc d, usize parent, str key):
+    match(d.object_get(parent, key)):
+        case Option.Some(n):
+            return n
+        case Option.None:
+            return d.nodes.len
+    return d.nodes.len
+
+pub fn usize item(JsonDoc d, usize a, usize i):
+    match(d.array_get(a, i)):
+        case Option.Some(n):
+            return n
+        case Option.None:
+            return d.nodes.len
+    return d.nodes.len
+
+fn bool shape(JsonDoc d, usize obj, str keys):
+    StrList required = split_ws_list(keys)
+    if(required.len() != d.object_len(obj)):
+        return false
+    usize i = 0usize
+    while(i < required.len()):
+        if(field(d, obj, required.get(i)) == d.nodes.len):
+            return false
+        i += 1usize
+    return true
+
+pub fn bool array_ok(JsonDoc d, usize n, usize cap):
+    match(d.node_kind(n)):
+        case JsonKind.Array:
+            return d.array_len(n) <= cap
+        default:
+            return false
+    return false
+
+fn bool text_ok(JsonDoc d, usize n, usize cap):
+    match(d.as_str(n)):
+        case Option.None:
+            return false
+        case Option.Some(s):
+            if(s.len() > cap):
+                return false
+            Slice[u8] bs = s.as_slice()
+            usize i = 0usize
+            while(i < bs.length):
+                if(bs[i] < 32u8 or bs[i] == 127u8):
+                    return false
+                i += 1usize
+            return true
+    return false
+
+fn bool bool_ok(JsonDoc d, usize n):
+    match(d.as_bool(n)):
+        case Option.Some(_):
+            return true
+        case Option.None:
+            return false
+    return false
+
+fn bool number(JsonDoc d, usize n, str k, i64 lo, i64 hi):
+    i64 v = json_get_i64_or(d, n, k, -1i64)
+    return v >= lo and v <= hi
+
+fn bool names(JsonDoc d, usize a, usize cap):
+    if(not array_ok(d, a, cap)):
+        return false
+    usize i = 0usize
+    while(i < d.array_len(a)):
+        if(not text_ok(d, item(d, a, i), 64usize)):
+            return false
+        i += 1usize
+    return true
+
+fn bool pairs(JsonDoc d, usize a, usize cap, usize size):
+    if(not array_ok(d, a, cap)):
+        return false
+    usize i = 0usize
+    while(i < d.array_len(a)):
+        usize p = item(d, a, i)
+        if(d.array_len(p) != 2usize or not text_ok(d, item(d, p, 0usize), 64usize) or not text_ok(d, item(d, p, 1usize), size)):
+            return false
+        i += 1usize
+    return true
+
+fn bool body_ok(JsonDoc d, usize n):
+    if(not number(d, n, "length", 0i64, 16777216i64)):
+        return false
+    str state = json_get_str_or(d, n, "state", "")
+    if(state == "recorded"):
+        str data = json_get_str_or(d, n, "data", "")
+        if(not shape(d, n, "length state data") or data.len() > 131072usize):
+            return false
+        match(parse(data)):
+            case Result.Ok(_):
+                return true
+            case Result.Err(_):
+                return false
+    return (state == "none" or state == "excluded") and shape(d, n, "length state")
+
+fn bool private_data(JsonDoc d, usize n):
+    StrList forbidden = split_ws_list("hostname user username serial serial_number uuid machine_id mac mac_address env environment_variables home cwd")
+    StrList keys = json_object_keys(d, n)
+    usize i = 0usize
+    while(i < keys.len()):
+        str key = keys.get(i)
+        if(forbidden.contains(to_ascii_lower(key)) or private_data(d, field(d, n, key))):
+            return true
+        i += 1usize
+    i = 0usize
+    while(i < d.array_len(n)):
+        if(private_data(d, item(d, n, i))):
+            return true
+        i += 1usize
+    match(d.as_str(n)):
+        case Option.Some(s):
+            return contains(s, "/home/") or contains(s, "/root/") or contains(s, "/Users/")
+        case Option.None:
+            return false
+    return false
+
+pub fn Result[(), str] validate_payload(JsonDoc d):
+    usize r = d.root
+    str keys = "format version build recorder clock random config redaction records"
+    usize env = field(d, r, "environment")
+    if(env != d.nodes.len):
+        keys = keys + " environment"
+        match(d.node_kind(env)):
+            case JsonKind.Object:
+                int _ok = 0
+            default:
+                return Result::[(), str].Err("invalid environment")
+        StrList allowed = split_ws_list("schema application dependencies hardware")
+        StrList ks = json_object_keys(d, env)
+        usize j = 0usize
+        while(j < ks.len()):
+            if(not allowed.contains(ks.get(j))):
+                return Result::[(), str].Err("unexpected environment field")
+            j += 1usize
+        if(d.stringify(env).len() > 262144usize or private_data(d, env)):
+            return Result::[(), str].Err("oversized or private environment")
+    if(not shape(d, r, keys)):
+        return Result::[(), str].Err("unexpected or missing bundle fields")
+    usize b = field(d, r, "build")
+    if(not shape(d, b, "name fingerprint aurora_version") or not text_ok(d, field(d,b,"name"),64usize) or not text_ok(d,field(d,b,"fingerprint"),64usize) or not text_ok(d,field(d,b,"aurora_version"),32usize)):
+        return Result::[(), str].Err("invalid build")
+    usize c = field(d,r,"clock")
+    usize cfg = field(d,r,"config")
+    if(not shape(d,c,"origin source") or json_get_str_or(d,c,"source","") != "monotonic_ms" or not text_ok(d,field(d,c,"origin"),32usize) or not shape(d,cfg,"name profile") or not text_ok(d,field(d,cfg,"name"),64usize) or not text_ok(d,field(d,cfg,"profile"),32usize)):
+        return Result::[(), str].Err("invalid clock or config")
+    usize rec = field(d,r,"recorder")
+    if(not shape(d,rec,"max_records max_bytes evicted dropped_oversize record_bodies query_allow") or not number(d,rec,"max_records",1i64,1000i64) or not number(d,rec,"max_bytes",1i64,16777152i64) or not number(d,rec,"evicted",0i64,1000000000i64) or not number(d,rec,"dropped_oversize",0i64,1000000000i64) or not bool_ok(d,field(d,rec,"record_bodies")) or not names(d,field(d,rec,"query_allow"),64usize)):
+        return Result::[(), str].Err("invalid recorder")
+    usize red = field(d,r,"redaction")
+    if(not shape(d,red,"policy sensitive_names removed_headers redacted_query excluded_bodies redacted_body_keys redacted_path_segments") or json_get_str_or(d,red,"policy","") != "allowlist-v1" or not number(d,red,"excluded_bodies",0i64,1000000000i64) or not number(d,red,"redacted_path_segments",0i64,1000000000i64)):
+        return Result::[(), str].Err("invalid redaction")
+    StrList lists = split_ws_list("sensitive_names removed_headers redacted_query redacted_body_keys")
+    usize k = 0usize
+    while(k < lists.len()):
+        if(not names(d,field(d,red,lists.get(k)),4096usize)):
+            return Result::[(), str].Err("invalid redaction names")
+        k += 1usize
+    usize records = field(d,r,"records")
+    if(not array_ok(d,records,1000usize)):
+        return Result::[(), str].Err("invalid records or too many requests")
+    StrList seqs = StrList.new()
+    StrList methods = split_ws_list("GET HEAD POST PUT PATCH DELETE OPTIONS")
+    usize i = 0usize
+    while(i < d.array_len(records)):
+        usize row = item(d,records,i)
+        i += 1usize
+        if(not shape(d,row,"seq t_ms method path query headers request_body response complete") or not number(d,row,"seq",0i64,1000000000i64) or not bool_ok(d,field(d,row,"complete"))):
+            return Result::[(), str].Err("invalid record {i}")
+        str seq = d.stringify(field(d,row,"seq"))
+        if(seqs.contains(seq)):
+            return Result::[(), str].Err("duplicate record seq")
+        seqs.push(seq)
+        match(d.as_f64(field(d,row,"t_ms"))):
+            case Option.Some(t):
+                if(t < 0.0):
+                    return Result::[(), str].Err("negative timestamp")
+            case Option.None:
+                return Result::[(), str].Err("invalid timestamp")
+        str path = json_get_str_or(d,row,"path","")
+        if(not methods.contains(json_get_str_or(d,row,"method","")) or not starts_with(path,"/") or contains(path," ") or not text_ok(d,field(d,row,"path"),2048usize)):
+            return Result::[(), str].Err("invalid method or path")
+        usize resp = field(d,row,"response")
+        if(not pairs(d,field(d,row,"query"),64usize,256usize) or not pairs(d,field(d,row,"headers"),32usize,512usize) or not body_ok(d,field(d,row,"request_body")) or not shape(d,resp,"status headers body") or not number(d,resp,"status",100i64,599i64) or not pairs(d,field(d,resp,"headers"),32usize,512usize) or not body_ok(d,field(d,resp,"body"))):
+            return Result::[(), str].Err("invalid request or response at record {i}")
+    return Result::[(), str].Ok(())

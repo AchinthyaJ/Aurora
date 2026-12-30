@@ -1,0 +1,899 @@
+// Aurora Native CLI — Artha-native replacement for src/cli/aurora.py.
+// Zero mandatory Python runtime or build-time dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import artha.time
+import util
+import manifest
+import templates
+import contracts
+import aot
+import live
+import shield
+import doctor
+import replay
+import runner
+import inspector
+import transport
+import builder
+
+fn print_help():
+    output("aurora {aurora_version()} — Artha-native web & desktop application toolchain")
+    output("")
+    output("Usage:")
+    output("  aurora new <target_dir> [--template=static|fullstack|ui]")
+    output("  aurora build <project_dir> [--profile=dev|release] [--web|--desktop] [--sanitize] [--embed-assets] [--aot-report <path>] [--no-aot]")
+    output("  aurora build-file <file.artha> -o <out> [--opt=dev|lean|o2|o3] [--verify-ir] [--sanitize]")
+    output("  aurora run <project_dir> [--profile=dev|release] [--port=<p>]")
+    output("  aurora dev <project_dir> [--port=<p>] [--web|--desktop]")
+    output("  aurora package <project_dir> --out <dir> [--desktop]")
+    output("  aurora compile-templates <templates_dir> <out_file.artha>")
+    output("  aurora contracts <check|generate> <project_dir> [--out <dir>]")
+    output("  aurora aot <project_dir> [--out <dir>] [--embed-assets] [--no-minify]")
+    output("  aurora live <check|generate> <project_dir> [--out <file>]")
+    output("  aurora audit <project_dir> [--profile=dev|release] [--json]")
+    output("  aurora doctor [--app <path>] [--profile=dev|release] [--json] [--toolchain] [--launch seconds]")
+    output("  aurora replay <record|run|open|zip|unzip|inspect|inspect-bug|prepare|verify> ...")
+    output("  aurora test [--from-replay <bundle> --project <dir> [--out <dir>] [--expect=reproduce|fixed]]")
+    output("  aurora --version")
+
+fn str get_arg(i32 i):
+    match(arg_at(i)):
+        case Option.Some(s):
+            return move s
+        case Option.None:
+            return ""
+    return ""
+
+fn str flag_value(str arg, str prefix):
+    if(starts_with(arg, prefix)):
+        return substr_bytes(arg, prefix.len(), arg.len())
+    return ""
+
+fn str project_snapshot_sig(str project_dir):
+    StrList files = list_files_recursive(project_dir)
+    StringBuilder sb = StringBuilder.new()
+    usize i = 0usize
+    while(i < files.len()):
+        str fp = files.get(i)
+        i += 1usize
+        if(ends_with(fp, ".js") or ends_with(fp, ".artha") or ends_with(fp, ".html") or ends_with(fp, ".toml") or ends_with(fp, ".css")):
+            match(metadata(fp)):
+                case Result.Ok(md):
+                    sb.push_str("{fp}:{md.mtime_sec}:{md.mtime_nsec}:{md.size}\n")
+                case Result.Err(_):
+                    int _n = 0
+    return sha256_hex_str(sb.to_str())
+
+fn int cmd_build_cli(str repo_root, i32 argc):
+    if(argc < 3):
+        output("error: aurora build requires <project_dir>")
+        return 2
+    str project = ""
+    str profile = "dev"
+    bool sanitize = false
+    bool desktop = false
+    bool web = false
+    bool embed_assets = false
+    bool no_aot = false
+    str aot_report_path = ""
+    i32 i = 2
+    while(i < argc):
+        str a = get_arg(i)
+        if(starts_with(a, "--profile=")):
+            profile = flag_value(a, "--profile=")
+        elif(a == "--profile" and i + 1 < argc):
+            i += 1
+            profile = get_arg(i)
+        elif(a == "--sanitize"):
+            sanitize = true
+        elif(a == "--desktop"):
+            if(web):
+                output("error: choose only one target")
+                return 2
+            desktop = true
+        elif(a == "--web"):
+            if(desktop):
+                output("error: choose only one target")
+                return 2
+            web = true
+        elif(a == "--embed-assets"):
+            embed_assets = true
+        elif(a == "--no-aot"):
+            no_aot = true
+        elif(starts_with(a, "--aot-report=")):
+            aot_report_path = flag_value(a, "--aot-report=")
+        elif(a == "--aot-report" and i + 1 < argc):
+            i += 1
+            aot_report_path = get_arg(i)
+        elif(starts_with(a, "-")):
+            output("error: unknown build option '{a}'")
+            return 2
+        elif(project.len() == 0usize):
+            project = move a
+        else:
+            output("error: unexpected or incomplete build argument: {a}")
+            return 2
+        i += 1
+    if(project.len() == 0usize):
+        output("error: missing <project_dir>")
+        return 2
+    if(profile != "dev" and profile != "release"):
+        output("error: --profile must be 'dev' or 'release'")
+        return 2
+    if(desktop):
+        output("[aurora:fusion] building optional Linux WebKit2GTK 4.1 desktop target (ADR-017)")
+    BuildProjectResult bres = BuildProjectResult(bin_path: "", public_dir: "")
+    match(build_project(repo_root, project, profile, sanitize, not no_aot, embed_assets, aot_report_path)):
+        case Result.Ok(r):
+            bres = move r
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    if(desktop):
+        match(build_desktop_launcher(repo_root, bres.bin_path, profile, project)):
+            case Result.Ok(_):
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+    return 0
+
+fn int cmd_build_file_cli(str repo_root, i32 argc):
+    str file = ""
+    str out_path = ""
+    str opt = "dev"
+    bool verify_ir = false
+    bool sanitize = false
+    i32 i = 2
+    while(i < argc):
+        str a = get_arg(i)
+        if((a == "-o" or a == "--output") and i + 1 < argc):
+            i += 1
+            out_path = get_arg(i)
+        elif(starts_with(a, "--opt=")):
+            opt = flag_value(a, "--opt=")
+        elif(a == "--opt" and i + 1 < argc):
+            i += 1
+            opt = get_arg(i)
+        elif(a == "--verify-ir"):
+            verify_ir = true
+        elif(a == "--sanitize"):
+            sanitize = true
+        elif(starts_with(a, "-")):
+            output("error: unknown build-file option '{a}'")
+            return 2
+        elif(file.len() == 0usize):
+            file = move a
+        else:
+            output("error: unexpected or incomplete build-file argument: {a}")
+            return 2
+        i += 1
+    if(file.len() == 0usize or out_path.len() == 0usize):
+        output("error: usage: aurora build-file <file.artha> -o <out> [--opt=dev|lean|o2|o3] [--verify-ir] [--sanitize]")
+        return 2
+    if(not split_ws_list("dev lean o2 o3").contains(opt)):
+        output("error: unknown optimization profile")
+        return 2
+    str profile = "dev"
+    if(opt == "o2" or opt == "o3"):
+        profile = "release"
+    match(build_artha_binary(repo_root, file, out_path, profile, opt, verify_ir, sanitize, "", "", "", "")):
+        case Result.Ok(_):
+            return 0
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    return 0
+
+fn bool valid_port(str port):
+    match(to_u32(port)):
+        case Result.Ok(n):
+            return n <= 65535u32
+        case Result.Err(_):
+            return false
+    return false
+
+fn bool web_environment(inout Command cmd, str project, str port, str public_dir, bool dev):
+    cmd.cwd(project)
+    cmd.env_clear()
+    match(load_manifest(project)):
+        case Result.Err(e):
+            output("error: {e}")
+            return false
+        case Result.Ok(m):
+            usize i = 0usize
+            while(i < m.permissions.environment.len()):
+                str key = m.permissions.environment.get(i)
+                i += 1usize
+                if(key.len() == 0usize or contains(key,"=") or starts_with(key,"AURORA_")):
+                    continue
+                match(get_env(key)):
+                    case Option.Some(val):
+                        cmd.env(key,val)
+                    case Option.None:
+                        continue
+            cmd.env("AURORA_MAX_CONNS","{m.limits.connections}")
+            cmd.env("AURORA_BODY_TIMEOUT_MS","{m.limits.request_timeout_ms}")
+    cmd.env("AURORA_HOST", "127.0.0.1")
+    cmd.env("AURORA_PORT", port)
+    cmd.env("AURORA_PUBLIC_DIR", public_dir)
+    if(dev):
+        cmd.env("AURORA_DEV_MODE", "1")
+    return true
+
+fn stop_app(inout Child ch):
+    ch.kill_group(15)
+    match(ch.wait_timeout(2500)):
+        case Result.Ok(st):
+            if(not st.timed_out):
+                return
+        case Result.Err(_):
+            output("error: child wait failed")
+    ch.kill_group(9)
+    ch.wait()
+
+fn int cmd_run_cli(str repo_root, i32 argc):
+    str project = ""
+    str profile = "dev"
+    str port = "8080"
+    i32 i = 2
+    while(i < argc):
+        str a = get_arg(i)
+        if(starts_with(a, "--profile=")):
+            profile = flag_value(a, "--profile=")
+        elif(starts_with(a, "--port=")):
+            port = flag_value(a, "--port=")
+        elif(a == "--port" and i + 1 < argc):
+            i += 1
+            port = get_arg(i)
+        elif(not starts_with(a, "-") and project.len() == 0usize):
+            project = move a
+        elif(a == "--profile" and i + 1 < argc):
+            i += 1
+            profile = get_arg(i)
+        else:
+            output("error: unexpected or incomplete run argument: {a}")
+            return 2
+        i += 1
+    if(not valid_port(port) or (profile != "dev" and profile != "release")):
+        output("error: invalid port or profile")
+        return 2
+    if(project.len() == 0usize):
+        output("error: aurora run requires <project_dir>")
+        return 2
+    BuildProjectResult bres = BuildProjectResult(bin_path: "", public_dir: "")
+    match(build_project(repo_root, project, profile, false, true, false, "")):
+        case Result.Ok(r):
+            bres = move r
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    Command cmd = Command.new(bres.bin_path)
+    if(not listen_for_stop() or not web_environment(cmd,project,port,bres.public_dir,profile == "dev")):
+        return 1
+    match(cmd.spawn()):
+        case Result.Err(e):
+            output("error: failed to launch app: {process_error_message(e)}")
+            return 1
+        case Result.Ok(ch_val):
+            Child ch = move ch_val
+            while(not stopping()):
+                match(ch.wait_timeout(250)):
+                    case Result.Ok(st):
+                        if(not st.timed_out):
+                            return st.code
+                    case Result.Err(e):
+                        output("error: wait failed: {process_error_message(e)}")
+                        return 1
+            stop_app(ch)
+    return 0
+
+fn int cmd_dev_cli(str repo_root, i32 argc):
+    str project = ""
+    str port = "8080"
+    bool desktop = false
+    bool web = false
+    i32 i = 2
+    while(i < argc):
+        str a = get_arg(i)
+        if(starts_with(a, "--port=")):
+            port = flag_value(a, "--port=")
+        elif(a == "--desktop"):
+            if(web):
+                output("error: choose only one target")
+                return 2
+            desktop = true
+        elif(a == "--web"):
+            if(desktop):
+                output("error: choose only one target")
+                return 2
+            web = true
+        elif(not starts_with(a, "-") and project.len() == 0usize):
+            project = move a
+        elif(a == "--port" and i + 1 < argc):
+            i += 1
+            port = get_arg(i)
+        else:
+            output("error: unexpected or incomplete dev argument: {a}")
+            return 2
+        i += 1
+    if(not valid_port(port)):
+        output("error: invalid port")
+        return 2
+    if(project.len() == 0usize):
+        output("error: aurora dev requires <project_dir>")
+        return 2
+    BuildProjectResult bres = BuildProjectResult(bin_path: "", public_dir: "")
+    match(build_project(repo_root, project, "dev", false, true, false, "")):
+        case Result.Ok(r):
+            bres = move r
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    if(desktop):
+        match(build_desktop_launcher(repo_root, bres.bin_path, "dev", project)):
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+            case Result.Ok(dbin):
+                Command dcmd = Command.new(dbin)
+                match(dcmd.spawn()):
+                    case Result.Ok(ch_val):
+                        Child ch = move ch_val
+                        match(ch.wait()):
+                            case Result.Ok(st):
+                                return st.code
+                            case Result.Err(_):
+                                return 1
+                    case Result.Err(e):
+                        output("error: {process_error_message(e)}")
+                        return 1
+    if(not listen_for_stop()):
+        return 1
+    str last_sig = project_snapshot_sig(project)
+    Command cmd = Command.new(bres.bin_path)
+    if(not web_environment(cmd,project,port,bres.public_dir,true)):
+        return 1
+    match(cmd.spawn()):
+        case Result.Err(e):
+            output("error: failed to launch dev server: {process_error_message(e)}")
+            return 1
+        case Result.Ok(ch_val):
+            Child ch = move ch_val
+            loop:
+                if(stopping()):
+                    stop_app(ch)
+                    return 0
+                match(ch.wait_timeout(500)):
+                    case Result.Ok(st):
+                        if(not st.timed_out):
+                            return st.code
+                    case Result.Err(_):
+                        return 1
+                str sig = project_snapshot_sig(project)
+                if(sig != last_sig):
+                    last_sig = move sig
+                    output("[aurora] change detected, rebuilding...")
+                    match(build_project(repo_root, project, "dev", false, true, false, "")):
+                        case Result.Err(e):
+                            output("[aurora] rebuild failed; keeping previous server running: {e}")
+                        case Result.Ok(nb):
+                            Command ncmd = Command.new(nb.bin_path)
+                            if(not web_environment(ncmd,project,port,nb.public_dir,true)):
+                                continue
+                            stop_app(ch)
+                            match(ncmd.spawn()):
+                                case Result.Ok(nch):
+                                    ch = move nch
+                                case Result.Err(_):
+                                    return 1
+    return 0
+
+fn int cmd_contracts_cli(str repo_root, i32 argc):
+    if(argc < 4):
+        output("error: usage: aurora contracts <check|generate> <project_dir> [--out <dir>]")
+        return 2
+    str action = get_arg(2)
+    str project = get_arg(3)
+    str out_dir = ""
+    i32 i = 4
+    while(i < argc):
+        str a = get_arg(i)
+        if(a == "--out" and i + 1 < argc):
+            i += 1
+            out_dir = get_arg(i)
+        elif(starts_with(a, "--out=")):
+            out_dir = flag_value(a, "--out=")
+        else:
+            output("error: unexpected or incomplete contracts argument: {a}")
+            return 2
+        i += 1
+    AuroraManifest mf = default_manifest(file_name(project))
+    match(load_manifest(project)):
+        case Result.Ok(m):
+            mf = move m
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    LoadContractsResult cres = load_contracts(join(project, mf.contracts_dir))
+    StrList tdiags = validate_templates_against_contracts(join(project, mf.templates_dir), cres.cset)
+    usize total_errs = cres.diags.len() + tdiags.len()
+    if(total_errs > 0usize):
+        usize di = 0usize
+        while(di < cres.diags.len()):
+            output(cres.diags.get(di))
+            output("---")
+            di += 1usize
+        di = 0usize
+        while(di < tdiags.len()):
+            output(tdiags.get(di))
+            output("---")
+            di += 1usize
+        output("[aurora:contracts] {total_errs} error(s)")
+        return 1
+    str dig = contract_digest(cres.cset)
+    output("[aurora:contracts] OK: {cres.cset.n_types()} type(s), {cres.cset.n_endpoints()} endpoint(s), sha256={substr_bytes(dig, 0usize, 16usize)}")
+    if(action == "generate"):
+        if(out_dir.len() == 0usize):
+            out_dir = join(join(join(repo_root, "build"), "contracts"), mf.name)
+        match(write_generated_contracts(cres.cset, out_dir, mf.name)):
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+            case Result.Ok(written):
+                usize wi = 0usize
+                while(wi < written.len()):
+                    str p = written.get(wi)
+
+                    output("[aurora:contracts] generated {p}")
+                    wi += 1usize
+    elif(action != "check"):
+        output("error: unknown contracts action '{action}' (expected 'check' or 'generate')")
+        return 2
+    return 0
+
+fn int cmd_aot_cli(str repo_root, i32 argc):
+    if(argc < 3):
+        output("error: usage: aurora aot <project_dir> [--out <dir>] [--embed-assets] [--no-minify]")
+        return 2
+    str project = get_arg(2)
+    str out_dir = ""
+    bool embed = false
+    bool no_min = false
+    i32 i = 3
+    while(i < argc):
+        str a = get_arg(i)
+        if(a == "--out" and i + 1 < argc):
+            i += 1
+            out_dir = get_arg(i)
+        elif(starts_with(a, "--out=")):
+            out_dir = flag_value(a, "--out=")
+        elif(a == "--embed-assets"):
+            embed = true
+        elif(a == "--no-minify"):
+            no_min = true
+        else:
+            output("error: unexpected or incomplete aot argument: {a}")
+            return 2
+        i += 1
+    AuroraManifest mf = default_manifest(file_name(project))
+    match(load_manifest(project)):
+        case Result.Ok(m):
+            mf = move m
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    if(out_dir.len() == 0usize):
+        out_dir = join(join(join(repo_root, "build"), "aot"), mf.name)
+    str cache_dir = join(project, mf.aot.cache_dir)
+    u64 t0 = monotonic_ns()
+    str live_asset = ""
+    if(mf.has_live):
+        live_asset = join(repo_root,"src/live/aurora-live.js")
+    match(run_aot_analysis(project, out_dir, cache_dir, (not no_min) and mf.aot.minify_assets, embed or mf.aot.embed_assets, mf.aot.embed_warn_bytes, mf.aot.static_pages, mf.templates_dir, mf.public_dir, live_asset)):
+        case Result.Err(e):
+            output("[aurora:aot] error: {e}")
+            return 1
+        case Result.Ok(rep_val):
+            AotReport rep = move rep_val
+            rep.build_duration_ms = ((monotonic_ns() - t0) / 1000000u64) as i64
+            output(format_aot_report(rep))
+            return 0
+    return 0
+
+fn int cmd_live_cli(str repo_root, i32 argc):
+    if(argc < 4):
+        output("error: usage: aurora live <check|generate> <project_dir> [--out <file>]")
+        return 2
+    str action = get_arg(2)
+    str project = get_arg(3)
+    str out_file = ""
+    i32 i = 4
+    while(i < argc):
+        str a = get_arg(i)
+        if(a == "--out" and i + 1 < argc):
+            i += 1
+            out_file = get_arg(i)
+        elif(starts_with(a, "--out=")):
+            out_file = flag_value(a, "--out=")
+        else:
+            output("error: unexpected or incomplete live argument: {a}")
+            return 2
+        i += 1
+    AuroraManifest mf = default_manifest(file_name(project))
+    match(load_manifest(project)):
+        case Result.Ok(m):
+            mf = move m
+        case Result.Err(e):
+            output("error: {e}")
+            return 1
+    LiveSpec spec = load_live_spec_toml(mf.raw_toml)
+    if(spec.errors.len() > 0usize):
+        usize ei = 0usize
+        while(ei < spec.errors.len()):
+            str err = spec.errors.get(ei)
+
+            output("[aurora:live] error: {err}")
+            ei += 1usize
+        return 1
+    u64 js_size = 0u64
+    str js_path = join(repo_root, "src/live/aurora-live.js")
+    match(metadata(js_path)):
+        case Result.Ok(md):
+            js_size = md.size
+        case Result.Err(_):
+            js_size = 0u64
+    output("[aurora:live] OK: {spec.action_names.len()} action(s), {spec.state_names.len()} state field(s), runtime={js_size} bytes raw")
+    if(action == "generate"):
+        if(out_file.len() == 0usize):
+            out_file = join(join(join(join(repo_root, "build"), "live"), mf.name), "live_gen.artha")
+        str pd = parent(out_file)
+        if(pd.len() > 0usize):
+            create_dir_all(pd)
+        atomic_write(out_file, generate_artha_live_dispatch(spec))
+        output("[aurora:live] generated {out_file}")
+    elif(action != "check"):
+        output("error: unknown live action '{action}'")
+        return 2
+    return 0
+
+fn int cmd_replay_cli(i32 argc):
+    if(argc < 3):
+        output("error: usage: aurora replay <record|run|open|zip|unzip|inspect|inspect-bug|prepare|verify> ...")
+        return 2
+    str sub = get_arg(2)
+    if(sub == "open" or sub == "zip" or sub == "unzip"):
+        if((sub == "open" and argc != 4) or (sub != "open" and (argc != 6 or get_arg(4) != "--out"))):
+            output("error: replay open REPORT or replay zip|unzip INPUT --out FILE")
+            return 2
+        match(inspector_action(find_repo_root(),sub,get_arg(3),get_arg(5))):
+            case Result.Ok(rc):
+                return rc
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+    if(sub == "run" or sub == "record"):
+        match(run_or_record(find_repo_root(),sub == "record")):
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+            case Result.Ok(rc):
+                return rc
+    if(sub == "inspect"):
+        if(argc != 4):
+            output("error: usage: aurora replay inspect <bundle>")
+            return 2
+        str bpath = get_arg(3)
+        match(inspect_replay_bundle(bpath)):
+            case Result.Ok(txt):
+                output(txt)
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+    if(sub == "inspect-bug"):
+        if(argc != 4):
+            output("error: usage: aurora replay inspect-bug <report.aurbug>")
+            return 2
+        match(inspect_aurbug(get_arg(3))):
+            case Result.Ok(txt):
+                output(txt)
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+    if(sub == "prepare"):
+        str bpath = ""
+        str project = ""
+        str out_dir = ""
+        i32 i = 3
+        while(i < argc):
+            str a = get_arg(i)
+            if(a == "--project" and i + 1 < argc):
+                i += 1
+                project = get_arg(i)
+            elif(a == "--out" and i + 1 < argc):
+                i += 1
+                out_dir = get_arg(i)
+            elif(not starts_with(a, "-")):
+                bpath = move a
+            elif(starts_with(a, "--out=")):
+                out_dir = flag_value(a, "--out=")
+            elif(starts_with(a, "--project=")):
+                project = flag_value(a, "--project=")
+            else:
+                output("error: unexpected or incomplete prepare argument: {a}")
+                return 2
+            i += 1
+        if(bpath.len() == 0usize or project.len() == 0usize or out_dir.len() == 0usize):
+            output("error: usage: aurora replay prepare <bundle> --project <dir> --out <dir>")
+            return 2
+        match(prepare_package(bpath, project, out_dir, aurora_version())):
+            case Result.Ok(p):
+                output("[aurora:replay] reproduction package + reproduce.artha written to {p} (compile locally with arthac; nothing executed)")
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+    if(sub == "verify"):
+        if(argc != 4):
+            output("error: usage: aurora replay verify <package_dir>")
+            return 2
+        match(verify_package(get_arg(3))):
+            case Result.Ok(ok):
+                if(ok):
+                    return 0
+                return 1
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
+    output("error: unknown replay subcommand '{sub}'")
+    return 2
+
+fn int main():
+    i32 argc = args_count()
+    if(argc < 2):
+        print_help()
+        return 2
+    str cmd = get_arg(1)
+    if(cmd == "--help" or cmd == "-h" or cmd == "help"):
+        print_help()
+        return 0
+    if(cmd == "--version" or cmd == "-V" or cmd == "version"):
+        output("aurora {aurora_version()}")
+        return 0
+    str repo_root = find_repo_root()
+    if(repo_root.len() == 0usize):
+        output("error: cannot locate the framework. Set AURORA_HOME to the trusted Aurora checkout.")
+        return 1
+    if(argc == 3 and (get_arg(2) == "--help" or get_arg(2) == "-h")):
+        print_help()
+        return 0
+    if(cmd == "build"):
+        return cmd_build_cli(repo_root, argc)
+    if(cmd == "build-file"):
+        return cmd_build_file_cli(repo_root, argc)
+    if(cmd == "run"):
+        return cmd_run_cli(repo_root, argc)
+    if(cmd == "dev"):
+        return cmd_dev_cli(repo_root, argc)
+    if(cmd == "new"):
+        if(argc < 3):
+            output("error: usage: aurora new <target_dir> [--template=static|fullstack|ui]")
+            return 2
+        str target = get_arg(2)
+        str tmpl = "fullstack"
+        i32 i = 3
+        while(i < argc):
+            str a = get_arg(i)
+            if(starts_with(a, "--template=")):
+                tmpl = flag_value(a, "--template=")
+            elif(a == "--template" and i + 1 < argc):
+                i += 1
+                tmpl = get_arg(i)
+            else:
+                output("error: unexpected or incomplete new argument: {a}")
+                return 2
+            i += 1
+        return cmd_new(target, tmpl)
+    if(cmd == "package"):
+        if(argc < 3):
+            output("error: usage: aurora package <project_dir> --out <dir> [--desktop]")
+            return 2
+        str project = get_arg(2)
+        str out_dir = ""
+        bool desktop = false
+        i32 i = 3
+        while(i < argc):
+            str a = get_arg(i)
+            if(a == "--out" and i + 1 < argc):
+                i += 1
+                out_dir = get_arg(i)
+            elif(a == "--desktop"):
+                desktop = true
+            elif(starts_with(a, "--out=")):
+                out_dir = flag_value(a, "--out=")
+            else:
+                output("error: unexpected or incomplete package argument: {a}")
+                return 2
+            i += 1
+        if(out_dir.len() == 0usize):
+            output("error: aurora package requires --out <dir>")
+            return 2
+        return cmd_package(repo_root, project, out_dir, desktop)
+    if(cmd == "compile-templates"):
+        if(argc != 4):
+            output("error: usage: aurora compile-templates <templates_dir> <out_file.artha>")
+            return 2
+        match(compile_templates_dir(get_arg(2), get_arg(3))):
+            case Result.Ok(n):
+                output("[aurora] compiled {n} template(s) -> {get_arg(3)}")
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 1
+    if(cmd == "contracts"):
+        return cmd_contracts_cli(repo_root, argc)
+    if(cmd == "aot"):
+        return cmd_aot_cli(repo_root, argc)
+    if(cmd == "live"):
+        return cmd_live_cli(repo_root, argc)
+    if(cmd == "audit"):
+        if(argc < 3):
+            output("error: usage: aurora audit <project_dir> [--profile=dev|release] [--json]")
+            return 2
+        str project = ""
+        str profile = "release"
+        bool as_json = false
+        i32 i = 2
+        while(i < argc):
+            str a = get_arg(i)
+            if(starts_with(a, "--profile=")):
+                profile = flag_value(a, "--profile=")
+            elif(a == "--json"):
+                as_json = true
+            elif(not starts_with(a, "-") and project.len() == 0usize):
+                project = move a
+            elif(a == "--profile" and i + 1 < argc):
+                i += 1
+                profile = get_arg(i)
+            else:
+                output("error: unexpected or incomplete audit argument: {a}")
+                return 2
+            i += 1
+        if(project.len() == 0usize):
+            output("error: missing <project_dir>")
+            return 2
+        if(profile != "dev" and profile != "release"):
+            return 2
+        return audit_project(project, profile, as_json)
+    if(cmd == "doctor"):
+        str target = ""
+        str profile = "dev"
+        bool as_json = false
+        bool check_tc = false
+        i32 launch_ms = 0
+        i32 i = 2
+        while(i < argc):
+            str a = get_arg(i)
+            if(a == "--app" and i + 1 < argc):
+                i += 1
+                target = get_arg(i)
+            elif(starts_with(a, "--profile=")):
+                profile = flag_value(a, "--profile=")
+            elif(a == "--json"):
+                as_json = true
+            elif(a == "--launch" and i + 1 < argc):
+                i += 1
+                match(to_f64(get_arg(i))):
+                    case Result.Err(_):
+                        return 2
+                    case Result.Ok(sec):
+                        if(not (sec >= 0.001 and sec <= 3600.0)):
+                            return 2
+                        launch_ms = (sec * 1000.0) as i32
+            elif(a == "--toolchain"):
+                check_tc = true
+            elif(a == "--profile" and i + 1 < argc):
+                i += 1
+                profile = get_arg(i)
+            elif(starts_with(a, "--app=")):
+                target = flag_value(a, "--app=")
+            else:
+                output("error: unexpected or incomplete doctor argument: {a}")
+                return 2
+            i += 1
+        if(profile != "dev" and profile != "release"):
+            return 2
+        str pdir = ""
+        str abin = ""
+        if(target.len() > 0usize):
+            if(exists(target)):
+                match(metadata(target)):
+                    case Result.Ok(md):
+                        if(md.is_dir()):
+                            pdir = move target
+                            str name = file_name(pdir)
+                            match(load_manifest(pdir)):
+                                case Result.Err(e):
+                                    output("error: {e}")
+                                    return 1
+                                case Result.Ok(m):
+                                    name = file_name(pdir)
+                            str cand = join(join(join(repo_root, "build"), profile), name)
+                            if(exists(cand)):
+                                abin = move cand
+                        else:
+                            abin = move target
+                    case Result.Err(_):
+                        abin = move target
+            else:
+                abin = move target
+        return run_doctor_cmd(pdir, abin, as_json, check_tc, launch_ms)
+    if(cmd == "replay"):
+        return cmd_replay_cli(argc)
+    if(cmd == "test"):
+        str from_rp = ""
+        str project = ""
+        str out_dir = "tests/regression"
+        str expect = "reproduce"
+        i32 i = 2
+        while(i < argc):
+            str a = get_arg(i)
+            if(a == "--from-replay" and i + 1 < argc):
+                i += 1
+                from_rp = get_arg(i)
+            elif(a == "--project" and i + 1 < argc):
+                i += 1
+                project = get_arg(i)
+            elif(a == "--out" and i + 1 < argc):
+                i += 1
+                out_dir = get_arg(i)
+            elif(starts_with(a, "--expect=")):
+                expect = flag_value(a, "--expect=")
+            elif(a == "--expect" and i + 1 < argc):
+                i += 1
+                expect = get_arg(i)
+            elif(starts_with(a, "--project=")):
+                project = flag_value(a, "--project=")
+            elif(starts_with(a, "--out=")):
+                out_dir = flag_value(a, "--out=")
+            elif(starts_with(a, "--from-replay=")):
+                from_rp = flag_value(a, "--from-replay=")
+            else:
+                output("error: unexpected or incomplete test argument: {a}")
+                return 2
+            i += 1
+        if(from_rp.len() > 0usize):
+            if(project.len() == 0usize):
+                output("error: --from-replay requires --project")
+                return 2
+            match(generate_regression_test(from_rp, project, out_dir, expect)):
+                case Result.Ok(p):
+                    output("[aurora:replay] wrote regression test {p}")
+                    return 0
+                case Result.Err(e):
+                    output("error: {e}")
+                    return 3
+        Command mcmd = Command.new("make")
+        mcmd.cwd(repo_root)
+        mcmd.arg("test")
+        match(mcmd.spawn()):
+            case Result.Ok(ch_val):
+                Child ch = move ch_val
+                match(ch.wait()):
+                    case Result.Ok(st):
+                        return st.code
+                    case Result.Err(_):
+                        return 1
+            case Result.Err(e):
+                output("error: failed to run make test: {process_error_message(e)}")
+                return 1
+    output("error: unknown command '{cmd}'. Run 'aurora --help' for usage.")
+    return 2

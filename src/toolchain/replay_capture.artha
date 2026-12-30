@@ -1,0 +1,129 @@
+// Standalone native screenshot sanitiser helper for Aurora Fusion (ADR-020).
+// Replaces src/cli/replay_capture.py with ZERO Python runtime dependency.
+// Usage: aurora-replay-capture mask --regions '<json list>'
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.io
+import artha.json
+import artha.process
+import util
+import pngsafe
+
+const usize MAX_SHOT_BYTES = 4194304usize
+
+fn Result[Vec[MaskRect], str] parse_regions(str raw):
+    Vec[MaskRect] rects = Vec::[MaskRect].new()
+    JsonDoc doc = JsonDoc.empty()
+    match(parse_with_options(raw, JsonOptions.strict())):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[Vec[MaskRect], str].Err("invalid regions JSON: {json_error_format(e)}")
+    match(doc.node_kind(doc.root)):
+        case JsonKind.Array:
+            int _ok = 0
+        default:
+            return Result::[Vec[MaskRect], str].Err("expected array")
+    usize n = doc.array_len(doc.root)
+    if(n > 32usize):
+        return Result::[Vec[MaskRect], str].Err("sensitive_regions exceeds limit of 32")
+    usize i = 0usize
+    while(i < n):
+        usize ridx = 0usize
+        match(doc.array_get(doc.root, i)):
+            case Option.Some(v):
+                ridx = v
+            case Option.None:
+                return Result::[Vec[MaskRect], str].Err("invalid region entry")
+        StrList ks = json_object_keys(doc, ridx)
+        if(ks.len() != 4usize or not ks.contains("x") or not ks.contains("y") or not ks.contains("w") or not ks.contains("h")):
+            return Result::[Vec[MaskRect], str].Err("each sensitive region needs integer x, y, w, h")
+        i64 x = json_get_i64_or(doc, ridx, "x", -1i64)
+        i64 y = json_get_i64_or(doc, ridx, "y", -1i64)
+        i64 w = json_get_i64_or(doc, ridx, "w", -1i64)
+        i64 h = json_get_i64_or(doc, ridx, "h", -1i64)
+        if(x < 0i64 or x > 16384i64 or y < 0i64 or y > 16384i64 or w <= 0i64 or w > 16384i64 or h <= 0i64 or h > 16384i64):
+            return Result::[Vec[MaskRect], str].Err("sensitive region coordinates out of bounds (0..16384)")
+        rects.push(MaskRect(x: x as usize, y: y as usize, w: w as usize, h: h as usize))
+        i += 1usize
+    return Result::[Vec[MaskRect], str].Ok(move rects)
+
+fn Vec[u8] read_stdin_bounded(usize limit):
+    Vec[u8] out = Vec::[u8].new()
+    u8[16384] buf = [0u8; 16384]
+    while(out.len < limit):
+        match(fd_read_some(0, buf.as_mut_slice())):
+            case Result.Ok(n):
+                if(n == 0usize):
+                    break
+                usize i = 0usize
+                while(i < n and out.len < limit):
+                    out.push(buf[i])
+                    i += 1usize
+            case Result.Err(_):
+                break
+    return move out
+
+fn int main():
+    if(args_count() != 4):
+        output("usage: aurora-replay-capture mask --regions '<json>'")
+        return 2
+    str a1 = ""
+    match(arg_at(1)):
+        case Option.Some(s):
+            a1 = move s
+        case Option.None:
+            a1 = ""
+    str a2 = ""
+    match(arg_at(2)):
+        case Option.Some(s):
+            a2 = move s
+        case Option.None:
+            a2 = ""
+    str a3 = ""
+    match(arg_at(3)):
+        case Option.Some(s):
+            a3 = move s
+        case Option.None:
+            a3 = ""
+    if(a1 != "mask" or a2 != "--regions"):
+        output("usage: aurora-replay-capture mask --regions '<json>'")
+        return 2
+    Vec[MaskRect] rects = Vec::[MaskRect].new()
+    match(parse_regions(a3)):
+        case Result.Ok(r):
+            rects = move r
+        case Result.Err(_):
+            return 2
+    Vec[u8] input = read_stdin_bounded(MAX_SHOT_BYTES + 1usize)
+    if(input.len > MAX_SHOT_BYTES or input.len == 0usize):
+        return 2
+    match(validate_png(input.as_slice())):
+        case Result.Err(_):
+            return 2
+        case Result.Ok(_):
+            int _ok = 0
+    Vec[u8] out = Vec::[u8].new()
+    if(rects.len > 0usize):
+        match(mask_png(input.as_slice(), rects)):
+            case Result.Ok(m):
+                out = move m
+            case Result.Err(_):
+                return 2
+    else:
+        out = move input
+    match(validate_png(out.as_slice())):
+        case Result.Err(_):
+            return 2
+        case Result.Ok(_):
+            int _ok2 = 0
+    if(out.len > MAX_SHOT_BYTES):
+        return 2
+    match(fd_write_all(1, out.as_slice())):
+        case Result.Ok(_):
+            return 0
+        case Result.Err(_):
+            return 2
+    return 0

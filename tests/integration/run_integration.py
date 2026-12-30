@@ -340,6 +340,9 @@ def test_template_compiler_rejections() -> None:
                 raise AssertionError(f"template {name} should have been rejected")
             except aurora_cli.TemplateError:
                 pass
+            native = subprocess.run([REPO_ROOT / "build/aurora", "compile-templates", td, td / "out.artha"],
+                                    capture_output=True, timeout=5)
+            assert native.returncode == 1, (name, native)
             (td / name).unlink()
     print("[ok] integration: template compiler rejects unsafe contexts (<script>, <style>, unquoted attr, onclick, unclosed block)")
 

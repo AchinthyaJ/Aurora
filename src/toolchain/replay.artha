@@ -1,0 +1,576 @@
+// Aurora Replay — AURREPL1 bundle inspection, build fingerprinting, reproduction packages,
+// trusted reproduce.artha harness generation, and AURBUG1 inspection.
+// Replaces core offline paths of src/cli/replay.py, report.py, and reproduce.py.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.crypto
+import artha.json
+import util
+import envsnap
+import bugreport
+import replay_schema
+
+pub const usize MAX_BUNDLE_BYTES = 16777216usize
+pub const usize MAX_PAYLOAD_BYTES = 16777152usize
+// Redaction marker: "[REDACTED]"
+
+fn u32 read_u32_be(Slice[u8] d, usize off):
+    return ((d[off] as u32) << 24u32) | ((d[off + 1usize] as u32) << 16u32) | ((d[off + 2usize] as u32) << 8u32) | (d[off + 3usize] as u32)
+
+fn bool starts_with_repl_magic(Slice[u8] d):
+    if(d.length < 8usize):
+        return false
+    return d[0usize] == 65u8 and d[1usize] == 85u8 and d[2usize] == 82u8 and d[3usize] == 82u8 and d[4usize] == 69u8 and d[5usize] == 80u8 and d[6usize] == 76u8 and d[7usize] == 49u8
+
+pub struct DecodedReplay:
+    pub str payload_json
+    pub Vec[u8] raw_bytes
+    pub str bundle_sha256
+
+pub fn Result[DecodedReplay, str] decode_replay_bundle(str bundle_path):
+    if(not bounded_regular(bundle_path,16777216u64)):
+        return Result::[DecodedReplay, str].Err("bundle not found: {bundle_path}")
+    match(metadata(bundle_path)):
+        case Result.Err(e):
+            return Result::[DecodedReplay, str].Err("bundle unreadable: {io_error_message(e)}")
+        case Result.Ok(md):
+            if(md.size > (MAX_BUNDLE_BYTES as u64)):
+                return Result::[DecodedReplay, str].Err("bundle exceeds size limit")
+    Vec[u8] data = Vec::[u8].new()
+    match(read_bytes(bundle_path)):
+        case Result.Ok(b):
+            data = move b
+        case Result.Err(e):
+            return Result::[DecodedReplay, str].Err("failed to read bundle: {io_error_message(e)}")
+    if(data.len < 44usize or data.len > MAX_BUNDLE_BYTES):
+        return Result::[DecodedReplay, str].Err("bundle size out of bounds")
+    Slice[u8] ds = data.as_slice()
+    if(not starts_with_repl_magic(ds)):
+        return Result::[DecodedReplay, str].Err("not an Aurora replay bundle (bad magic)")
+    u32 n_u = read_u32_be(ds, 8usize)
+    usize n = n_u as usize
+    if(n > MAX_PAYLOAD_BYTES or data.len != 12usize + n + 32usize):
+        return Result::[DecodedReplay, str].Err("bundle length field does not match file size")
+    unsafe:
+        Slice[u8] head_body = slice_from_raw_parts::[u8](ds.as_ptr(), 12usize + n)
+        Slice[u8] trailer = slice_from_raw_parts::[u8](ds.as_ptr().add(12usize + n), 32usize)
+        match(sha256(head_body)):
+            case Result.Err(_):
+                return Result::[DecodedReplay, str].Err("SHA-256 failed")
+            case Result.Ok(want):
+                if(not constant_time_eq(want.as_slice(), trailer)):
+                    return Result::[DecodedReplay, str].Err("bundle checksum mismatch (corrupted file)")
+    str payload_str = ""
+    unsafe:
+        Slice[u8] body = slice_from_raw_parts::[u8](ds.as_ptr().add(12usize), n)
+        match(from_utf8(body)):
+            case Result.Ok(s):
+                payload_str = move s
+            case Result.Err(_):
+                return Result::[DecodedReplay, str].Err("bundle payload is not valid UTF-8")
+    JsonDoc doc = JsonDoc.empty()
+    match(parse_with_options(payload_str, JsonOptions.strict())):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[DecodedReplay, str].Err("bundle payload is not valid strict JSON: {json_error_format(e)}")
+    str fmt = json_get_str_or(doc, doc.root, "format", "")
+    i64 ver = json_get_i64_or(doc, doc.root, "version", -1i64)
+    if(fmt != "aurora.replay" or (ver != 1i64 and ver != 2i64)):
+        return Result::[DecodedReplay, str].Err("unsupported bundle format or version")
+    if(json_get_str_or(doc, doc.root, "random", "") != "not_captured"):
+        return Result::[DecodedReplay, str].Err("random values must never be captured")
+    try validate_payload(doc)
+    str bsha = sha256_hex_bytes(data.as_slice())
+    return Result::[DecodedReplay, str].Ok(DecodedReplay(payload_json: move payload_str, raw_bytes: move data, bundle_sha256: move bsha))
+
+pub fn Result[str, str] build_fingerprint(str project_dir):
+    StrList files = StrList.new()
+    StrList roots = StrList.new()
+    roots.push("src")
+    roots.push("templates")
+    roots.push("public")
+    roots.push("contracts")
+    roots.push("aurora.toml")
+    usize ri = 0usize
+    while(ri < roots.len()):
+        str r = roots.get(ri)
+        ri += 1usize
+        str full = join(project_dir, r)
+        if(not exists(full)):
+            continue
+        match(metadata(full)):
+            case Result.Ok(md):
+                if(md.is_file()):
+                    files.push(full)
+                elif(md.is_dir()):
+                    StrList sub = list_files_recursive(full)
+                    usize si = 0usize
+                    while(si < sub.len()):
+                        str sf = sub.get(si)
+                        if(not contains(sf, "__pycache__")):
+                            files.push(sf)
+                        si += 1usize
+            case Result.Err(_):
+                continue
+    str_list_sort(files)
+    if(files.len() > 20000usize):
+        return Result::[str, str].Err("project too large to fingerprint")
+    Vec[u8] acc = Vec::[u8].new()
+    usize fi = 0usize
+    while(fi < files.len()):
+        str fp = files.get(fi)
+        fi += 1usize
+        str rel = relative_to(project_dir, fp)
+        Slice[u8] rbs = rel.as_slice()
+        usize bi = 0usize
+        while(bi < rbs.length):
+            acc.push(rbs[bi])
+            bi += 1usize
+        acc.push(0u8)
+        match(read_bytes(fp)):
+            case Result.Ok(fb):
+                match(sha256(fb.as_slice())):
+                    case Result.Ok(d):
+                        usize di = 0usize
+                        while(di < 32usize):
+                            acc.push(d[di])
+                            di += 1usize
+                    case Result.Err(_):
+                        return Result::[str, str].Err("hash failed for {fp}")
+            case Result.Err(_):
+                return Result::[str, str].Err("read failed for {fp}")
+    return Result::[str, str].Ok(sha256_hex_bytes(acc.as_slice()))
+
+pub fn Result[str, str] inspect_replay_bundle(str bundle_path):
+    DecodedReplay dec = DecodedReplay(payload_json: "", raw_bytes: Vec::[u8].new(), bundle_sha256: "")
+    match(decode_replay_bundle(bundle_path)):
+        case Result.Ok(d):
+            dec = move d
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    JsonDoc doc = JsonDoc.empty()
+    match(parse(dec.payload_json)):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[str, str].Err(json_error_format(e))
+    str fmt = json_get_str_or(doc, doc.root, "format", "aurora.replay")
+    i64 ver = json_get_i64_or(doc, doc.root, "version", 0i64)
+    str bname = ""
+    str bfp = ""
+    str aver = ""
+    match(doc.object_get(doc.root, "build")):
+        case Option.Some(bi):
+            bname = json_get_str_or(doc, bi, "name", "")
+            bfp = json_get_str_or(doc, bi, "fingerprint", "")
+            aver = json_get_str_or(doc, bi, "aurora_version", "")
+        case Option.None:
+            int _nb = 0
+    str profile = ""
+    match(doc.object_get(doc.root, "config")):
+        case Option.Some(ci):
+            profile = json_get_str_or(doc, ci, "profile", "")
+        case Option.None:
+            int _nc = 0
+    i64 max_rec = 0i64
+    i64 max_bytes = 0i64
+    i64 evicted = 0i64
+    i64 dropped_ov = 0i64
+    bool rec_bodies = false
+    match(doc.object_get(doc.root, "recorder")):
+        case Option.Some(ri):
+            max_rec = json_get_i64_or(doc, ri, "max_records", 0i64)
+            max_bytes = json_get_i64_or(doc, ri, "max_bytes", 0i64)
+            evicted = json_get_i64_or(doc, ri, "evicted", 0i64)
+            dropped_ov = json_get_i64_or(doc, ri, "dropped_oversize", 0i64)
+            rec_bodies = json_get_bool_or(doc, ri, "record_bodies", false)
+        case Option.None:
+            int _nr = 0
+    usize n_records = 0usize
+    usize recs_idx = 0usize
+    match(doc.object_get(doc.root, "records")):
+        case Option.Some(rsi):
+            recs_idx = rsi
+            n_records = doc.array_len(rsi)
+        case Option.None:
+            n_records = 0usize
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("bundle format   : {fmt} v{ver} ({dec.raw_bytes.len} bytes, checksum OK)\n")
+    sb.push_str("build           : {bname} aurora {aver}\n")
+    sb.push_str("build fingerprint: {bfp}\n")
+    sb.push_str("profile         : {profile}\n")
+    sb.push_str("records         : {n_records} (ring {max_rec} records / {max_bytes} bytes; evicted {evicted}, oversize dropped {dropped_ov})\n")
+    if(rec_bodies):
+        sb.push_str("bodies recorded : opt-in (JSON, keys redacted)\n")
+    else:
+        sb.push_str("bodies recorded : excluded (default)\n")
+    sb.push_str("redaction: " + doc.stringify(field(doc, doc.root, "redaction")) + "\n")
+    sb.push_str("records:\n")
+    usize i = 0usize
+    while(i < n_records):
+        match(doc.array_get(recs_idx, i)):
+            case Option.Some(ridx):
+                i64 seq = json_get_i64_or(doc, ridx, "seq", 0i64)
+                str meth = json_get_str_or(doc, ridx, "method", "")
+                str path = json_get_str_or(doc, ridx, "path", "")
+                bool comp = json_get_bool_or(doc, ridx, "complete", false)
+                i64 status = 0i64
+                match(doc.object_get(ridx, "response")):
+                    case Option.Some(rpi):
+                        status = json_get_i64_or(doc, rpi, "status", 0i64)
+                    case Option.None:
+                        status = 0i64
+                str flag = "INCOMPLETE"
+                if(comp):
+                    flag = "complete"
+                sb.push_str("  #{seq}  {meth}  {path}  -> {status}  [{flag}]\n")
+            case Option.None:
+                break
+        i += 1usize
+    if(evicted > 0i64 or dropped_ov > 0i64):
+        sb.push_str("WARNING: bundle is partial (ring evictions); replay of it cannot be MATCHED.\n")
+    return Result::[str, str].Ok(sb.to_str())
+
+// ---- Inspect AURBUG1 container ----
+
+pub fn Result[str, str] inspect_aurbug(str path):
+    if(not bounded_regular(path,50331648u64)):
+        return Result::[str,str].Err("invalid or oversized report")
+    Vec[u8] raw = Vec::[u8].new()
+    match(read_bytes(path)):
+        case Result.Ok(b):
+            raw = move b
+        case Result.Err(e):
+            return Result::[str, str].Err("failed to read {path}: {io_error_message(e)}")
+    BugEntryStore entries = BugEntryStore.new()
+    match(decode_aurbug(raw.as_slice())):
+        case Result.Ok(e):
+            entries = move e
+        case Result.Err(err):
+            return Result::[str, str].Err(move err)
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("bundle format : AURBUG1 ({raw.len} bytes, checksum OK)\n")
+    sb.push_str("entries       : {entries.len()}\n")
+    usize i = 0usize
+    while(i < entries.len()):
+        sb.push_str("  - {entries.name_at(i)} ({entries.size_at(i)} bytes)\n")
+        i += 1usize
+    return Result::[str, str].Ok(sb.to_str())
+
+// Only a local SHA-256 and allowlisted enums enter generated Artha.
+fn str harness(str digest, str expect, str profile):
+    StringBuilder src = StringBuilder.new()
+    src.push_str("// Generated locally by Aurora. Supply a trusted absolute CLI path and trusted project.\n")
+    src.push_str("import artha.core.option\n")
+    src.push_str("import artha.process\n")
+    src.push_str("import artha.string\n")
+    src.push_str("import artha.path\n")
+    src.push_str("\n")
+    src.push_str("fn str arg(i32 index):\n")
+    src.push_str("    match(arg_at(index)):\n")
+    src.push_str("        case Option.Some(value):\n")
+    src.push_str("            return move value\n")
+    src.push_str("        case Option.None:\n")
+    src.push_str("            return \"\"\n")
+    src.push_str("    return \"\"\n")
+    src.push_str("\n")
+    src.push_str("fn int main():\n")
+    src.push_str("    if(args_count() < 4 or not is_absolute(arg(1)) or starts_with(arg(2),\"-\") or starts_with(arg(3),\"-\")):\n")
+    src.push_str("        output(\"usage: reproduce /absolute/path/to/aurora TRUSTED_PROJECT FIXTURE [SEQ=STATUS ...]\")\n")
+    src.push_str("        return 3\n")
+    src.push_str("    Command runner = Command.new(arg(1))\n")
+    src.push_str("    runner.arg(\"replay\")\n")
+    src.push_str("    runner.arg(\"run\")\n")
+    src.push_str("    runner.arg(arg(3))\n")
+    src.push_str("    runner.arg(\"--project\")\n")
+    src.push_str("    runner.arg(arg(2))\n")
+    src.push_str("    runner.arg(\"--sha256={digest}\")\n")
+    src.push_str("    runner.arg(\"--expect={expect}\")\n")
+    src.push_str("    runner.arg(\"--profile={profile}\")\n")
+    src.push_str("    runner.arg(\"--memory-limit=512MiB\")\n")
+    src.push_str("    runner.arg(\"--cpu-limit=1\")\n")
+    src.push_str("    runner.arg(\"--max-duration=60\")\n")
+    src.push_str("    i32 i = 4\n")
+    src.push_str("    while(i < args_count()):\n")
+    src.push_str("        runner.arg(\"--assert=\" + arg(i))\n")
+    src.push_str("        i += 1\n")
+    src.push_str("    match(runner.spawn()):\n")
+    src.push_str("        case Result.Err(_):\n")
+    src.push_str("            return 3\n")
+    src.push_str("        case Result.Ok(child):\n")
+    src.push_str("            Child process = move child\n")
+    src.push_str("            match(process.wait()):\n")
+    src.push_str("                case Result.Err(_):\n")
+    src.push_str("                    return 3\n")
+    src.push_str("                case Result.Ok(status):\n")
+    src.push_str("                    if(status.signal != 0):\n")
+    src.push_str("                        return 3\n")
+    src.push_str("                    return status.code\n")
+    src.push_str("    return 3\n")
+    return src.to_str()
+
+pub fn Result[(),str] private_dir(str path):
+    if(exists_no_follow(path)):
+        return Result::[(),str].Err("output must be a new directory")
+    match(create_dir_all(path)):
+        case Result.Err(e):
+            return Result::[(),str].Err(io_error_message(e))
+        case Result.Ok(_):
+            int _ok = 0
+    match(set_permissions(path,448u32)):
+        case Result.Err(e):
+            return Result::[(),str].Err(io_error_message(e))
+        case Result.Ok(_):
+            return Result::[(),str].Ok(())
+    return Result::[(),str].Err("cannot make private directory")
+
+// ---- Prepare & verify reproduction package ----
+
+pub fn str library_report(JsonDoc doc):
+    usize env = field(doc,doc.root,"environment")
+    usize deps = field(doc,env,"dependencies")
+    return compare_libraries(doc,field(doc,deps,"libraries"))
+
+pub fn Result[str, str] prepare_package(str bundle_path, str project_dir, str out_dir, str aurora_version):
+    DecodedReplay dec = DecodedReplay(payload_json: "", raw_bytes: Vec::[u8].new(), bundle_sha256: "")
+    match(decode_replay_bundle(bundle_path)):
+        case Result.Ok(d):
+            dec = move d
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    str cur_fp = ""
+    match(build_fingerprint(project_dir)):
+        case Result.Ok(f):
+            cur_fp = move f
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    JsonDoc doc = JsonDoc.empty()
+    match(parse(dec.payload_json)):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[str, str].Err(json_error_format(e))
+    str rec_fp = "UNKNOWN"
+    str name = "app"
+    str profile = "dev"
+    match(doc.object_get(doc.root, "build")):
+        case Option.Some(bi):
+            rec_fp = json_get_str_or(doc, bi, "fingerprint", "UNKNOWN")
+            name = json_get_str_or(doc, bi, "name", "app")
+        case Option.None:
+            int _nb = 0
+    match(doc.object_get(doc.root, "config")):
+        case Option.Some(ci):
+            profile = json_get_str_or(doc, ci, "profile", "dev")
+        case Option.None:
+            int _nc = 0
+
+    if(cur_fp != rec_fp or not is_valid_hex_lower(rec_fp,64usize)):
+        return Result::[str,str].Err("build fingerprint mismatch")
+    if(profile != "dev" and profile != "release"):
+        return Result::[str,str].Err("unsupported build profile")
+    try private_dir(out_dir)
+    str env_json = build_environment_snapshot_json(project_dir, "", profile, aurora_version, cur_fp, name)
+    str repro_artha = harness(dec.bundle_sha256,"reproduce",profile)
+    str fp_match = "EXACT MATCH"
+
+    JsonWriter cjw = JsonWriter.new()
+    cjw.begin_array()
+    cjw.begin_object()
+    cjw.key("classification")
+    cjw.val_str(fp_match)
+    cjw.key("condition")
+    cjw.val_str("build fingerprint")
+    cjw.key("recorded")
+    cjw.val_str(rec_fp)
+    cjw.key("reproduction")
+    cjw.val_str(cur_fp)
+    cjw.end_object()
+    cjw.begin_object()
+    cjw.key("condition")
+    cjw.val_str("shared library digests")
+    cjw.key("comparison")
+    cjw.val_str(library_report(doc))
+    cjw.end_object()
+    cjw.end_array()
+    str comp_json = cjw.finish() + "\n"
+
+    str events_json = doc.stringify(field(doc,doc.root,"records")) + "\n"
+    usize env = field(doc,doc.root,"environment")
+    str lock_json = "{{\"schema\":1,\"application\":{{\"name\":{escape_json_str(name)},\"build_fingerprint\":{escape_json_str(rec_fp)}}},\"loaded_libraries\":"
+    if(env != doc.nodes.len):
+        env_json = doc.stringify(env)
+    usize libs = field(doc,field(doc,env,"dependencies"),"libraries")
+    if(libs != doc.nodes.len):
+        lock_json = lock_json + doc.stringify(libs)
+    else:
+        lock_json = lock_json + "\"UNKNOWN\""
+    lock_json = lock_json + "}}\n"
+    str plan_json = "{{\"schema\":1,\"bundle_sha256\":\"{dec.bundle_sha256}\",\"harness\":\"reproduce.artha\",\"note\":\"Compile reproduce.artha locally with arthac; NEVER execute reporter-supplied binaries.\"}}\n"
+    str report_html = render_bugreport_html("Replay package for {name} (build fingerprint: {fp_match})", events_json, StrList.new(), "{{\"note\":\"offline reproduction package\"}}")
+
+    str p_bundle = join(out_dir, "bundle.aurora")
+    str p_env = join(out_dir, "environment.json")
+    str p_comp = join(out_dir, "comparison.json")
+    str p_ev = join(out_dir, "events.json")
+    str p_lock = join(out_dir, "dependencies.lock")
+    str p_plan = join(out_dir, "reproduce.plan.json")
+    str p_html = join(out_dir, "report.html")
+    str p_artha = join(out_dir, "reproduce.artha")
+
+    try write_private_file(p_bundle, dec.raw_bytes.as_slice())
+    try write_private_file(p_env, env_json.as_slice())
+    try write_private_file(p_comp, comp_json.as_slice())
+    try write_private_file(p_ev, events_json.as_slice())
+    try write_private_file(p_lock, lock_json.as_slice())
+    try write_private_file(p_plan, plan_json.as_slice())
+    try write_private_file(p_html, report_html.as_slice())
+    try write_private_file(p_artha, repro_artha.as_slice())
+
+    // Write manifest.json with SHA-256 of every file
+    JsonWriter mjw = JsonWriter.new()
+    mjw.begin_object()
+    mjw.key("executable_content")
+    mjw.val_bool(false)
+    mjw.key("files")
+    mjw.begin_object()
+    mjw.key("bundle.aurora")
+    mjw.val_str(sha256_file_hex(p_bundle))
+    mjw.key("comparison.json")
+    mjw.val_str(sha256_file_hex(p_comp))
+    mjw.key("dependencies.lock")
+    mjw.val_str(sha256_file_hex(p_lock))
+    mjw.key("environment.json")
+    mjw.val_str(sha256_file_hex(p_env))
+    mjw.key("events.json")
+    mjw.val_str(sha256_file_hex(p_ev))
+    mjw.key("report.html")
+    mjw.val_str(sha256_file_hex(p_html))
+    mjw.key("reproduce.artha")
+    mjw.val_str(sha256_file_hex(p_artha))
+    mjw.key("reproduce.plan.json")
+    mjw.val_str(sha256_file_hex(p_plan))
+    mjw.end_object()
+    mjw.key("integrity")
+    mjw.val_str("SHA-256 detects corruption only; it does not establish authenticity")
+    mjw.key("schema")
+    mjw.val_i64(1i64)
+    mjw.end_object()
+    str manifest_text = mjw.finish() + "\n"
+    try write_private_file(join(out_dir,"manifest.json"),manifest_text.as_slice())
+    return Result::[str, str].Ok(clone_str(out_dir))
+
+pub fn Result[bool, str] verify_package(str pkg_dir):
+    str mpath = join(pkg_dir, "manifest.json")
+    if(not bounded_regular(mpath,65536u64)):
+        return Result::[bool, str].Err("manifest.json missing")
+    str raw = ""
+    match(read(mpath)):
+        case Result.Ok(s):
+            raw = move s
+        case Result.Err(e):
+            return Result::[bool, str].Err("failed to read manifest.json: {io_error_message(e)}")
+    JsonDoc doc = JsonDoc.empty()
+    match(parse_with_options(raw, JsonOptions.strict())):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[bool, str].Err("invalid manifest.json: {json_error_format(e)}")
+    usize fobj = 0usize
+    match(doc.object_get(doc.root, "files")):
+        case Option.Some(v):
+            fobj = v
+        case Option.None:
+            return Result::[bool, str].Err("manifest missing files map")
+    StrList fkeys = json_object_keys(doc, fobj)
+    StrList allowed = split_ws_list("bundle.aurora comparison.json dependencies.lock environment.json events.json report.html reproduce.artha reproduce.plan.json")
+    if(fkeys.len() != allowed.len() or json_get_i64_or(doc,doc.root,"schema",0i64) != 1i64 or json_get_bool_or(doc,doc.root,"executable_content",true)):
+        return Result::[bool,str].Err("invalid package manifest")
+    StrList bad = StrList.new()
+    usize i = 0usize
+    while(i < fkeys.len()):
+        str fnm = fkeys.get(i)
+        i += 1usize
+        str want = json_get_str_or(doc, fobj, fnm, "")
+        if(not allowed.contains(fnm) or not is_valid_hex_lower(want,64usize)):
+            return Result::[bool,str].Err("invalid manifest path or digest")
+        str full = join(pkg_dir, fnm)
+        if(not bounded_regular(full,67108864u64)):
+            return Result::[bool,str].Err("invalid file: {fnm}")
+        if(not exists(full) or sha256_file_hex(full) != want):
+            bad.push(fnm)
+    StrList extra = StrList.new()
+    match(DirIter.open(pkg_dir)):
+        case Result.Ok(it_val):
+            DirIter it = move it_val
+            loop:
+                match(it.next_name()):
+                    case Result.Err(_):
+                        break
+                    case Result.Ok(opt):
+                        match(opt):
+                            case Option.None:
+                                break
+                            case Option.Some(nm):
+                                if(nm == "." or nm == ".." or nm == "manifest.json"):
+                                    continue
+                                if(not fkeys.contains(nm)):
+                                    extra.push(nm)
+        case Result.Err(_):
+            int _e = 0
+    bool ok = (bad.len() == 0usize and extra.len() == 0usize)
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("mismatched")
+    jw.begin_array()
+    i = 0usize
+    while(i < bad.len()):
+        jw.val_str(bad.get(i))
+        i += 1usize
+    jw.end_array()
+    jw.key("ok")
+    jw.val_bool(ok)
+    jw.key("unexpected")
+    jw.begin_array()
+    i = 0usize
+    while(i < extra.len()):
+        jw.val_str(extra.get(i))
+        i += 1usize
+    jw.end_array()
+    jw.end_object()
+    output(jw.finish())
+    return Result::[bool, str].Ok(ok)
+
+pub fn Result[str, str] generate_regression_test(str bundle_path, str project_dir, str out_dir, str expect):
+    if(expect != "reproduce" and expect != "fixed"):
+        return Result::[str, str].Err("--expect must be 'reproduce' or 'fixed'")
+    DecodedReplay dec = DecodedReplay(payload_json: "", raw_bytes: Vec::[u8].new(), bundle_sha256: "")
+    match(decode_replay_bundle(bundle_path)):
+        case Result.Ok(d):
+            dec = move d
+        case Result.Err(e):
+            return Result::[str, str].Err(move e)
+    str short = substr_bytes(dec.bundle_sha256, 0usize, 16usize)
+    str fix_dir = join(out_dir, "fixtures")
+    str fix_path = join(fix_dir, "{short}.aurora")
+    str test_path = join(out_dir, "test_replay_{short}.artha")
+    str fp = try build_fingerprint(project_dir)
+    match(parse(dec.payload_json)):
+        case Result.Err(_):
+            return Result::[str,str].Err("invalid fixture")
+        case Result.Ok(d):
+            if(fp != json_get_str_or(d,field(d,d.root,"build"),"fingerprint","")):
+                return Result::[str,str].Err("build fingerprint mismatch")
+            str profile = json_get_str_or(d,field(d,d.root,"config"),"profile","")
+            if(profile != "dev" and profile != "release"):
+                return Result::[str,str].Err("invalid profile")
+            str program = harness(dec.bundle_sha256,expect,profile)
+            create_dir_all(fix_dir)
+            try write_private_file(fix_path,dec.raw_bytes.as_slice())
+            try write_private_file(test_path,program.as_slice())
+    return Result::[str, str].Ok(move test_path)

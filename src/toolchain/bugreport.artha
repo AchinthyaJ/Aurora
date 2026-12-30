@@ -1,0 +1,349 @@
+// AURBUG1 bug-report container encoder/decoder and offline HTML reporter (ADR-020).
+// Replaces src/cli/bugreport.py using Artha stdlib (artha.crypto, artha.json, artha.fs).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.crypto
+import artha.json
+import artha.fs
+import util
+
+pub const i64 AURBUG_SCHEMA = 1i64
+pub const usize MAX_HEADER_BYTES = 65536usize
+pub const usize MAX_BUNDLE_BYTES = 50331648usize
+pub const usize MAX_ENTRIES = 32usize
+pub const usize MAX_ENTRY_BYTES = 4194304usize
+pub const usize MAX_DESCRIPTION_CHARS = 4000usize
+
+// MVS-safe flat entry store (all Vec element types are Copy: u8/usize).
+pub struct BugEntryStore:
+    pub StrList names
+    pub Vec[u8] blob
+    pub Vec[usize] offs
+    pub Vec[usize] lens
+
+impl BugEntryStore:
+    pub fn Self new():
+        return BugEntryStore(
+            names: StrList.new(),
+            blob: Vec::[u8].new(),
+            offs: Vec::[usize].new(),
+            lens: Vec::[usize].new()
+        )
+
+    pub fn usize len(self):
+        return self.names.len()
+
+    pub fn add_bytes(inout self, str name, Slice[u8] data):
+        self.names.push(name)
+        usize off = self.blob.len
+        usize i = 0usize
+        while(i < data.length):
+            self.blob.push(data[i])
+            i += 1usize
+        self.offs.push(off)
+        self.lens.push(data.length)
+
+    pub fn add_str(inout self, str name, str text):
+        self.add_bytes(name, text.as_slice())
+
+    pub fn str name_at(self, usize i):
+        return self.names.get(i)
+
+    pub fn usize size_at(self, usize i):
+        match(self.lens.get(i)):
+            case Option.Some(v):
+                return v
+            case Option.None:
+                return 0usize
+        return 0usize
+
+    pub fn Slice[u8] data_at(self, usize i):
+        usize off = 0usize
+        usize ln = 0usize
+        match(self.offs.get(i)):
+            case Option.Some(v):
+                off = v
+            case Option.None:
+                unsafe:
+                    return slice_from_raw_parts::[u8](self.blob.ptr as *const u8, 0usize)
+        match(self.lens.get(i)):
+            case Option.Some(v):
+                ln = v
+            case Option.None:
+                ln = 0usize
+        unsafe:
+            return slice_from_raw_parts::[u8](self.blob.ptr.add(off) as *const u8, ln)
+
+pub fn bool is_screenshot_name(str name):
+    if(name.len() != 24usize):
+        return false
+    if(not starts_with(name, "screenshots/shot-") or not ends_with(name, ".png")):
+        return false
+    Slice[u8] bs = name.as_slice()
+    return is_ascii_digit(bs[17usize]) and is_ascii_digit(bs[18usize]) and is_ascii_digit(bs[19usize])
+
+pub fn bool is_allowed_entry_name(str name):
+    if(name == "report.html" or name == "report.json" or name == "description.txt" or name == "environment.json" or name == "dependencies.lock" or name == "events.json" or name == "resources.json" or name == "redactions.json"):
+        return true
+    return is_screenshot_name(name)
+
+pub fn Result[str, str] validate_description(str text):
+    if(char_count(text) > MAX_DESCRIPTION_CHARS):
+        return Result::[str, str].Err("description exceeds {MAX_DESCRIPTION_CHARS} characters")
+    Slice[u8] bs = text.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if((c < 32u8 and c != 10u8 and c != 9u8) or c == 127u8):
+            return Result::[str, str].Err("description contains control characters")
+        i += 1usize
+    return Result::[str, str].Ok(clone_str(text))
+
+fn push_u32_be(inout Vec[u8] out, u32 v):
+    out.push(((v >> 24u32) & 255u32) as u8)
+    out.push(((v >> 16u32) & 255u32) as u8)
+    out.push(((v >> 8u32) & 255u32) as u8)
+    out.push((v & 255u32) as u8)
+
+fn u32 read_u32_be(Slice[u8] d, usize off):
+    return ((d[off] as u32) << 24u32) | ((d[off + 1usize] as u32) << 16u32) | ((d[off + 2usize] as u32) << 8u32) | (d[off + 3usize] as u32)
+
+fn bool starts_with_magic(Slice[u8] d):
+    if(d.length < 8usize):
+        return false
+    return d[0usize] == 65u8 and d[1usize] == 85u8 and d[2usize] == 82u8 and d[3usize] == 66u8 and d[4usize] == 85u8 and d[5usize] == 71u8 and d[6usize] == 49u8 and d[7usize] == 10u8
+
+pub fn Result[Vec[u8], str] encode_aurbug(BugEntryStore store):
+    usize n = store.len()
+    if(n == 0usize or n > MAX_ENTRIES):
+        return Result::[Vec[u8], str].Err("entry count out of range")
+    Vec[usize] order = Vec::[usize].new()
+    StrList seen = StrList.new()
+    usize i = 0usize
+    while(i < n):
+        str nm = store.name_at(i)
+        if(not is_allowed_entry_name(nm)):
+            return Result::[Vec[u8], str].Err("entry name not allowed: {nm}")
+        if(seen.contains(nm)):
+            return Result::[Vec[u8], str].Err("duplicate entry name: {nm}")
+        if(store.size_at(i) > MAX_ENTRY_BYTES):
+            return Result::[Vec[u8], str].Err("entry {nm} exceeds size limit")
+        seen.push(nm)
+        order.push(i)
+        i += 1usize
+    i = 1usize
+    while(i < order.len):
+        usize ki = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                ki = v
+            case Option.None:
+                break
+        str kn = store.name_at(ki)
+        usize j = i
+        while(j > 0usize):
+            usize pi = 0usize
+            match(order.get(j - 1usize)):
+                case Option.Some(v):
+                    pi = v
+                case Option.None:
+                    break
+            str pn = store.name_at(pi)
+            if(str_cmp(pn, kn) > 0):
+                order.set(j, pi)
+                j -= 1usize
+            else:
+                break
+        order.set(j, ki)
+        i += 1usize
+
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("entries")
+    jw.begin_array()
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        str nm = store.name_at(idx)
+        Slice[u8] ed = store.data_at(idx)
+        str dig = sha256_hex_bytes(ed)
+        jw.begin_object()
+        jw.key("name")
+        jw.val_str(nm)
+        jw.key("sha256")
+        jw.val_str(dig)
+        jw.key("size")
+        jw.val_i64(ed.length as i64)
+        jw.end_object()
+        i += 1usize
+    jw.end_array()
+    jw.key("schema")
+    jw.val_i64(AURBUG_SCHEMA)
+    jw.end_object()
+    str head_str = jw.finish()
+    Slice[u8] head = head_str.as_slice()
+    if(head.length > MAX_HEADER_BYTES):
+        return Result::[Vec[u8], str].Err("header too large")
+
+    Vec[u8] body = Vec::[u8].new()
+    body.push(65u8)
+    body.push(85u8)
+    body.push(82u8)
+    body.push(66u8)
+    body.push(85u8)
+    body.push(71u8)
+    body.push(49u8)
+    body.push(10u8)
+    push_u32_be(body, head.length as u32)
+    i = 0usize
+    while(i < head.length):
+        body.push(head[i])
+        i += 1usize
+    i = 0usize
+    while(i < order.len):
+        usize idx = 0usize
+        match(order.get(i)):
+            case Option.Some(v):
+                idx = v
+            case Option.None:
+                break
+        Slice[u8] ed = store.data_at(idx)
+        usize bi = 0usize
+        while(bi < ed.length):
+            body.push(ed[bi])
+            bi += 1usize
+        i += 1usize
+    if(body.len + 32usize > MAX_BUNDLE_BYTES):
+        return Result::[Vec[u8], str].Err("bundle exceeds size limit")
+    match(sha256(body.as_slice())):
+        case Result.Err(_):
+            return Result::[Vec[u8], str].Err("SHA-256 failed")
+        case Result.Ok(digest):
+            usize di = 0usize
+            while(di < 32usize):
+                body.push(digest[di])
+                di += 1usize
+    return Result::[Vec[u8], str].Ok(move body)
+
+pub fn Result[BugEntryStore, str] decode_aurbug(Slice[u8] data):
+    if(data.length > MAX_BUNDLE_BYTES or data.length < 44usize):
+        return Result::[BugEntryStore, str].Err("bundle size out of range")
+    if(not starts_with_magic(data)):
+        return Result::[BugEntryStore, str].Err("not an AURBUG1 bundle")
+    usize body_len = data.length - 32usize
+    unsafe:
+        Slice[u8] body = slice_from_raw_parts::[u8](data.as_ptr(), body_len)
+        Slice[u8] trailer = slice_from_raw_parts::[u8](data.as_ptr().add(body_len), 32usize)
+        match(sha256(body)):
+            case Result.Err(_):
+                return Result::[BugEntryStore, str].Err("SHA-256 check failed")
+            case Result.Ok(want):
+                if(not constant_time_eq(want.as_slice(), trailer)):
+                    return Result::[BugEntryStore, str].Err("checksum mismatch: bundle is corrupted or was modified")
+    u32 hlen_u = read_u32_be(data, 8usize)
+    usize hlen = hlen_u as usize
+    if(hlen == 0usize or hlen > MAX_HEADER_BYTES or 12usize + hlen > body_len):
+        return Result::[BugEntryStore, str].Err("header length out of range")
+    str head_str = ""
+    unsafe:
+        Slice[u8] hslice = slice_from_raw_parts::[u8](data.as_ptr().add(12usize), hlen)
+        match(from_utf8(hslice)):
+            case Result.Ok(s):
+                head_str = move s
+            case Result.Err(_):
+                return Result::[BugEntryStore, str].Err("header is not valid UTF-8")
+    JsonDoc hdoc = JsonDoc.empty()
+    match(parse_with_options(head_str, JsonOptions.strict())):
+        case Result.Ok(d):
+            hdoc = move d
+        case Result.Err(e):
+            return Result::[BugEntryStore, str].Err("header is not valid strict JSON: {json_error_format(e)}")
+    StrList root_keys = json_object_keys(hdoc, hdoc.root)
+    if(root_keys.len() != 2usize or not root_keys.contains("schema") or not root_keys.contains("entries")):
+        return Result::[BugEntryStore, str].Err("unsupported header")
+    i64 schema_v = json_get_i64_or(hdoc, hdoc.root, "schema", -1i64)
+    if(schema_v != AURBUG_SCHEMA):
+        return Result::[BugEntryStore, str].Err("unsupported header schema")
+    usize entries_idx = 0usize
+    match(hdoc.object_get(hdoc.root, "entries")):
+        case Option.Some(v):
+            entries_idx = v
+        case Option.None:
+            return Result::[BugEntryStore, str].Err("missing entries")
+    usize count = hdoc.array_len(entries_idx)
+    if(count == 0usize or count > MAX_ENTRIES):
+        return Result::[BugEntryStore, str].Err("entry count out of range")
+
+    BugEntryStore out = BugEntryStore.new()
+    StrList seen = StrList.new()
+    usize pos = 12usize + hlen
+    usize ei = 0usize
+    while(ei < count):
+        usize spec_idx = 0usize
+        match(hdoc.array_get(entries_idx, ei)):
+            case Option.Some(v):
+                spec_idx = v
+            case Option.None:
+                return Result::[BugEntryStore, str].Err("malformed entry record")
+        StrList skeys = json_object_keys(hdoc, spec_idx)
+        if(skeys.len() != 3usize or not skeys.contains("name") or not skeys.contains("size") or not skeys.contains("sha256")):
+            return Result::[BugEntryStore, str].Err("malformed entry record")
+        str name = json_get_str_or(hdoc, spec_idx, "name", "")
+        i64 sz_i = json_get_i64_or(hdoc, spec_idx, "size", -1i64)
+        str digest = json_get_str_or(hdoc, spec_idx, "sha256", "")
+        if(name.len() == 0usize or seen.contains(name)):
+            return Result::[BugEntryStore, str].Err("duplicate entry name or non-text name")
+        if(not is_allowed_entry_name(name)):
+            return Result::[BugEntryStore, str].Err("entry name not allowed: {name}")
+        if(sz_i < 0i64 or (sz_i as usize) > MAX_ENTRY_BYTES):
+            return Result::[BugEntryStore, str].Err("entry size out of range: {name}")
+        if(not is_valid_hex_lower(digest, 64usize)):
+            return Result::[BugEntryStore, str].Err("malformed checksum for {name}")
+        usize sz = sz_i as usize
+        if(pos + sz > body_len):
+            return Result::[BugEntryStore, str].Err("entry {name} is truncated")
+        unsafe:
+            Slice[u8] chunk = slice_from_raw_parts::[u8](data.as_ptr().add(pos), sz)
+            if(sha256_hex_bytes(chunk) != digest):
+                return Result::[BugEntryStore, str].Err("checksum mismatch for entry {name}")
+            out.add_bytes(name, chunk)
+        seen.push(name)
+        pos += sz
+        ei += 1usize
+    if(pos != body_len):
+        return Result::[BugEntryStore, str].Err("unexpected trailing bytes")
+    return Result::[BugEntryStore, str].Ok(move out)
+
+pub fn str render_bugreport_html(str description, str events_json, StrList shots, str redactions_json):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>")
+    sb.push_str("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">")
+    sb.push_str("<title>Problem report</title><style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:960px}}")
+    sb.push_str("table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccc;padding:.3rem;text-align:left;vertical-align:top}}")
+    sb.push_str("pre{{white-space:pre-wrap}}.muted{{color:#666}}</style></head><body>")
+    sb.push_str("<h1>Problem report</h1><p class='muted'>Generated offline. Nothing was uploaded.</p>")
+    sb.push_str("<h2>Description</h2>")
+    if(description.len() > 0usize):
+        sb.push_str("<pre>{escape_html(description)}</pre>")
+    else:
+        sb.push_str("<p class='muted'>No description was given.</p>")
+    sb.push_str("<h2>Events</h2><pre>{escape_html(events_json)}</pre>")
+    sb.push_str("<h2>Screenshots</h2>")
+    if(shots.len() == 0usize):
+        sb.push_str("<p class='muted'>No screenshots.</p>")
+    else:
+        sb.push_str("<ul>")
+        usize i = 0usize
+        while(i < shots.len()):
+            sb.push_str("<li>{escape_html(shots.get(i))}</li>")
+            i += 1usize
+        sb.push_str("</ul>")
+    sb.push_str("<h2>Redactions and limits</h2><pre>{escape_html(redactions_json)}</pre></body></html>\n")
+    return sb.to_str()

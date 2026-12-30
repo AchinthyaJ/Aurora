@@ -463,6 +463,7 @@ static void replay_update_label(FusionRuntime *rt) {
 
 static gboolean replay_tick(gpointer user_data) {
     FusionRuntime *rt = (FusionRuntime *)user_data;
+    aurora_replay_sample(&rt->replay);
     replay_update_label(rt);
     if (!rt->replay.recording) {
         rt->replay_tick_id = 0;
@@ -472,10 +473,12 @@ static gboolean replay_tick(gpointer user_data) {
 }
 
 static void replay_start(FusionRuntime *rt) {
+    if (rt->replay_pending || rt->replay_export_wanted) return;
     if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) {
         fprintf(stderr, "[aurora:replay] could not start a recording session (directory or permissions)\n");
         return;
     }
+    aurora_replay_sample(&rt->replay);
     aurora_replay_event(&rt->replay, "recording", "STARTED", "user started recording");
     replay_update_label(rt);
     if (rt->replay_tick_id == 0) {
@@ -502,12 +505,6 @@ typedef struct {
     char path[700];
     int32_t rc;
 } ExportJob;
-
-typedef struct {
-    const AuroraReplayConfig *cfg;
-    char path[700];
-    int32_t rc;
-} SendJob;
 
 /* Non-blocking message to the user (the window keeps running). */
 static void replay_message(FusionRuntime *rt, GtkMessageType type, const char *text) {
@@ -543,35 +540,6 @@ static void replay_start_export(FusionRuntime *rt) {
     g_object_unref(task);
 }
 
-static void send_thread(GTask *task, gpointer src, gpointer data, GCancellable *cancellable) {
-    (void)src;
-    (void)cancellable;
-    SendJob *job = data;
-    job->rc = aurora_replay_send_run(job->cfg, job->path);
-    g_task_return_boolean(task, TRUE);
-}
-
-static void send_done(GObject *src, GAsyncResult *res, gpointer user_data) {
-    (void)src;
-    (void)user_data;
-    SendJob *job = g_task_get_task_data(G_TASK(res));
-    FusionRuntime *rt = g_object_get_data(G_OBJECT(res), "aurora-rt");
-    if (job->rc == AURORA_REPLAY_OK) {
-        fprintf(stderr, "[aurora:replay] report sent to the developer\n");
-        if (rt) replay_message(rt, GTK_MESSAGE_INFO, "The report was sent to the app's developer.");
-    } else {
-        fprintf(stderr, "[aurora:replay] report not sent; kept at %s\n", job->path);
-        if (rt) {
-            char text[900];
-            snprintf(text, sizeof(text), "The report could not be sent. It is saved at:\n%s\n\n"
-                     "You can send that file to the developer yourself.", job->path);
-            replay_message(rt, GTK_MESSAGE_WARNING, text);
-        }
-    }
-}
-
-/* Export finished (window thread). Shows where the report is saved. If the developer turned on auto_send, sends
- * it on a worker thread; otherwise the user shares the file. Nothing is uploaded by default. */
 static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
     (void)src;
     FusionRuntime *rt = (FusionRuntime *)user_data;
@@ -583,17 +551,6 @@ static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
         return;
     }
     fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", job->path);
-    if (rt->replay_cfg && rt->replay_cfg->auto_send) {
-        SendJob *send = g_new0(SendJob, 1);
-        send->cfg = rt->replay_cfg;
-        snprintf(send->path, sizeof(send->path), "%s", job->path);
-        GTask *task = g_task_new(rt->window, NULL, send_done, NULL);
-        g_object_set_data(G_OBJECT(task), "aurora-rt", rt);
-        g_task_set_task_data(task, send, g_free);
-        g_task_run_in_thread(task, send_thread);
-        g_object_unref(task);
-        return;
-    }
     char text[900];
     snprintf(text, sizeof(text), "Report saved:\n%s\n\nSend this file to the app's developer yourself. "
              "Nothing has been uploaded.", job->path);
@@ -603,8 +560,8 @@ static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
 /* Optional note from the user, shown when they stop recording. Nothing is uploaded; the note is saved with the
  * report on this computer. Skipping is always possible. */
 static int replay_ask_note(FusionRuntime *rt) {
-    GtkWidget *dlg = gtk_dialog_new_with_buttons("Add a note to this report?", rt->window, GTK_DIALOG_MODAL,
-                                                 "Skip", GTK_RESPONSE_CANCEL, "Save note", GTK_RESPONSE_OK, NULL);
+    GtkWidget *dlg = gtk_dialog_new_with_buttons("Review recording", rt->window, GTK_DIALOG_MODAL,
+                                                 "Cancel export", GTK_RESPONSE_CANCEL, "Save report", GTK_RESPONSE_OK, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
@@ -619,12 +576,34 @@ static int replay_ask_note(FusionRuntime *rt) {
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
     gtk_container_add(GTK_CONTAINER(scroll), view);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 6);
+    char summary[200];
+    snprintf(summary, sizeof(summary), "%u events, %u dropped, %u masked screenshots. Includes system and resource diagnostics.",
+             rt->replay.events, rt->replay.dropped_events, rt->replay.shots);
+    gtk_box_pack_start(GTK_BOX(box), gtk_label_new(summary), FALSE, FALSE, 6);
+    if (rt->replay.shots) {
+        GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget *viewport = gtk_scrolled_window_new(NULL, NULL);
+        gtk_widget_set_size_request(viewport, 460, 128);
+        gtk_container_add(GTK_CONTAINER(viewport), strip);
+        gtk_box_pack_start(GTK_BOX(box), viewport, FALSE, FALSE, 6);
+        for (uint32_t i = 1; i <= rt->replay.shots; i++) {
+            char path[700];
+            snprintf(path, sizeof(path), "%s/shot-%03u.png", rt->replay.dir, i);
+            GdkPixbuf *preview = gdk_pixbuf_new_from_file_at_scale(path, 180, 100, TRUE, NULL);
+            if (preview) {
+                gtk_box_pack_start(GTK_BOX(strip), gtk_image_new_from_pixbuf(preview), FALSE, FALSE, 0);
+                g_object_unref(preview);
+            }
+        }
+    }
     GtkWidget *shots = gtk_check_button_new_with_label("Include screenshots in the report (off by default)");
     gtk_box_pack_start(GTK_BOX(box), shots, FALSE, FALSE, 6);
     gtk_widget_show_all(dlg);
+    if (rt->replay_cfg->disable_note) gtk_widget_hide(scroll);
+    if (rt->replay_cfg->disable_shots) gtk_widget_hide(shots);
     gint response = gtk_dialog_run(GTK_DIALOG(dlg));
     int include = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(shots)) ? 1 : 0;
-    if (response == GTK_RESPONSE_OK) {
+    if (response == GTK_RESPONSE_OK && !rt->replay_cfg->disable_note) {
         GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
         GtkTextIter start, end;
         gtk_text_buffer_get_bounds(buf, &start, &end);
@@ -635,7 +614,7 @@ static int replay_ask_note(FusionRuntime *rt) {
         }
     }
     gtk_widget_destroy(dlg);
-    return include;
+    return response == GTK_RESPONSE_OK ? include : -1;
 }
 
 /* Toggle used by the keyboard shortcut and by the developer's button (capability replay.toggle). */
@@ -645,10 +624,18 @@ static void replay_toggle(FusionRuntime *rt) {
     else replay_start(rt);
 }
 
-/* Stops recording. sync = 1 is used only while the window is closing: it waits for pending captures to
- * finish, then exports on the calling thread. Otherwise the export runs on a worker thread. */
+/* Keep the session locked while the nested GTK review loop is active. */
+static void replay_review(FusionRuntime *rt) {
+    if (!rt->replay_export_wanted || rt->replay_pending) return;
+    rt->replay_include_shots = replay_ask_note(rt);
+    if (rt->replay_include_shots < 0) rt->replay_export_wanted = 0;
+    else replay_start_export(rt);
+}
+
+/* Closing the window never implies consent. */
 static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
     if (!rt->replay.recording) return;
+    aurora_replay_sample(&rt->replay);
     aurora_replay_event(&rt->replay, "recording", "COMPLETED", reason);
     aurora_replay_session_stop(&rt->replay);
     replay_update_label(rt);
@@ -656,23 +643,9 @@ static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
         g_source_remove(rt->replay_tick_id);
         rt->replay_tick_id = 0;
     }
-    rt->replay_include_shots = sync ? 0 : replay_ask_note(rt);
+    if (sync) return;  /* No export without a review. */
     rt->replay_export_wanted = 1;
-    if (sync) {
-        if (rt->replay_pending > 0) {
-            fprintf(stderr, "[aurora:replay] window closed with %d capture(s) still processing; they are not kept\n",
-                    rt->replay_pending);
-        }
-        char path[700];
-        if (aurora_replay_export(rt->replay_cfg, &rt->replay, rt->replay_include_shots, path, sizeof(path)) == AURORA_REPLAY_OK) {
-            fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", path);
-        } else {
-            fprintf(stderr, "[aurora:replay] recording stopped; export refused, session kept at %s\n", rt->replay.dir);
-        }
-        rt->replay_export_wanted = 0;
-    } else if (rt->replay_pending == 0) {
-        replay_start_export(rt);
-    }
+    replay_review(rt);
 }
 
 static cairo_status_t replay_png_writer(void *closure, const unsigned char *data, unsigned int length) {
@@ -709,13 +682,11 @@ static void shot_done(GObject *src, GAsyncResult *res, gpointer user_data) {
     g_byte_array_free(job->png, TRUE);
     g_free(job);
     replay_update_label(rt);
-    if (rt->replay_export_wanted && rt->replay_pending == 0) {
-        replay_start_export(rt);
-    }
+    replay_review(rt);
 }
 
 /* Snapshot ready (window thread). The PNG goes to a worker thread for sanitising, so the window never waits on
- * the Python helper. The result is written back on the window thread. */
+ * the capture helper. The result is written back on the window thread. */
 static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpointer user_data) {
     FusionRuntime *rt = (FusionRuntime *)user_data;
     GError *err = NULL;
@@ -723,7 +694,9 @@ static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpoi
     if (!surface) {
         aurora_replay_event(&rt->replay, "screenshot", "FAILED", "webview snapshot unavailable");
         if (err) g_error_free(err);
+        rt->replay_pending--;
         replay_update_label(rt);
+        replay_review(rt);
         return;
     }
     GByteArray *png = g_byte_array_new();
@@ -733,13 +706,14 @@ static void on_replay_snapshot_ready(GObject *source, GAsyncResult *result, gpoi
         aurora_replay_event(&rt->replay, "screenshot", "FAILED", "image too large or not encodable");
         rt->replay.refused_shots++;
         g_byte_array_free(png, TRUE);
+        rt->replay_pending--;
         replay_update_label(rt);
+        replay_review(rt);
         return;
     }
     ShotJob *job = g_new0(ShotJob, 1);
     job->rt = rt;
     job->png = png;
-    rt->replay_pending++;
     GTask *task = g_task_new(rt->window, NULL, shot_done, rt);
     g_task_set_task_data(task, job, NULL);
     g_task_run_in_thread(task, shot_thread);
@@ -760,6 +734,11 @@ static gboolean on_replay_key_press(GtkWidget *widget, GdkEventKey *event, gpoin
         return TRUE;
     }
     if (action == AURORA_REPLAY_ACTION_SHOT && rt->replay.recording) {
+        if (rt->replay_pending || rt->replay.shots >= AURORA_REPLAY_MAX_SHOTS) {
+            rt->replay.refused_shots++;
+            return TRUE;
+        }
+        rt->replay_pending++;
         webkit_web_view_get_snapshot(rt->webview, WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_NONE,
                                      NULL, on_replay_snapshot_ready, rt);
         return TRUE;
@@ -1280,7 +1259,7 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
 
     gtk_main();
 
-    if (timer_id > 0) {
+    if (timer_id > 0 && g_main_context_find_source_by_id(NULL, timer_id)) {
         g_source_remove(timer_id);
     }
     if (rt.replay_tick_id != 0) {

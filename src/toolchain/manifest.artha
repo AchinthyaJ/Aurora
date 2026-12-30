@@ -1,0 +1,502 @@
+// Aurora manifest loader & strict validator (aurora.toml).
+// Replaces src/cli/manifest.py with Artha stdlib artha.toml.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.toml
+import util
+
+pub struct PermissionsConfig:
+    pub StrList filesystem_read
+    pub StrList filesystem_write
+    pub StrList network
+    pub bool process
+    pub StrList environment
+
+pub struct LimitsConfig:
+    pub i64 request_size_bytes
+    pub i64 request_timeout_ms
+    pub i64 connections
+    pub i64 memory_mb
+    pub i64 max_open_files
+
+pub struct AotConfig:
+    pub bool enabled
+    pub bool minify_assets
+    pub bool embed_assets
+    pub i64 embed_warn_bytes
+    pub StrList static_pages
+    pub str cache_dir
+
+pub struct FusionConfig:
+    pub str title
+    pub i64 width
+    pub i64 height
+    pub i64 min_width
+    pub i64 min_height
+    pub bool resizable
+    pub bool borderless
+    pub bool rounded_corners
+    pub bool start_fullscreen
+    pub StrList allowed_origins
+    pub StrList capabilities
+    pub str icon
+    pub str desktop_id
+
+pub struct ReplayConfig:
+    pub bool present
+    pub bool enabled
+    pub str debug_shortcut
+    pub str screenshot_shortcut
+    pub bool allow_user_remapping
+    pub bool capture_screenshots
+    pub bool allow_bug_description
+    pub bool auto_send
+    pub str report_url
+    pub str regions_json
+
+pub struct AuroraManifest:
+    pub i64 schema
+    pub str name
+    pub str model
+    pub str public_dir
+    pub str templates_dir
+    pub str contracts_dir
+    pub str entry
+    pub bool has_source
+    pub bool has_live
+    pub bool has_fusion
+    pub str source_path
+    pub str raw_toml
+    pub PermissionsConfig permissions
+    pub LimitsConfig limits
+    pub AotConfig aot
+    pub FusionConfig fusion
+    pub ReplayConfig replay
+    pub StrList sensitive_fields
+
+pub fn AuroraManifest default_manifest(str proj_name):
+    StrList fs_ro = StrList.new()
+    fs_ro.push("./public")
+    StrList origins = StrList.new()
+    origins.push("aurora://app")
+    return AuroraManifest(
+        schema: 1i64,
+        name: proj_name,
+        model: "fullstack",
+        public_dir: "public",
+        templates_dir: "templates",
+        contracts_dir: "contracts",
+        entry: "src/main.artha",
+        has_source: false,
+        has_live: false,
+        has_fusion: false,
+        source_path: "",
+        raw_toml: "",
+        permissions: PermissionsConfig(
+            filesystem_read: move fs_ro,
+            filesystem_write: StrList.new(),
+            network: StrList.new(),
+            process: false,
+            environment: StrList.new()
+        ),
+        limits: LimitsConfig(
+            request_size_bytes: 1048576i64,
+            request_timeout_ms: 15000i64,
+            connections: 1024i64,
+            memory_mb: 256i64,
+            max_open_files: 4096i64
+        ),
+        aot: AotConfig(
+            enabled: true,
+            minify_assets: true,
+            embed_assets: false,
+            embed_warn_bytes: 2097152i64,
+            static_pages: StrList.new(),
+            cache_dir: ".aurora-cache"
+        ),
+        fusion: FusionConfig(
+            title: "Aurora App",
+            width: 1024i64,
+            height: 720i64,
+            min_width: 0i64,
+            min_height: 0i64,
+            resizable: true,
+            borderless: false,
+            rounded_corners: false,
+            start_fullscreen: false,
+            allowed_origins: move origins,
+            capabilities: StrList.new(),
+            icon: "",
+            desktop_id: ""
+        ),
+        replay: ReplayConfig(
+            present: false,
+            enabled: false,
+            debug_shortcut: "Super+Shift+F6",
+            screenshot_shortcut: "F10",
+            allow_user_remapping: true,
+            capture_screenshots: true,
+            allow_bug_description: true,
+            auto_send: false,
+            report_url: "",
+            regions_json: "[]"
+        ),
+        sensitive_fields: StrList.new()
+    )
+
+fn Result[i64, str] parse_size_node(TomlDoc doc, usize idx, i64 fallback):
+    match(doc.as_i64(idx)):
+        case Option.Some(v):
+            if(v <= 0i64):
+                return Result::[i64, str].Err("size must be positive")
+            return Result::[i64, str].Ok(v)
+        case Option.None:
+            int _n = 0
+    match(doc.as_str(idx)):
+        case Option.Some(s):
+            return parse_size_bytes(s)
+        case Option.None:
+            return Result::[i64, str].Err("invalid size value in aurora.toml")
+    return Result::[i64, str].Ok(fallback)
+
+fn Result[i64, str] parse_dur_node(TomlDoc doc, usize idx, i64 fallback):
+    match(doc.as_i64(idx)):
+        case Option.Some(v):
+            if(v <= 0i64):
+                return Result::[i64, str].Err("duration must be positive")
+            return Result::[i64, str].Ok(v)
+        case Option.None:
+            int _n = 0
+    match(doc.as_str(idx)):
+        case Option.Some(s):
+            return parse_duration_ms(s)
+        case Option.None:
+            return Result::[i64, str].Err("invalid duration value in aurora.toml")
+    return Result::[i64, str].Ok(fallback)
+
+pub fn Result[AuroraManifest, str] load_manifest(str project_dir):
+    if(not exists(project_dir)):
+        return Result::[AuroraManifest, str].Err("project not found: {project_dir}")
+    str mpath = join(project_dir, "aurora.toml")
+    str pname = file_name(project_dir)
+    if(pname.len() == 0usize):
+        pname = "aurora-app"
+    if(not exists(mpath)):
+        return Result::[AuroraManifest, str].Ok(default_manifest(pname))
+    str content = ""
+    match(read(mpath)):
+        case Result.Ok(c):
+            content = move c
+        case Result.Err(e):
+            return Result::[AuroraManifest, str].Err("{mpath}: failed to read: {io_error_message(e)}")
+    TomlDoc doc = TomlDoc.empty()
+    match(parse(content)):
+        case Result.Ok(d):
+            doc = move d
+        case Result.Err(e):
+            return Result::[AuroraManifest, str].Err("{mpath}: invalid TOML: {toml_error_format(e)}")
+    try policy_types(doc)
+    usize root = doc.root
+    i64 schema = toml_get_i64_or(doc, root, "schema", 1i64)
+    if(schema != 1i64):
+        return Result::[AuroraManifest, str].Err("{mpath}: unsupported schema version {schema} (expected 1)")
+
+    AuroraManifest m = default_manifest(pname)
+    m.schema = schema
+    m.name = toml_get_str_or(doc, root, "name", pname)
+    if(not is_safe_relative(m.name) or m.name == "." or contains(m.name, "/")):
+        return Result::[AuroraManifest, str].Err("invalid project name")
+    m.model = toml_get_str_or(doc, root, "model", "fullstack")
+    m.has_source = true
+    m.source_path = clone_str(mpath)
+    m.raw_toml = move content
+
+    // [server]
+    i64 srv_max_body = 1048576i64
+    i64 srv_timeout = 15000i64
+    i64 srv_conns = 1024i64
+    match(doc.table_get(root, "server")):
+        case Option.Some(sidx):
+            m.public_dir = toml_get_str_or(doc, sidx, "public_dir", "public")
+            m.templates_dir = toml_get_str_or(doc, sidx, "templates_dir", "templates")
+            m.entry = toml_get_str_or(doc, sidx, "entry", "src/main.artha")
+            srv_max_body = toml_get_i64_or(doc, sidx, "max_body_bytes", 1048576i64)
+            srv_timeout = toml_get_i64_or(doc, sidx, "body_timeout_ms", 15000i64)
+            srv_conns = toml_get_i64_or(doc, sidx, "max_connections", 1024i64)
+        case Option.None:
+            int _ns = 0
+
+    // [contracts]
+    match(doc.table_get(root, "contracts")):
+        case Option.Some(cidx):
+            m.contracts_dir = toml_get_str_or(doc, cidx, "dir", "contracts")
+        case Option.None:
+            int _nc = 0
+
+    // [permissions]
+    match(doc.table_get(root, "permissions")):
+        case Option.Some(pidx):
+            match(doc.table_get(pidx, "filesystem_read")):
+                case Option.Some(_):
+                    m.permissions.filesystem_read = toml_get_str_list(doc, pidx, "filesystem_read")
+                case Option.None:
+                    int _nr = 0
+            m.permissions.filesystem_write = toml_get_str_list(doc, pidx, "filesystem_write")
+            m.permissions.network = toml_get_str_list(doc, pidx, "network")
+            m.permissions.process = toml_get_bool_or(doc, pidx, "process", false)
+            m.permissions.environment = toml_get_str_list(doc, pidx, "environment")
+        case Option.None:
+            int _np = 0
+
+    // [limits]
+    i64 req_size = srv_max_body
+    i64 req_timeout = srv_timeout
+    i64 conns = srv_conns
+    i64 mem_mb = 256i64
+    i64 max_files = 4096i64
+    match(doc.table_get(root, "limits")):
+        case Option.Some(lidx):
+            match(doc.table_get(lidx, "request_size")):
+                case Option.Some(vidx):
+                    match(parse_size_node(doc, vidx, srv_max_body)):
+                        case Result.Ok(v):
+                            req_size = v
+                        case Result.Err(e):
+                            return Result::[AuroraManifest, str].Err("{mpath}: {e}")
+                case Option.None:
+                    int _nl1 = 0
+            match(doc.table_get(lidx, "request_timeout")):
+                case Option.Some(vidx):
+                    match(parse_dur_node(doc, vidx, srv_timeout)):
+                        case Result.Ok(v):
+                            req_timeout = v
+                        case Result.Err(e):
+                            return Result::[AuroraManifest, str].Err("{mpath}: {e}")
+                case Option.None:
+                    int _nl2 = 0
+            conns = toml_get_i64_or(doc, lidx, "connections", srv_conns)
+            mem_mb = toml_get_i64_or(doc, lidx, "memory_mb", 256i64)
+            max_files = toml_get_i64_or(doc, lidx, "max_open_files", 4096i64)
+        case Option.None:
+            int _nl = 0
+
+    if(conns < 1i64 or conns > 65536i64):
+        return Result::[AuroraManifest, str].Err("{mpath}: limits.connections={conns} out of bounds (1..65536)")
+    if(mem_mb < 16i64 or mem_mb > 65536i64):
+        return Result::[AuroraManifest, str].Err("{mpath}: limits.memory_mb={mem_mb} out of bounds (16..65536)")
+    if(max_files < conns or max_files > 1048576i64):
+        return Result::[AuroraManifest, str].Err("{mpath}: limits.max_open_files={max_files} must be >= limits.connections ({conns})")
+    m.limits = LimitsConfig(
+        request_size_bytes: req_size,
+        request_timeout_ms: req_timeout,
+        connections: conns,
+        memory_mb: mem_mb,
+        max_open_files: max_files
+    )
+
+    // [aot]
+    match(doc.table_get(root, "aot")):
+        case Option.Some(aidx):
+            m.aot.enabled = toml_get_bool_or(doc, aidx, "enabled", true)
+            m.aot.minify_assets = toml_get_bool_or(doc, aidx, "minify_assets", true)
+            m.aot.embed_assets = toml_get_bool_or(doc, aidx, "embed_assets", false)
+            m.aot.static_pages = toml_get_str_list(doc, aidx, "static_pages")
+            m.aot.cache_dir = toml_get_str_or(doc, aidx, "cache_dir", ".aurora-cache")
+            match(doc.table_get(aidx, "embed_warn_bytes")):
+                case Option.Some(vidx):
+                    match(parse_size_node(doc, vidx, 2097152i64)):
+                        case Result.Ok(v):
+                            m.aot.embed_warn_bytes = v
+                        case Result.Err(e):
+                            return Result::[AuroraManifest, str].Err("{mpath}: {e}")
+                case Option.None:
+                    int _na1 = 0
+        case Option.None:
+            int _na = 0
+
+    if(not is_safe_relative(m.entry) or not is_safe_relative(m.public_dir) or not is_safe_relative(m.templates_dir) or not is_safe_relative(m.contracts_dir) or not is_safe_relative(m.aot.cache_dir)):
+        return Result::[AuroraManifest, str].Err("project paths must be relative without traversal")
+    if(req_size <= 0i64 or req_timeout <= 0i64):
+        return Result::[AuroraManifest, str].Err("request size and timeout must be positive")
+
+    // [live]
+    match(doc.table_get(root, "live")):
+        case Option.Some(_):
+            m.has_live = true
+        case Option.None:
+            int _nlv = 0
+
+    // [fusion]
+    match(doc.table_get(root, "fusion")):
+        case Option.Some(fidx):
+            m.has_fusion = true
+            m.fusion.title = toml_get_str_or(doc, fidx, "title", m.name)
+            m.fusion.width = toml_get_i64_or(doc, fidx, "width", 1024i64)
+            m.fusion.height = toml_get_i64_or(doc, fidx, "height", 720i64)
+            m.fusion.min_width = toml_get_i64_or(doc, fidx, "min_width", 0i64)
+            m.fusion.min_height = toml_get_i64_or(doc, fidx, "min_height", 0i64)
+            m.fusion.resizable = toml_get_bool_or(doc, fidx, "resizable", true)
+            m.fusion.borderless = toml_get_bool_or(doc, fidx, "borderless", false)
+            m.fusion.rounded_corners = toml_get_bool_or(doc, fidx, "rounded_corners", false)
+            m.fusion.start_fullscreen = toml_get_bool_or(doc, fidx, "start_fullscreen", false)
+            match(doc.table_get(fidx, "allowed_origins")):
+                case Option.Some(_):
+                    m.fusion.allowed_origins = toml_get_str_list(doc, fidx, "allowed_origins")
+                case Option.None:
+                    int _nf1 = 0
+            m.fusion.capabilities = toml_get_str_list(doc, fidx, "capabilities")
+            m.fusion.icon = toml_get_str_or(doc, fidx, "icon", "")
+            m.fusion.desktop_id = toml_get_str_or(doc, fidx, "desktop_id", "")
+        case Option.None:
+            m.fusion.title = clone_str(m.name)
+
+    // [shield] sensitive_fields
+    match(doc.table_get(root, "shield")):
+        case Option.Some(shidx):
+            m.sensitive_fields = toml_get_str_list(doc, shidx, "sensitive_fields")
+        case Option.None:
+            int _nsh = 0
+
+    // [replay]
+    match(doc.table_get(root, "replay")):
+        case Option.Some(ridx):
+            m.replay.present = true
+            m.replay.enabled = toml_get_bool_or(doc, ridx, "enabled", false)
+            m.replay.debug_shortcut = toml_get_str_or(doc, ridx, "debug_shortcut", "Super+Shift+F6")
+            m.replay.screenshot_shortcut = toml_get_str_or(doc, ridx, "screenshot_shortcut", "F10")
+            m.replay.allow_user_remapping = toml_get_bool_or(doc, ridx, "allow_user_remapping", true)
+            m.replay.capture_screenshots = toml_get_bool_or(doc, ridx, "capture_screenshots", true)
+            m.replay.allow_bug_description = toml_get_bool_or(doc, ridx, "allow_bug_description", true)
+            m.replay.auto_send = toml_get_bool_or(doc, ridx, "auto_send", false)
+            m.replay.report_url = toml_get_str_or(doc, ridx, "report_url", "")
+            if(m.replay.auto_send):
+                return Result::[AuroraManifest, str].Err("automatic uploads are disabled. Share a reviewed report manually.")
+            m.replay.debug_shortcut = try shortcut(m.replay.debug_shortcut, false)
+            m.replay.screenshot_shortcut = try shortcut(m.replay.screenshot_shortcut, true)
+            if(m.replay.debug_shortcut == m.replay.screenshot_shortcut):
+                return Result::[AuroraManifest, str].Err("Replay shortcuts must differ")
+            match(doc.table_get(ridx, "sensitive_regions")):
+                case Option.Some(ri):
+                    m.replay.regions_json = try regions(doc, ri)
+                case Option.None:
+                    int _empty = 0
+            match(doc.table_get(ridx, "auto_upload")):
+                case Option.Some(uaidx):
+                    match(doc.as_bool(uaidx)):
+                        case Option.Some(ua):
+                            if(ua):
+                                return Result::[AuroraManifest, str].Err("[replay] auto_upload = true is refused: Aurora Replay never uploads automatically")
+                        case Option.None:
+                            return Result::[AuroraManifest, str].Err("[replay] auto_upload must be true or false")
+                case Option.None:
+                    int _nua = 0
+        case Option.None:
+            int _nrp = 0
+
+    return Result::[AuroraManifest, str].Ok(move m)
+
+fn bool toml_array(TomlDoc doc, usize idx):
+    match(doc.nodes.get(idx)):
+        case Option.Some(n):
+            match(n.kind):
+                case TomlKind.Array:
+                    return true
+                default:
+                    return false
+        case Option.None:
+            return false
+    return false
+
+fn Result[str, str] regions(TomlDoc doc, usize idx):
+    if(not toml_array(doc, idx) or doc.array_len(idx) > 32usize):
+        return Result::[str, str].Err("sensitive_regions requires an array of <=32 rectangles")
+    StrList items = StrList.new()
+    usize i = 0usize
+    while(i < doc.array_len(idx)):
+        match(doc.array_get(idx, i)):
+            case Option.None:
+                return Result::[str, str].Err("missing rectangle")
+            case Option.Some(r):
+                i64 x = toml_get_i64_or(doc, r, "x", -1i64)
+                i64 y = toml_get_i64_or(doc, r, "y", -1i64)
+                i64 w = toml_get_i64_or(doc, r, "w", -1i64)
+                i64 h = toml_get_i64_or(doc, r, "h", -1i64)
+                if(toml_table_keys(doc, r).len() != 4usize or x < 0i64 or y < 0i64 or w < 1i64 or h < 1i64 or x > 16384i64 or y > 16384i64 or w > 16384i64 or h > 16384i64):
+                    return Result::[str, str].Err("invalid sensitive region (x,y,w,h)")
+                items.push("{{\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h}}}")
+        i += 1usize
+    return Result::[str, str].Ok("[" + items.join(",") + "]")
+
+fn Result[str, str] shortcut(str raw, bool shot):
+    StrList parts = split_non_empty(to_ascii_upper(raw), "+")
+    if(raw.len() > 64usize or parts.len() == 0usize or contains(raw, "++") or starts_with(raw, "+") or ends_with(raw, "+")):
+        return Result::[str, str].Err("invalid Replay shortcut")
+    StrList mods = StrList.new()
+    usize i = 0usize
+    while(i + 1usize < parts.len()):
+        str m = trim(parts.get(i))
+        if(mods.contains(m) or (m != "CTRL" and m != "ALT" and m != "SUPER" and m != "SHIFT")):
+            return Result::[str, str].Err("invalid or duplicate shortcut modifier")
+        mods.push(m)
+        i += 1usize
+    str key = trim(parts.get(i))
+    bool fn_key = split_ws_list("F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12").contains(key)
+    if((not fn_key and (key.len() != 1usize or not is_ascii_alnum(byte_at(key, 0usize)))) or (mods.len() == 0usize and not (shot and fn_key))):
+        return Result::[str, str].Err("invalid shortcut key or missing modifier")
+    mods.sort()
+    mods.push(key)
+    str canonical = mods.join("+")
+    if(split_ws_list("CTRL+C CTRL+V CTRL+X CTRL+Z CTRL+A ALT+F4").contains(canonical)):
+        return Result::[str, str].Err("reserved shortcut")
+    return Result::[str, str].Ok(move canonical)
+
+fn Result[(), str] policy_types(TomlDoc doc):
+    StrList tables = split_ws_list("permissions limits shield fusion replay server aot contracts")
+    usize i = 0usize
+    while(i < tables.len()):
+        str t = tables.get(i)
+        i += 1usize
+        usize tab = 0usize
+        match(doc.table_get(doc.root, t)):
+            case Option.None:
+                continue
+            case Option.Some(v):
+                tab = v
+        if(not toml_is_table(doc, tab)):
+            return Result::[(), str].Err("expected [{t}] table")
+        StrList keys = toml_table_keys(doc, tab)
+        usize k = 0usize
+        while(k < keys.len()):
+            str key = keys.get(k)
+            k += 1usize
+            usize idx = 0usize
+            match(doc.table_get(tab, key)):
+                case Option.None:
+                    return Result::[(), str].Err("missing {t}.{key}")
+                case Option.Some(v):
+                    idx = v
+            if(t == "replay" and not split_ws_list("enabled auto_upload auto_send report_url sensitive_regions allow_bug_description allow_user_remapping capture_screenshots debug_shortcut screenshot_shortcut").contains(key)):
+                return Result::[(), str].Err("unknown replay option {key}")
+            if(split_ws_list("process enabled auto_upload auto_send allow_bug_description allow_user_remapping capture_screenshots borderless resizable rounded_corners start_fullscreen minify_assets embed_assets").contains(key)):
+                match(doc.as_bool(idx)):
+                    case Option.None:
+                        return Result::[(), str].Err("{t}.{key} requires a boolean")
+                    case Option.Some(_):
+                        int _ok = 0
+            elif(split_ws_list("filesystem_read filesystem_write network environment capabilities allowed_origins sensitive_fields static_pages").contains(key)):
+                if(not toml_array(doc, idx) or doc.array_len(idx) != toml_get_str_list(doc, tab, key).len()):
+                    return Result::[(), str].Err("{t}.{key} requires a string array")
+            elif(split_ws_list("width height min_width min_height connections memory_mb max_open_files max_connections max_body_bytes body_timeout_ms").contains(key)):
+                match(doc.as_i64(idx)):
+                    case Option.None:
+                        return Result::[(), str].Err("{t}.{key} requires an integer")
+                    case Option.Some(_):
+                        int _ok = 0
+            elif(split_ws_list("public_dir templates_dir entry dir cache_dir title desktop_id icon report_url debug_shortcut screenshot_shortcut").contains(key)):
+                if(not toml_is_str(doc, idx)):
+                    return Result::[(), str].Err("{t}.{key} requires a string")
+    return Result::[(), str].Ok(())

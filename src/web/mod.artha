@@ -4,7 +4,7 @@
 import artha.core.option
 import artha.alloc.vec
 import aurora.security (ByteBuf, MAX_ALLOC_BYTES, mem_realloc, mem_free, raw_eq, raw_eq_ci, raw_has_crlf_or_nul, raw_is_valid_header_name, raw_is_valid_header_value, raw_is_safe_redirect_target, append_security_headers_html, append_security_headers_api)
-import aurora.assets (AssetStat, OPEN_FORBIDDEN, OPEN_INVALID_PATH, OPEN_NOT_FOUND, OPEN_NOT_FILE, mime_for_buf, cache_control_for_mime, build_etag, etag_matches_buf, open_static_asset, raw_percent_decode_strict)
+import aurora.assets (AssetStat, OPEN_FORBIDDEN, OPEN_INVALID_PATH, OPEN_NOT_FOUND, OPEN_NOT_FILE, mime_for_buf, cache_control_for_mime, build_etag, etag_matches_buf, open_static_asset, embedded_asset, raw_percent_decode_strict)
 import aurora.data (JsonWriter)
 
 // --- HTTP Method & Parser Status Constants ---
@@ -103,6 +103,8 @@ extern "C":
     fn i32 aurora_open_dir(*const u8 path)
     fn i32 aurora_errno_is_again(i64 rc)
     fn i32 aurora_errno_is_intr(i64 rc)
+    fn i32 aurora_has_embedded_assets()
+    fn i64 aurora_write_embedded(i32 fd, i32 index, u64 offset, u64 count)
     fn i64 aurora_sendfile(i32 out_fd, i32 in_fd, u64 offset, u64 count)
     fn i32 aurora_write_stderr(*const u8 buf, u64 len)
     fn i32 aurora_getenv_bytes(*const u8 name, *mut u8 out, u64 cap)
@@ -797,6 +799,7 @@ pub fn bool resp_redirect_str(inout WebResponse res, inout ByteBuf headers, inou
 struct ConnSlot:
     int fd
     int static_fd
+    int embedded_index
     u64 static_off
     u64 static_size
     int state
@@ -820,6 +823,7 @@ fn ConnSlot make_empty_slot():
     return ConnSlot(
         fd: -1,
         static_fd: -1,
+        embedded_index: -1,
         static_off: 0u64,
         static_size: 0u64,
         state: CONN_FREE,
@@ -1208,10 +1212,14 @@ impl WebServer:
                     self.close_slot(idx)
                     return
 
-            if(c.static_fd >= 0 and (not c.is_head)):
+            if((c.static_fd >= 0 or c.embedded_index >= 0) and (not c.is_head)):
                 while(c.static_off < c.static_size):
                     u64 rem_f = c.static_size - c.static_off
-                    i64 sf = aurora_sendfile(c.fd, c.static_fd, c.static_off, rem_f)
+                    i64 sf = 0i64
+                    if(c.embedded_index >= 0):
+                        sf = aurora_write_embedded(c.fd, c.embedded_index, c.static_off, rem_f)
+                    else:
+                        sf = aurora_sendfile(c.fd, c.static_fd, c.static_off, rem_f)
                     if(sf > 0i64):
                         c.static_off += sf as u64
                     elif(is_again(sf)):
@@ -1228,6 +1236,7 @@ impl WebServer:
                 aurora_close(c.static_fd)
                 c.static_fd = -1
 
+            c.embedded_index = -1
             c.reqs_served += 1
             bool can_ka = c.keep_alive and (not self.draining) and (c.reqs_served < self.cfg.max_requests_per_conn)
             if(not can_ka):
@@ -1329,7 +1338,10 @@ impl WebServer:
 
     fn bool try_serve_static(inout self, int idx, ConnSlot c_in, i64 now_ms):
         ConnSlot c = c_in
-        if(self.root_fd < 0):
+        bool embedded = false
+        unsafe:
+            embedded = aurora_has_embedded_assets() != 0
+        if(self.root_fd < 0 and not embedded):
             return false
         if(c.cur_method != METHOD_GET and c.cur_method != METHOD_HEAD):
             return false
@@ -1337,7 +1349,11 @@ impl WebServer:
         req_path.push_raw(c.path_buf.ptr as *const u8, c.path_buf.len)
         ByteBuf rel = ByteBuf.new()
         AssetStat st = AssetStat(size: 0u64, mtime_sec: 0i64, mtime_nsec: 0i64, inode: 0u64, dev: 0u64)
-        int sfd = open_static_asset(self.root_fd, req_path, self.cfg.allow_dotfiles, rel, st)
+        int sfd = OPEN_NOT_FOUND
+        if(embedded):
+            sfd = embedded_asset(req_path, self.cfg.allow_dotfiles, rel, st)
+        else:
+            sfd = open_static_asset(self.root_fd, req_path, self.cfg.allow_dotfiles, rel, st)
         if(sfd == OPEN_NOT_FOUND):
             return false
         ByteBuf empty_hdr = ByteBuf.new()
@@ -1369,8 +1385,9 @@ impl WebServer:
         bool ka = c.keep_alive and (not self.draining) and (c.reqs_served + 1 < self.cfg.max_requests_per_conn)
         c.keep_alive = ka
         if(etag_hit):
-            unsafe:
-                aurora_close(sfd)
+            if(not embedded):
+                unsafe:
+                    aurora_close(sfd)
             ByteBuf eh = ByteBuf.new()
             eh.push_str("ETag: ")
             eh.push_buf(ebuf)
@@ -1383,7 +1400,10 @@ impl WebServer:
             self.start_writing(idx, c, now_ms)
             return true
 
-        c.static_fd = sfd
+        if(embedded):
+            c.embedded_index = sfd
+        else:
+            c.static_fd = sfd
         c.static_off = 0u64
         c.static_size = st.size
         serialize_file_headers(wb, 200, mime, cc, ebuf, st.size, ka)

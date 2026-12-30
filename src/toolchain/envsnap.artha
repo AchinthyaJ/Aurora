@@ -1,0 +1,585 @@
+// Read-only allowlisted environment and dependency snapshots for Aurora Doctor & Replay.
+// Replaces src/cli/envsnap.py + src/cli/hostplat.py with zero Python dependency.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import artha.json
+import util
+
+pub fn str unknown_val():
+    return "UNKNOWN"
+pub fn str host_os():
+    return "linux"
+pub fn str target_triple():
+    return "x86_64-unknown-linux-gnu"
+
+pub struct CmdOutput:
+    pub bool ok
+    pub i32 code
+    pub str stdout
+    pub str stderr
+
+pub fn CmdOutput run_cmd(str program, StrList args):
+    Command cmd = Command.new(program)
+    usize i = 0usize
+    while(i < args.len()):
+        cmd.arg(args.get(i))
+        i += 1usize
+    cmd.capture_stdout(true)
+    cmd.capture_stderr(true)
+    match(cmd.spawn()):
+        case Result.Err(_):
+            return CmdOutput(ok: false, code: -1, stdout: "", stderr: "")
+        case Result.Ok(child_val):
+            Child child = move child_val
+            str out_s = ""
+            str err_s = ""
+            match(child.read_stdout()):
+                case Result.Ok(b):
+                    out_s = from_utf8_lossy(b.as_slice())
+                case Result.Err(_):
+                    out_s = ""
+            match(child.read_stderr()):
+                case Result.Ok(b):
+                    err_s = from_utf8_lossy(b.as_slice())
+                case Result.Err(_):
+                    err_s = ""
+            match(child.wait()):
+                case Result.Ok(st):
+                    return CmdOutput(ok: st.success(), code: st.code, stdout: move out_s, stderr: move err_s)
+                case Result.Err(_):
+                    return CmdOutput(ok: false, code: -1, stdout: move out_s, stderr: move err_s)
+    return CmdOutput(ok: false, code: -1, stdout: "", stderr: "")
+
+pub fn Option[str] find_executable(str name):
+    if(contains(name, "/")):
+        if(exists(name)):
+            return Option::[str].Some(clone_str(name))
+        return Option::[str].None
+    str path_env = "/usr/local/bin:/usr/bin:/bin"
+    match(get_env("PATH")):
+        case Option.Some(p):
+            path_env = move p
+        case Option.None:
+            path_env = "/usr/local/bin:/usr/bin:/bin"
+    Vec[StrSpan] dirs = split_spans(path_env, ":")
+    usize i = 0usize
+    while(i < dirs.len):
+        match(dirs.get(i)):
+            case Option.Some(sp):
+                str d = substr_span(path_env, sp)
+                if(d.len() > 0usize):
+                    str cand = join(d, name)
+                    if(exists(cand)):
+                        match(metadata(cand)):
+                            case Result.Ok(md):
+                                if(md.is_file() and (md.mode & 73u32) != 0u32):
+                                    return Option::[str].Some(move cand)
+                            case Result.Err(_):
+                                i += 1usize
+                                continue
+            case Option.None:
+                break
+        i += 1usize
+    return Option::[str].None
+
+pub fn bool has_executable(str name):
+    match(find_executable(name)):
+        case Option.Some(_):
+            return true
+        case Option.None:
+            return false
+    return false
+
+pub fn str detect_bin_format(str path):
+    match(File.open(path)):
+        case Result.Err(_):
+            return "unreadable"
+        case Result.Ok(fval):
+            File f = move fval
+            u8[4] head = [0u8; 4]
+            match(f.read_some(head.as_mut_slice())):
+                case Result.Err(_):
+                    return "unreadable"
+                case Result.Ok(n):
+                    if(n >= 4usize and head[0usize] == 127u8 and head[1usize] == 69u8 and head[2usize] == 76u8 and head[3usize] == 70u8):
+                        return "elf"
+                    if(n >= 2usize and head[0usize] == 77u8 and head[1usize] == 90u8):
+                        return "pe"
+                    if(n >= 2usize and head[0usize] == 35u8 and head[1usize] == 33u8):
+                        return "script"
+                    if(n >= 4usize and head[0usize] == 254u8 and head[1usize] == 237u8 and head[2usize] == 250u8 and (head[3usize] == 206u8 or head[3usize] == 207u8)):
+                        return "macho"
+                    if(n >= 4usize and head[0usize] == 207u8 and head[1usize] == 250u8 and head[2usize] == 237u8 and head[3usize] == 254u8):
+                        return "macho"
+                    if(n >= 4usize and head[0usize] == 202u8 and head[1usize] == 254u8 and head[2usize] == 186u8 and head[3usize] == 190u8):
+                        return "macho"
+    return "unknown"
+
+pub struct ElfHeader:
+    pub bool valid
+    pub str elf_class
+    pub str machine
+    pub str elf_type
+
+pub fn ElfHeader read_elf_header(str path):
+    ElfHeader eh = ElfHeader(valid: false, elf_class: unknown_val(), machine: unknown_val(), elf_type: unknown_val())
+    if(not has_executable("readelf")):
+        return move eh
+    StrList args = StrList.new()
+    args.push("-h")
+    args.push("-W")
+    args.push(path)
+    CmdOutput out = run_cmd("readelf", args)
+    if(not out.ok):
+        return move eh
+    eh.valid = true
+    StrList lines = split_lines_list(out.stdout)
+    usize i = 0usize
+    while(i < lines.len()):
+        str ln = lines.get(i)
+        i += 1usize
+        match(find_byte(ln, 58u8)):
+            case Option.Some(col):
+                str k = trim(substr_bytes(ln, 0usize, col))
+                str v = trim(substr_bytes(ln, col + 1usize, ln.len()))
+                if(k == "Class"):
+                    eh.elf_class = move v
+                elif(k == "Machine"):
+                    eh.machine = move v
+                elif(k == "Type"):
+                    eh.elf_type = move v
+            case Option.None:
+                int _n = 0
+    return move eh
+
+pub fn StrList needed_libraries(str path):
+    StrList out = StrList.new()
+    if(not has_executable("readelf")):
+        return move out
+    StrList args = StrList.new()
+    args.push("-d")
+    args.push("-W")
+    args.push(path)
+    CmdOutput res = run_cmd("readelf", args)
+    if(not res.ok):
+        return move out
+    StrList lines = split_lines_list(res.stdout)
+    usize i = 0usize
+    while(i < lines.len()):
+        str ln = lines.get(i)
+        i += 1usize
+        if(contains(ln, "(NEEDED)") and contains(ln, "Shared library: [")):
+            match(find(ln, "Shared library: [")):
+                case Option.Some(pos):
+                    str after = substr_bytes(ln, pos + 17usize, ln.len())
+                    match(find_byte(after, 93u8)):
+                        case Option.Some(end):
+                            str soname = substr_bytes(after, 0usize, end)
+                            if(soname.len() > 0usize and not out.contains(soname)):
+                                out.push(soname)
+                        case Option.None:
+                            int _e1 = 0
+                case Option.None:
+                    int _e2 = 0
+    out.sort()
+    return move out
+
+pub struct LdCache:
+    pub StrList sonames
+    pub StrList paths
+
+pub fn LdCache load_ld_cache():
+    LdCache table = LdCache(sonames: StrList.new(), paths: StrList.new())
+    if(not has_executable("ldconfig")):
+        return move table
+    StrList args = StrList.new()
+    args.push("-p")
+    CmdOutput res = run_cmd("ldconfig", args)
+    if(not res.ok):
+        return move table
+    StrList lines = split_lines_list(res.stdout)
+    usize i = 0usize
+    while(i < lines.len()):
+        str ln = lines.get(i)
+        i += 1usize
+        match(find(ln, " => ")):
+            case Option.Some(arrow):
+                str left = trim(substr_bytes(ln, 0usize, arrow))
+                str rpath = trim(substr_bytes(ln, arrow + 4usize, ln.len()))
+                match(find_byte(left, 32u8)):
+                    case Option.Some(sp):
+                        str soname = substr_bytes(left, 0usize, sp)
+                        if(soname.len() > 0usize and rpath.len() > 0usize):
+                            table.sonames.push(soname)
+                            table.paths.push(rpath)
+                    case Option.None:
+                        int _n = 0
+            case Option.None:
+                int _n2 = 0
+    return move table
+
+pub fn Option[str] resolve_library(str soname, LdCache cache):
+    if(not starts_with(soname,"lib") or not contains(soname,".so") or contains(soname,"/") or contains(soname,"..") or has_nul(soname.as_slice())):
+        return Option::[str].None
+    usize i = 0usize
+    while(i < cache.sonames.len()):
+        if(cache.sonames.get(i) == soname):
+            str p = cache.paths.get(i)
+            if(exists(p)):
+                return Option::[str].Some(move p)
+        i += 1usize
+    StrList fallbacks = StrList.new()
+    fallbacks.push("/lib")
+    fallbacks.push("/usr/lib")
+    fallbacks.push("/lib/x86_64-linux-gnu")
+    fallbacks.push("/usr/lib/x86_64-linux-gnu")
+    i = 0usize
+    while(i < fallbacks.len()):
+        str cand = join(fallbacks.get(i), soname)
+        if(exists(cand)):
+            return Option::[str].Some(move cand)
+        i += 1usize
+    return Option::[str].None
+
+pub fn Option[str] find_soname_prefix(LdCache cache, str base_name):
+    str exact = "lib{base_name}.so"
+    str pfx = "lib{base_name}.so."
+    usize i = 0usize
+    while(i < cache.sonames.len()):
+        str sn = cache.sonames.get(i)
+        if(sn == exact or starts_with(sn, pfx)):
+            return Option::[str].Some(move sn)
+        i += 1usize
+    return Option::[str].None
+
+pub struct OsInfo:
+    pub str id
+    pub str version_id
+    pub str kernel
+
+pub fn OsInfo read_os_info():
+    str id = unknown_val()
+    str vid = unknown_val()
+    match(read("/etc/os-release")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize i = 0usize
+            while(i < lines.len()):
+                str t = trim(lines.get(i))
+                i += 1usize
+                if(starts_with(t, "ID=")):
+                    id = strip_quotes(substr_bytes(t, 3usize, t.len()))
+                elif(starts_with(t, "VERSION_ID=")):
+                    vid = strip_quotes(substr_bytes(t, 11usize, t.len()))
+        case Result.Err(_):
+            int _e = 0
+    str kernel = unknown_val()
+    match(read("/proc/sys/kernel/osrelease")):
+        case Result.Ok(k):
+            kernel = trim(k)
+        case Result.Err(_):
+            kernel = unknown_val()
+    return OsInfo(id: move id, version_id: move vid, kernel: move kernel)
+
+pub struct CpuInfo:
+    pub str model
+    pub str arch
+
+pub fn CpuInfo read_cpu_info():
+    str model = unknown_val()
+    match(read("/proc/cpuinfo")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize i = 0usize
+            while(i < lines.len()):
+                str ln = lines.get(i)
+                i += 1usize
+                if(model == unknown_val() and starts_with(ln, "model name")):
+                    match(find_byte(ln, 58u8)):
+                        case Option.Some(c):
+                            model = trim(substr_bytes(ln, c + 1usize, ln.len()))
+                        case Option.None:
+                            int _n = 0
+        case Result.Err(_):
+            int _e = 0
+    str arch = "x86_64"
+    if(has_executable("uname")):
+        StrList uargs = StrList.new()
+        uargs.push("-m")
+        CmdOutput uo = run_cmd("uname", uargs)
+        if(uo.ok):
+            arch = trim(uo.stdout)
+    return CpuInfo(model: move model, arch: move arch)
+
+pub fn i64 read_mem_total_bytes():
+    match(read("/proc/meminfo")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize i = 0usize
+            while(i < lines.len()):
+                str ln = lines.get(i)
+                i += 1usize
+                if(starts_with(ln, "MemTotal:")):
+                    StrList parts = split_ws_list(ln)
+                    if(parts.len() >= 2usize):
+                        match(to_i64(parts.get(1usize))):
+                            case Result.Ok(kb):
+                                return kb * 1024i64
+                            case Result.Err(_):
+                                return -1i64
+        case Result.Err(_):
+            return -1i64
+    return -1i64
+
+pub fn str git_revision(str project_dir):
+    if(not has_executable("git")):
+        return unknown_val()
+    StrList args = StrList.new()
+    args.push("-C")
+    args.push(project_dir)
+    args.push("rev-parse")
+    args.push("--verify")
+    args.push("HEAD")
+    CmdOutput r = run_cmd("git", args)
+    if(r.ok):
+        str rev = trim(r.stdout)
+        if(is_valid_hex_lower(rev, 40usize)):
+            return move rev
+    return unknown_val()
+
+pub fn str find_arthac():
+    match(get_env("ARTHAC")):
+        case Option.Some(p):
+            if(exists(p)):
+                return move p
+        case Option.None:
+            int _n1 = 0
+    match(find_executable("arthac")):
+        case Option.Some(p):
+            return move p
+        case Option.None:
+            int _n2 = 0
+    match(get_env("HOME")):
+        case Option.Some(h):
+            str c1 = join(h, ".local/bin/arthac")
+            if(exists(c1)):
+                return move c1
+        case Option.None:
+            int _n3 = 0
+    if(exists("../torsu/target/release/arthac")):
+        return "../torsu/target/release/arthac"
+    return ""
+
+pub fn str arthac_version_str():
+    str bin = find_arthac()
+    if(bin.len() == 0usize):
+        return unknown_val()
+    StrList args = StrList.new()
+    args.push("--version")
+    CmdOutput r = run_cmd(bin, args)
+    if(r.ok):
+        StrList ls = split_lines_list(r.stdout)
+        if(ls.len() > 0usize):
+            return trim(ls.get(0usize))
+    return unknown_val()
+
+pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str profile, str aurora_version, str fingerprint, str name):
+    OsInfo osi = read_os_info()
+    CpuInfo cpu = read_cpu_info()
+    i64 mem_total = read_mem_total_bytes()
+    str git_rev = unknown_val()
+    if(project_dir.len() > 0usize):
+        git_rev = git_revision(project_dir)
+    str opt_flag = "--opt=dev"
+    if(profile == "release"):
+        opt_flag = "--opt=o3"
+    str av = unknown_val()
+    if(project_dir.len() > 0usize):
+        av = arthac_version_str()
+    else:
+        opt_flag = unknown_val()
+
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("application")
+    jw.begin_object()
+    jw.key("arthac")
+    jw.val_str(av)
+    jw.key("aurora_version")
+    jw.val_str(aurora_version)
+    jw.key("build_fingerprint")
+    if(fingerprint.len() > 0usize):
+        jw.val_str(fingerprint)
+    else:
+        jw.val_str(unknown_val())
+    jw.key("git_revision")
+    jw.val_str(git_rev)
+    jw.key("name")
+    jw.val_str(name)
+    jw.key("optimization_flag")
+    jw.val_str(opt_flag)
+    jw.key("profile")
+    jw.val_str(profile)
+    jw.key("target")
+    jw.begin_object()
+    jw.key("abi")
+    jw.val_str("SysV AMD64")
+    jw.key("architecture")
+    jw.val_str(cpu.arch)
+    jw.key("triple")
+    jw.val_str(target_triple())
+    jw.end_object()
+    jw.key("version")
+    jw.val_str(unknown_val())
+    jw.end_object()
+
+    jw.key("dependencies")
+    jw.begin_object()
+    if(app_bin.len() > 0usize and exists(app_bin)):
+        str bsha = sha256_file_hex(app_bin)
+        ElfHeader eh = read_elf_header(app_bin)
+        StrList needed = needed_libraries(app_bin)
+        LdCache cache = load_ld_cache()
+        jw.key("binary")
+        jw.begin_object()
+        jw.key("elf")
+        if(eh.valid):
+            jw.begin_object()
+            jw.key("class")
+            jw.val_str(eh.elf_class)
+            jw.key("machine")
+            jw.val_str(eh.machine)
+            jw.key("type")
+            jw.val_str(eh.elf_type)
+            jw.end_object()
+        else:
+            jw.val_str(unknown_val())
+        jw.key("sha256")
+        if(bsha.len() > 0usize):
+            jw.val_str(bsha)
+        else:
+            jw.val_str(unknown_val())
+        jw.end_object()
+        jw.key("libraries")
+        jw.begin_array()
+        usize i = 0usize
+        while(i < needed.len()):
+            str sn = needed.get(i)
+            i += 1usize
+            jw.begin_object()
+            match(resolve_library(sn, cache)):
+                case Option.Some(rpath):
+                    str lsha = sha256_file_hex(rpath)
+                    str loc = "non-system directory (not recorded)"
+                    if(starts_with(rpath, "/usr/") or starts_with(rpath, "/lib") or starts_with(rpath, "/opt/")):
+                        loc = move rpath
+                    jw.key("location")
+                    jw.val_str(loc)
+                    jw.key("resolved")
+                    jw.val_bool(true)
+                    jw.key("sha256")
+                    if(lsha.len() > 0usize):
+                        jw.val_str(lsha)
+                    else:
+                        jw.val_str(unknown_val())
+                    jw.key("soname")
+                    jw.val_str(sn)
+                case Option.None:
+                    jw.key("location")
+                    jw.val_str(unknown_val())
+                    jw.key("resolved")
+                    jw.val_bool(false)
+                    jw.key("sha256")
+                    jw.val_str(unknown_val())
+                    jw.key("soname")
+                    jw.val_str(sn)
+            jw.end_object()
+        jw.end_array()
+        jw.key("needed")
+        jw.begin_array()
+        i = 0usize
+        while(i < needed.len()):
+            jw.val_str(needed.get(i))
+            i += 1usize
+        jw.end_array()
+    else:
+        jw.key("binary")
+        jw.val_str(unknown_val())
+        jw.key("libraries")
+        jw.val_str(unknown_val())
+        jw.key("needed")
+        jw.val_str(unknown_val())
+    jw.end_object()
+
+    jw.key("hardware")
+    jw.begin_object()
+    jw.key("cpu")
+    jw.begin_object()
+    jw.key("architecture")
+    jw.val_str(cpu.arch)
+    jw.key("model")
+    jw.val_str(cpu.model)
+    jw.end_object()
+    jw.key("memory")
+    jw.begin_object()
+    jw.key("total_bytes")
+    if(mem_total > 0i64):
+        jw.val_i64(mem_total)
+    else:
+        jw.val_str(unknown_val())
+    jw.end_object()
+    jw.key("os")
+    jw.begin_object()
+    jw.key("id")
+    jw.val_str(osi.id)
+    jw.key("kernel")
+    jw.val_str(osi.kernel)
+    jw.key("version_id")
+    jw.val_str(osi.version_id)
+    jw.end_object()
+    jw.end_object()
+
+    jw.key("schema")
+    jw.val_i64(1i64)
+    jw.end_object()
+    return jw.finish()
+
+// Resolve reporter-provided names by exact SONAME in the local loader cache only.
+// Never read a path from the bundle or pass it to an external command.
+pub fn str compare_libraries(JsonDoc d, usize libs):
+    usize n = d.array_len(libs)
+    if(n == 0usize or n > 128usize):
+        return "No comparable library inventory."
+    LdCache cache = load_ld_cache()
+    StringBuilder out = StringBuilder.new()
+    usize i = 0usize
+    while(i < n):
+        match(d.array_get(libs,i)):
+            case Option.None:
+                break
+            case Option.Some(row):
+                str name = json_get_str_or(d,row,"soname","")
+                str digest = json_get_str_or(d,row,"sha256","")
+                if(name.len() > 128usize or not starts_with(name,"lib") or contains(name,"/") or not contains(name,".so") or not is_valid_hex_lower(digest,64usize)):
+                    out.push_str("UNVERIFIED library entry\n")
+                elif(not cache.sonames.contains(name)):
+                    out.push_str("MISSING  {escape_json_str(name)}\n")
+                else:
+                    match(resolve_library(name,cache)):
+                        case Option.None:
+                            out.push_str("MISSING  {escape_json_str(name)}\n")
+                        case Option.Some(path):
+                            str status = "MISMATCH"
+                            str actual = sha256_file_hex(path)
+                            if(actual == digest):
+                                status = "MATCH"
+                            elif(actual.len() == 0usize):
+                                status = "UNVERIFIED"
+                            out.push_str("{status}  {escape_json_str(name)}\n")
+        i += 1usize
+    return out.to_str()

@@ -1,0 +1,204 @@
+import artha.core.option
+import artha.string
+import artha.alloc.vec
+import artha.net
+import artha.time
+import artha.json
+import util
+import replay_schema
+import redaction
+
+extern "C":
+    fn i32 replay_response(i32 upstream, i32 client, i32 head, *mut u8 media, usize cap, *mut u8 body, usize capacity, *mut u64 length)
+    fn i32 replay_forward(i32 client, i32 upstream, *mut u8 path, usize cap, *mut i32 partial, *mut u8 query, *mut u8 body, usize capacity, *mut u64 length, *mut i32 json)
+    fn i32 replay_isolate(u64 memory, i32 cpus)
+    fn i32 replay_signals()
+    fn i32 replay_stopped()
+
+pub fn bool enter_isolation(u64 memory, i32 cpus):
+    unsafe:
+        if(replay_isolate(memory, cpus) != 0):
+            return false
+    match(TcpStream.connect_timeout("192.0.2.1", 80u16, 250)):
+        case Result.Ok(_):
+            return false
+        case Result.Err(_):
+            return true
+    return false
+
+pub fn bool listen_for_stop():
+    unsafe:
+        return replay_signals() == 0
+    return false
+
+pub fn bool stopping():
+    unsafe:
+        return replay_stopped() != 0
+    return true
+
+pub fn bool timeouts(TcpStream s):
+    match(s.set_read_timeout_ms(2000)):
+        case Result.Err(_):
+            return false
+        case Result.Ok(_):
+            int _ok = 0
+    match(s.set_write_timeout_ms(2000)):
+        case Result.Err(_):
+            return false
+        case Result.Ok(_):
+            return true
+    return false
+
+fn str terminated(Slice[u8] buf):
+    usize n = 0usize
+    while(n < buf.length and buf[n] != 0u8):
+        if(buf[n] < 32u8 or buf[n] >= 127u8):
+            return ""
+        n += 1usize
+    unsafe:
+        return str_from_raw_utf8(buf.as_ptr(), n)
+    return ""
+
+pub struct Observation:
+    pub i64 status
+    pub str media
+
+fn Observation response(TcpStream stream, i32 client, str method, *mut u8 body, usize capacity, inout u64 length):
+    u8[513] media = [0u8; 513]
+    i32 head = 0
+    if(method == "HEAD"):
+        head = 1
+    i32 status = -1
+    unsafe:
+        status = replay_response(stream.fd, client, head, media.as_mut_ptr(), 513usize, body, capacity, addr_of_mut(length))
+    return Observation(status: status as i64, media: terminated(media.as_slice()))
+
+fn str encode_component(str raw):
+    StringBuilder out = StringBuilder.new()
+    Slice[u8] bs = raw.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(is_ascii_alnum(c) or c == 45u8 or c == 95u8 or c == 46u8):
+            out.push_byte(c)
+        else:
+            out.push_str("%" + u8_to_hex2(c))
+        i += 1usize
+    return out.to_str()
+
+pub fn str pair_value(JsonDoc d, usize pair, usize i):
+    match(d.as_str(item(d,pair,i))):
+        case Option.Some(s):
+            return move s
+        case Option.None:
+            return ""
+    return ""
+
+pub fn Observation observe(JsonDoc d, usize row, inout bool complete):
+    str method = json_get_str_or(d,row,"method","")
+    str path = json_get_str_or(d,row,"path","")
+    usize query = field(d,row,"query")
+    StrList values = StrList.new()
+    usize i = 0usize
+    while(i < d.array_len(query)):
+        usize p = item(d,query,i)
+        str v = pair_value(d,p,1usize)
+        if(v == "[REDACTED]"):
+            complete = false
+        else:
+            values.push(encode_component(pair_value(d,p,0usize)) + "=" + encode_component(v))
+        i += 1usize
+    if(values.len() > 0usize):
+        path = path + "?" + values.join("&")
+    if(contains(path, "[REDACTED]")):
+        complete = false
+    StringBuilder req = StringBuilder.new()
+    req.push_str("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n")
+    usize hdr = field(d,row,"headers")
+    StrList allowed = split_ws_list("accept accept-language cache-control content-type if-modified-since if-none-match user-agent")
+    i = 0usize
+    while(i < d.array_len(hdr)):
+        usize p = item(d,hdr,i)
+        str k = to_ascii_lower(pair_value(d,p,0usize))
+        if(allowed.contains(k)):
+            req.push_str("{k}: " + pair_value(d,p,1usize) + "\r\n")
+        elif(k != "content-length"):
+            complete = false
+        i += 1usize
+    usize body = field(d,row,"request_body")
+    str data = json_get_str_or(d,body,"data","")
+    if(json_get_str_or(d,body,"state","") == "excluded" or contains(data,"[REDACTED]")):
+        complete = false
+    req.push_str("Content-Length: {data.len()}\r\n\r\n{data}")
+    match(TcpStream.connect_timeout("127.0.0.1",8080u16,1000)):
+        case Result.Ok(stream):
+            if(timeouts(stream)):
+                match(stream.write_str(req.to_str())):
+                    case Result.Ok(_):
+                        u64 length = 0u64
+                        return response(stream,-1,method,0 as *mut u8,0usize,length)
+                    case Result.Err(_):
+                        int _e = 0
+        case Result.Err(_):
+            int _e2 = 0
+    return Observation(status: -1i64, media: "")
+
+pub fn str proxy_one(TcpStream client, TcpStream upstream, i64 seq, u64 ms, inout Policy policy):
+    if(not timeouts(client) or not timeouts(upstream)):
+        return ""
+    u8[2049] buf = [0u8; 2049]
+    i32 partial = 0
+    u8[2049] query = [0u8; 2049]
+    Vec[u8] body = Vec::[u8].new()
+    usize capacity = 0usize
+    if(policy.bodies):
+        capacity = 65536usize
+        match(body.try_reserve(capacity)):
+            case Result.Err(_):
+                return ""
+            case Result.Ok(_):
+                while(body.len < capacity):
+                    body.push(0u8)
+    u64 length = 0u64
+    i32 json = 0
+    i32 m = -1
+    unsafe:
+        m = replay_forward(client.fd,upstream.fd,buf.as_mut_ptr(),2049usize,addr_of_mut(partial),query.as_mut_ptr(),body.ptr,capacity,addr_of_mut(length),addr_of_mut(json))
+    if(m < 1 or m > 7):
+        return ""
+    str method = split_ws_list("GET HEAD POST PUT PATCH DELETE OPTIONS").get((m - 1) as usize)
+    str raw_query = terminated(query.as_slice())
+    if(raw_query.len() == 0usize and query[0usize] != 0u8):
+        partial = 1
+    str pairs = query_json(policy,raw_query,partial)
+    str req_body = body_json(policy,body.as_slice(),length,json != 0,partial)
+    str headers = "[]"
+    if(json != 0):
+        headers = "[[\"content-type\",\"application/json\"]]"
+    length = 0u64
+    Observation obs = Observation(status: -1i64, media: "")
+    unsafe:
+        obs = response(upstream,client.fd,method,body.ptr,capacity,length)
+    i32 ignored = 0
+    str type_name = split_non_empty(to_ascii_lower(obs.media),";").get(0usize)
+    str res_body = body_json(policy,body.as_slice(),length,type_name == "application/json",ignored)
+    str path = terminated(buf.as_slice())
+    if(obs.status < 100i64 or not starts_with(path,"/")):
+        return ""
+    // Treat omitted inputs as incomplete.
+    StrList segments = split_non_empty(path,"/")
+    usize i = 0usize
+    while(i < segments.len()):
+        str segment = segments.get(i)
+        if(segment.len() >= 32usize or contains(segment,"%") or contains(segment,"=")):
+            policy.segments += 1i64
+            path = replace(path,segment,"[REDACTED]")
+            partial = 1
+        i += 1usize
+    str media = ""
+    if(obs.media.len() > 0usize):
+        media = "[\"content-type\"," + escape_json_str(split_non_empty(obs.media,";").get(0usize)) + "]"
+    str ok = "false"
+    if(partial == 0):
+        ok = "true"
+    return "{{\"seq\":{seq},\"t_ms\":{ms},\"method\":\"{method}\",\"path\":{escape_json_str(path)},\"query\":{pairs},\"headers\":{headers},\"request_body\":{req_body},\"response\":{{\"status\":{obs.status},\"headers\":[{media}],\"body\":{res_body}}},\"complete\":{ok}}}"

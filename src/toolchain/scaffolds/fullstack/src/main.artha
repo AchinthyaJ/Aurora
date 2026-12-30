@@ -1,0 +1,33 @@
+import aurora.web (METHOD_GET, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides, resp_html)
+import aurora.security (ByteBuf)
+import templates_gen (render_tpl_home)
+
+const int ROUTE_HOME = 1
+
+fn int main():
+    WebConfig cfg = web_config_default("public")
+    cfg.dev_mode = false
+    apply_env_overrides(cfg)
+    WebRouter router = WebRouter.new()
+    match(router.add_route(METHOD_GET, "/", ROUTE_HOME)):
+        case Result.Ok(_):
+            int _ok = 0
+        case Result.Err(_):
+            return 1
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            WebResponse res = WebResponse.new()
+            ByteBuf hdrs = ByteBuf.new()
+            ByteBuf body = ByteBuf.new()
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    return 0
+                body.clear()
+                render_tpl_home(body, "Hello from Aurora")
+                resp_html(res, hdrs, 200)
+                srv.send_response(slot, res, hdrs, body)
+    return 0

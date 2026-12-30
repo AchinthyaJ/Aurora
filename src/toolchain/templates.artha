@@ -1,0 +1,391 @@
+// Build-time .aurora.html context-aware template compiler.
+// Replaces compile_templates_dir() in src/cli/aurora.py.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import util
+
+fn bool is_url_attr(str attr):
+    return attr == "href" or attr == "src" or attr == "action" or attr == "formaction"
+
+fn bool is_int_type(str t):
+    return t == "int" or t == "i64" or t == "u64" or t == "i32" or t == "u32"
+
+fn str param_type_of(StrList ptypes, StrList pnames, str name):
+    usize i = 0usize
+    while(i < pnames.len()):
+        if(pnames.get(i) == name):
+            return ptypes.get(i)
+        i += 1usize
+    return "str"
+
+fn str detect_html_context(str html_so_far):
+    str low = to_ascii_lower(html_so_far)
+    usize so = 0usize
+    bool has_so = false
+    usize sc = 0usize
+    bool has_sc = false
+    match(rfind(low, "<script")):
+        case Option.Some(v):
+            so = v
+            has_so = true
+        case Option.None:
+            has_so = false
+    match(rfind(low, "</script")):
+        case Option.Some(v):
+            sc = v
+            has_sc = true
+        case Option.None:
+            has_sc = false
+    if(has_so and (not has_sc or so > sc)):
+        if(contains(substr_bytes(low, so, low.len()), ">")):
+            return "script"
+
+    usize sto = 0usize
+    bool has_sto = false
+    usize stc = 0usize
+    bool has_stc = false
+    match(rfind(low, "<style")):
+        case Option.Some(v):
+            sto = v
+            has_sto = true
+        case Option.None:
+            has_sto = false
+    match(rfind(low, "</style")):
+        case Option.Some(v):
+            stc = v
+            has_stc = true
+        case Option.None:
+            has_stc = false
+    if(has_sto and (not has_stc or sto > stc)):
+        if(contains(substr_bytes(low, sto, low.len()), ">")):
+            return "style"
+
+    usize lt = 0usize
+    bool has_lt = false
+    usize gt = 0usize
+    bool has_gt = false
+    match(rfind_byte(html_so_far, 60u8)):
+        case Option.Some(v):
+            lt = v
+            has_lt = true
+        case Option.None:
+            has_lt = false
+    match(rfind_byte(html_so_far, 62u8)):
+        case Option.Some(v):
+            gt = v
+            has_gt = true
+        case Option.None:
+            has_gt = false
+    if(has_lt and (not has_gt or lt > gt)):
+        str frag = substr_bytes(html_so_far, lt, html_so_far.len())
+        Slice[u8] fb = frag.as_slice()
+        usize end = fb.length
+        bool in_dq = false
+        bool in_sq = false
+        usize qpos = 0usize
+        usize i = fb.length
+        while(i > 0usize):
+            i -= 1usize
+            if(fb[i] == 34u8):
+                in_dq = true
+                qpos = i
+                break
+            if(fb[i] == 39u8):
+                in_sq = true
+                qpos = i
+                break
+            if(fb[i] == 61u8):
+                break
+        if(in_dq or in_sq):
+            usize j = qpos
+            while(j > 0usize and is_ws(fb[j - 1usize])):
+                j -= 1usize
+            if(j > 0usize and fb[j - 1usize] == 61u8):
+                usize ae = j - 1usize
+                while(ae > 0usize and is_ws(fb[ae - 1usize])):
+                    ae -= 1usize
+                usize astart = ae
+                while(astart > 0usize and (is_ascii_alnum(fb[astart - 1usize]) or fb[astart - 1usize] == 95u8 or fb[astart - 1usize] == 45u8)):
+                    astart -= 1usize
+                str attr_name = to_ascii_lower(substr_bytes(frag, astart, ae))
+                if(starts_with(attr_name, "on")):
+                    return "script"
+                if(attr_name == "style"):
+                    return "style"
+                if(is_url_attr(attr_name)):
+                    return "url_attr"
+                return "attr"
+        while(end > 0usize and is_ws(fb[end - 1usize])):
+            end -= 1usize
+        if(end > 0usize and fb[end - 1usize] == 61u8):
+            return "unquoted_attr"
+        return "tag_raw"
+    return "text"
+
+fn Result[(), str] compile_body(
+    str path,
+    str body_text,
+    i64 start_line,
+    i64 base_indent,
+    StrList ptypes,
+    StrList pnames,
+    inout StringBuilder out,
+    inout StringBuilder html_acc
+):
+    StrList lines = split_lines_list(body_text)
+    i64 cur_indent = base_indent
+    StrList block_stack = StrList.new()
+    usize idx = 0usize
+    while(idx < lines.len()):
+        str raw_line = lines.get(idx)
+        i64 lineno = start_line + (idx as i64)
+        idx += 1usize
+        str stripped = trim(raw_line)
+        if(starts_with(stripped, "@if(") and ends_with(stripped, "):")):
+            str cond = trim(substr_bytes(stripped, 4usize, stripped.len() - 2usize))
+            if(cond.len() == 0usize):
+                return Result::[(), str].Err("{path}:{lineno}:1: template error: empty @if condition")
+            out.push_str(repeat("    ", cur_indent as usize))
+            out.push_str("if({cond}):\n")
+            cur_indent += 1i64
+            block_stack.push("if")
+            continue
+        if(stripped == "@else:"):
+            if(block_stack.len() == 0usize or block_stack.last() != "if"):
+                return Result::[(), str].Err("{path}:{lineno}:1: template error: @else without matching @if")
+            cur_indent -= 1i64
+            out.push_str(repeat("    ", cur_indent as usize))
+            out.push_str("else:\n")
+            cur_indent += 1i64
+            continue
+        if(starts_with(stripped, "@for(") and ends_with(stripped, "):")):
+            str hdr = trim(substr_bytes(stripped, 5usize, stripped.len() - 2usize))
+            if(hdr.len() == 0usize):
+                return Result::[(), str].Err("{path}:{lineno}:1: template error: empty @for header")
+            out.push_str(repeat("    ", cur_indent as usize))
+            out.push_str("for({hdr}):\n")
+            cur_indent += 1i64
+            block_stack.push("for")
+            continue
+        if(stripped == "@end"):
+            if(block_stack.len() == 0usize):
+                return Result::[(), str].Err("{path}:{lineno}:1: template error: unexpected @end")
+            block_stack.pop()
+            cur_indent -= 1i64
+            continue
+
+        str line_nl = raw_line + "\n"
+        usize pos = 0usize
+        while(pos < line_nl.len()):
+            str rest = substr_bytes(line_nl, pos, line_nl.len())
+            bool has_r = false
+            usize r_rel = 0usize
+            bool has_e = false
+            usize e_rel = 0usize
+            match(find(rest, "{{{{{{")):
+                case Option.Some(v):
+                    has_r = true
+                    r_rel = v
+                case Option.None:
+                    has_r = false
+            match(find(rest, "{{{{")):
+                case Option.Some(v):
+                    has_e = true
+                    e_rel = v
+                case Option.None:
+                    has_e = false
+            if(not has_r and not has_e):
+                if(rest.len() > 0usize):
+                    html_acc.push_str(rest)
+                    out.push_str(repeat("    ", cur_indent as usize))
+                    out.push_str("html_raw_trusted_str(out, ")
+                    out.push_str(artha_str_literal(rest))
+                    out.push_str(")\n")
+                break
+            bool is_raw = has_r and (not has_e or r_rel <= e_rel)
+            usize rel = e_rel
+            if(is_raw):
+                rel = r_rel
+            if(rel > 0usize):
+                str chunk = substr_bytes(rest, 0usize, rel)
+                html_acc.push_str(chunk)
+                out.push_str(repeat("    ", cur_indent as usize))
+                out.push_str("html_raw_trusted_str(out, ")
+                out.push_str(artha_str_literal(chunk))
+                out.push_str(")\n")
+            str closer = "}}}}"
+            usize open_len = 2usize
+            if(is_raw):
+                closer = "}}}}}}"
+                open_len = 3usize
+            str after_open = substr_bytes(rest, rel + open_len, rest.len())
+            usize end_rel = 0usize
+            match(find(after_open, closer)):
+                case Option.Some(v):
+                    end_rel = v
+                case Option.None:
+                    return Result::[(), str].Err("{path}:{lineno}: template error: unclosed expression")
+            str expr = trim(substr_bytes(after_open, 0usize, end_rel))
+            if(expr.len() == 0usize):
+                return Result::[(), str].Err("{path}:{lineno}: template error: empty template expression")
+            str ctx = detect_html_context(html_acc.to_str())
+            str pad = repeat("    ", cur_indent as usize)
+            if(ctx == "script"):
+                return Result::[(), str].Err("{path}:{lineno}: template error: unsafe interpolation inside <script> or inline event handler")
+            if(ctx == "style"):
+                return Result::[(), str].Err("{path}:{lineno}: template error: unsafe interpolation inside <style> or style attribute")
+            if(ctx == "unquoted_attr"):
+                return Result::[(), str].Err("{path}:{lineno}: template error: unquoted dynamic HTML attribute is forbidden")
+            if(ctx == "tag_raw"):
+                return Result::[(), str].Err("{path}:{lineno}: template error: dynamic tag or attribute names are forbidden in templates")
+            if(is_raw):
+                if(ctx != "text"):
+                    return Result::[(), str].Err("{path}:{lineno}: template error: raw interpolation only allowed in HTML text context")
+                out.push_str("{pad}// EXPLICIT RAW TRUST BOUNDARY from {file_name(path)}:{lineno}\n")
+                out.push_str("{pad}html_raw_trusted_str(out, {expr})\n")
+            else:
+                str ptype = param_type_of(ptypes, pnames, expr)
+                if(ctx == "url_attr"):
+                    out.push_str("{pad}if(not is_safe_url({expr})):\n")
+                    out.push_str("{pad}    html_raw_trusted_str(out, \"#\")\n")
+                    out.push_str("{pad}else:\n")
+                    out.push_str("{pad}    write_escaped_attr(out, {expr})\n")
+                elif(ctx == "attr"):
+                    if(is_int_type(ptype)):
+                        out.push_str("{pad}html_text_i64(out, {expr} as i64)\n")
+                    else:
+                        out.push_str("{pad}write_escaped_attr(out, {expr})\n")
+                else:
+                    if(is_int_type(ptype)):
+                        out.push_str("{pad}html_text_i64(out, {expr} as i64)\n")
+                    elif(ptype == "ByteBuf"):
+                        out.push_str("{pad}html_text_buf(out, {expr})\n")
+                    else:
+                        out.push_str("{pad}html_text_str(out, {expr})\n")
+            pos = pos + rel + open_len + end_rel + closer.len()
+    if(block_stack.len() > 0usize):
+        return Result::[(), str].Err("{path}: unclosed block(s)")
+    return Result::[(), str].Ok(())
+
+pub fn Result[usize, str] compile_templates_dir(str templates_dir, str out_file):
+    return compile_selected(templates_dir,out_file,StrList.new(),false)
+
+pub fn Result[usize,str] compile_selected(str templates_dir,str out_file,StrList reachable,bool prune):
+    if(not exists(templates_dir)):
+        return Result::[usize, str].Ok(0usize)
+    StrList files = list_dir_files_with_suffix(templates_dir, ".aurora.html")
+    if(files.len() == 0usize):
+        return Result::[usize, str].Ok(0usize)
+
+    StringBuilder out = StringBuilder.new()
+    out.push_str("// GENERATED BY aurora compile-templates — DO NOT EDIT.\n")
+    out.push_str("// Context-aware escaping enforced at build time (ADR-004).\n\n")
+    out.push_str("import aurora.security (ByteBuf, is_safe_url)\n")
+    out.push_str("import aurora.ui (html_raw_trusted_str, html_text_str, html_text_buf, html_text_i64, write_escaped_attr)\n\n")
+
+    usize compiled = 0usize
+    usize i = 0usize
+    while(i < files.len()):
+        str fpath = files.get(i)
+        i += 1usize
+        str fname = file_name(fpath)
+        if(starts_with(fname, "layout") or (prune and not reachable.contains(fname))):
+            continue
+        str text = ""
+        match(read(fpath)):
+            case Result.Ok(t):
+                text = move t
+            case Result.Err(e):
+                return Result::[usize, str].Err("failed to read {fpath}: {io_error_message(e)}")
+        StrList lines = split_lines_list(text)
+        StrList ptypes = StrList.new()
+        StrList pnames = StrList.new()
+        str layout_name = ""
+        usize body_start = 0usize
+        usize li = 0usize
+        while(li < lines.len()):
+            str st = trim(lines.get(li))
+            if(st.len() == 0usize):
+                body_start = li + 1usize
+                li += 1usize
+                continue
+            if(starts_with(st, "@param(") and ends_with(st, ")")):
+                StrList parts = split_ws_list(trim(substr_bytes(st, 7usize, st.len() - 1usize)))
+                if(parts.len() != 2usize):
+                    return Result::[usize, str].Err("{fpath}:{li + 1usize}:1: template error: invalid @param syntax")
+                ptypes.push(parts.get(0usize))
+                pnames.push(parts.get(1usize))
+                body_start = li + 1usize
+                li += 1usize
+                continue
+            if(starts_with(st, "@layout(") and ends_with(st, ")")):
+                layout_name = strip_quotes(substr_bytes(st, 8usize, st.len() - 1usize))
+                body_start = li + 1usize
+                li += 1usize
+                continue
+            break
+
+        StringBuilder body_sb = StringBuilder.new()
+        usize bi = body_start
+        while(bi < lines.len()):
+            body_sb.push_str(lines.get(bi))
+            body_sb.push_byte(10u8)
+            bi += 1usize
+        str body_text = body_sb.to_str()
+
+        str stem = replace(fname, ".aurora.html", "")
+        str fn_name = "tpl_" + sanitize_ident(stem)
+        out.push_str("pub fn render_{fn_name}(inout ByteBuf out")
+        usize pi = 0usize
+        while(pi < pnames.len()):
+            out.push_str(", {ptypes.get(pi)} {pnames.get(pi)}")
+            pi += 1usize
+        out.push_str("):\n")
+
+        StringBuilder html_acc = StringBuilder.new()
+        if(layout_name.len() > 0usize):
+            if(not is_safe_relative(layout_name) or file_name(layout_name) != layout_name):
+                return Result::[usize,str].Err("unsafe layout path")
+            str lpath = join(templates_dir, layout_name)
+            if(not exists(lpath)):
+                return Result::[usize, str].Err("{fpath}: layout '{layout_name}' not found")
+            str ltext = ""
+            match(read(lpath)):
+                case Result.Ok(t):
+                    ltext = move t
+                case Result.Err(e):
+                    return Result::[usize, str].Err("failed to read layout {lpath}: {io_error_message(e)}")
+            str marker = "{{{{{{ content }}}}}}"
+            usize mpos = 0usize
+            match(find(ltext, marker)):
+                case Option.Some(v):
+                    mpos = v
+                case Option.None:
+                    return Result::[usize, str].Err("{lpath}: layout must contain '{{{{{{{{{{{{ content }}}}}}}}}}}}'")
+            str before = substr_bytes(ltext, 0usize, mpos)
+            str after = substr_bytes(ltext, mpos + marker.len(), ltext.len())
+            try compile_body(lpath, before, 1i64, 1i64, ptypes, pnames, out, html_acc)
+            try compile_body(fpath, body_text, (body_start + 1usize) as i64, 1i64, ptypes, pnames, out, html_acc)
+            try compile_body(lpath, after, 1i64, 1i64, ptypes, pnames, out, html_acc)
+        else:
+            try compile_body(fpath, body_text, (body_start + 1usize) as i64, 1i64, ptypes, pnames, out, html_acc)
+        out.push_byte(10u8)
+        compiled += 1usize
+
+    str pdir = parent(out_file)
+    if(pdir.len() > 0usize):
+        match(create_dir_all(pdir)):
+            case Result.Ok(_):
+                int _ok = 0
+            case Result.Err(e):
+                return Result::[usize, str].Err("mkdir failed: {io_error_message(e)}")
+    match(atomic_write(out_file, out.to_str())):
+        case Result.Err(e):
+            return Result::[usize, str].Err("write failed: {io_error_message(e)}")
+        case Result.Ok(_):
+            return Result::[usize, str].Ok(compiled)
+    return Result::[usize, str].Ok(compiled)

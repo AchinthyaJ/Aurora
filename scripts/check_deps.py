@@ -14,8 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-PINNED_ARTHAC_VERSION = "0.2.0"
-PINNED_ARTHAC_COMMIT = "e3297665ec7951b42582a6f85c7161fbb7311246"
+PINNED_ARTHAC_VERSION = "0.3.0"
+PINNED_ARTHAC_COMMIT = "a149cf55ce89f437c4c2a532fdd4cec048901a17"
 MIN_LLHTTP = (9, 3, 0)
 MAX_LLHTTP_MAJOR = 10
 
@@ -56,7 +56,7 @@ def main() -> int:
     arthac = find_arthac()
     if not arthac:
         errors.append(
-            "MISSING: arthac compiler not found. Set ARTHAC=/path/to/arthac or install arthac 0.2.0 "
+            "MISSING: arthac compiler not found. Set ARTHAC=/path/to/arthac or install arthac 0.3.0 "
             f"(pinned commit {PINNED_ARTHAC_COMMIT[:7]})."
         )
     else:

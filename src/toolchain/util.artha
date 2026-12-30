@@ -1,0 +1,903 @@
+// Shared utilities for the Artha-native Aurora toolchain.
+// Zero Python dependency; built entirely on Artha v0.3.0 stdlib.
+//
+// NOTE on arthac 0.3.0 stdlib: Vec[T].get(i) cannot be instantiated with non-Copy (Drop)
+// elements such as `str` (stdlib/artha/alloc/vec.artha:117 uses `*(self.ptr.add(idx))`).
+// StrList stores UTF-8 strings in a packed Vec[u8] arena with Copy usize offset/length arrays,
+// giving O(1) indexed access, zero per-string refcount overhead, and full MVS safety.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.parse
+import artha.fs
+import artha.path
+import artha.crypto
+import artha.toml as toml
+import artha.toml (TomlDoc, TomlEntry, TomlNode, TomlKind, TomlError, toml_error_format)
+import artha.json as json
+import artha.json (JsonDoc, JsonOptions, JsonWriter, JsonKind, JsonEntry, JsonError, json_error_format, escape_json_string)
+
+// ---- MVS-safe packed string list (Copy index/offset storage) ----
+
+pub struct StrList:
+    pub Vec[u8] buf
+    pub Vec[usize] offs
+    pub Vec[usize] lens
+
+impl StrList:
+    pub fn Self new():
+        return StrList(
+            buf: Vec::[u8].new(),
+            offs: Vec::[usize].new(),
+            lens: Vec::[usize].new()
+        )
+
+    pub fn usize len(self):
+        return self.offs.len
+
+    pub fn clear(inout self):
+        self.buf.clear()
+        self.offs.clear()
+        self.lens.clear()
+
+    pub fn push(inout self, str s):
+        usize off = self.buf.len
+        Slice[u8] bs = s.as_slice()
+        usize i = 0usize
+        while(i < bs.length):
+            self.buf.push(bs[i])
+            i += 1usize
+        self.offs.push(off)
+        self.lens.push(bs.length)
+
+    pub fn push_bytes(inout self, Slice[u8] bs):
+        usize off = self.buf.len
+        usize i = 0usize
+        while(i < bs.length):
+            self.buf.push(bs[i])
+            i += 1usize
+        self.offs.push(off)
+        self.lens.push(bs.length)
+
+    pub fn str get(self, usize idx):
+        if(idx >= self.offs.len):
+            return ""
+        usize off = 0usize
+        usize ln = 0usize
+        match(self.offs.get(idx)):
+            case Option.Some(v):
+                off = v
+            case Option.None:
+                return ""
+        match(self.lens.get(idx)):
+            case Option.Some(v):
+                ln = v
+            case Option.None:
+                return ""
+        unsafe:
+            return str_from_raw_utf8(self.buf.ptr.add(off) as *const u8, ln)
+
+    pub fn bool contains(self, str needle):
+        usize i = 0usize
+        while(i < self.offs.len):
+            if(self.get(i) == needle):
+                return true
+            i += 1usize
+        return false
+
+    pub fn sort(inout self):
+        // Insertion sort on Copy offset/length arrays (zero string copying!)
+        usize i = 1usize
+        while(i < self.offs.len):
+            usize koff = 0usize
+            usize klen = 0usize
+            match(self.offs.get(i)):
+                case Option.Some(v):
+                    koff = v
+                case Option.None:
+                    break
+            match(self.lens.get(i)):
+                case Option.Some(v):
+                    klen = v
+                case Option.None:
+                    break
+            str key = ""
+            unsafe:
+                key = str_from_raw_utf8(self.buf.ptr.add(koff) as *const u8, klen)
+            usize j = i
+            while(j > 0usize):
+                usize poff = 0usize
+                usize plen = 0usize
+                match(self.offs.get(j - 1usize)):
+                    case Option.Some(v):
+                        poff = v
+                    case Option.None:
+                        break
+                match(self.lens.get(j - 1usize)):
+                    case Option.Some(v):
+                        plen = v
+                    case Option.None:
+                        break
+                str prev = ""
+                unsafe:
+                    prev = str_from_raw_utf8(self.buf.ptr.add(poff) as *const u8, plen)
+                if(str_cmp(prev, key) > 0):
+                    self.offs.set(j, poff)
+                    self.lens.set(j, plen)
+                    j -= 1usize
+                else:
+                    break
+            self.offs.set(j, koff)
+            self.lens.set(j, klen)
+            i += 1usize
+
+    pub fn str join(self, str sep):
+        StringBuilder sb = StringBuilder.new()
+        usize i = 0usize
+        while(i < self.offs.len):
+            if(i > 0usize):
+                sb.push_str(sep)
+            sb.push_str(self.get(i))
+            i += 1usize
+        return sb.to_str()
+
+    pub fn str last(self):
+        if(self.offs.len == 0usize):
+            return ""
+        return self.get(self.offs.len - 1usize)
+
+    pub fn pop(inout self):
+        if(self.offs.len > 0usize):
+            self.offs.pop()
+            self.lens.pop()
+
+// ---- Basic byte/string helpers ----
+
+pub fn u8 byte_at(str s, usize i):
+    Slice[u8] bs = s.as_slice()
+    return bs[i]
+
+pub fn str substr_bytes(str s, usize start, usize end):
+    Slice[u8] bs = s.as_slice()
+    if(start >= end or start >= bs.length):
+        return ""
+    usize stop = end
+    if(stop > bs.length):
+        stop = bs.length
+    unsafe:
+        return str_from_raw_utf8(bs.as_ptr().add(start), stop - start)
+
+pub fn str sha256_hex_bytes(Slice[u8] data):
+    match(sha256(data)):
+        case Result.Ok(d):
+            return to_hex(d.as_slice())
+        case Result.Err(_):
+            return ""
+    return ""
+
+pub fn str sha256_hex_str(str s):
+    return sha256_hex_bytes(s.as_slice())
+
+pub fn str sha256_hex_short(str s, usize n):
+    str h = sha256_hex_str(s)
+    if(h.len() <= n):
+        return move h
+    return substr_bytes(h, 0usize, n)
+
+pub fn str sha256_file_hex(str p):
+    match(read_bytes(p)):
+        case Result.Ok(bs):
+            return sha256_hex_bytes(bs.as_slice())
+        case Result.Err(_):
+            return ""
+    return ""
+
+pub fn bool is_ascii_digit(u8 c):
+    return c >= 48u8 and c <= 57u8
+
+pub fn bool is_ascii_alpha(u8 c):
+    return (c >= 65u8 and c <= 90u8) or (c >= 97u8 and c <= 122u8)
+
+pub fn bool is_ascii_alnum(u8 c):
+    return is_ascii_alpha(c) or is_ascii_digit(c)
+
+pub fn bool is_ident_start(u8 c):
+    return is_ascii_alpha(c) or c == 95u8
+
+pub fn bool is_ident_char(u8 c):
+    return is_ascii_alnum(c) or c == 95u8
+
+pub fn bool is_valid_ident(str s):
+    if(s.len() == 0usize):
+        return false
+    Slice[u8] bs = s.as_slice()
+    if(not is_ident_start(bs[0usize])):
+        return false
+    usize i = 1usize
+    while(i < bs.length):
+        if(not is_ident_char(bs[i])):
+            return false
+        i += 1usize
+    return true
+
+pub fn bool is_valid_hex_lower(str s, usize expected_len):
+    if(s.len() != expected_len):
+        return false
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        bool ok = (c >= 48u8 and c <= 57u8) or (c >= 97u8 and c <= 102u8)
+        if(not ok):
+            return false
+        i += 1usize
+    return true
+
+pub fn bool is_ws(u8 c):
+    return c == 32u8 or c == 9u8 or c == 10u8 or c == 13u8
+
+pub fn str sanitize_ident(str name):
+    StringBuilder sb = StringBuilder.with_capacity(name.len() + 2usize)
+    Slice[u8] bs = name.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(is_ident_char(c)):
+            sb.push_byte(c)
+        else:
+            sb.push_byte(95u8)
+        i += 1usize
+    str out = sb.to_str()
+    if(out.len() == 0usize or is_ascii_digit(byte_at(out, 0usize))):
+        return "t_" + out
+    return move out
+
+pub fn str artha_str_literal(str s):
+    StringBuilder sb = StringBuilder.with_capacity(s.len() + 16usize)
+    sb.push_byte(34u8)
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c == 92u8):
+            sb.push_str("\\\\")
+        elif(c == 34u8):
+            sb.push_str("\\\"")
+        elif(c == 10u8):
+            sb.push_str("\\n")
+        elif(c == 13u8):
+            sb.push_str("\\r")
+        elif(c == 9u8):
+            sb.push_str("\\t")
+        elif(c == 123u8):
+            sb.push_str("\\x7b")
+        elif(c == 125u8):
+            sb.push_str("\\x7d")
+        elif(c < 32u8):
+            sb.push_str("\\x")
+            u8 hi = c >> 4u8
+            u8 lo = c & 15u8
+            if(hi < 10u8):
+                sb.push_byte(48u8 + hi)
+            else:
+                sb.push_byte(87u8 + hi)
+            if(lo < 10u8):
+                sb.push_byte(48u8 + lo)
+            else:
+                sb.push_byte(87u8 + lo)
+        else:
+            sb.push_byte(c)
+        i += 1usize
+    sb.push_byte(34u8)
+    return sb.to_str()
+
+pub fn str escape_c_str_content(str s):
+    StringBuilder sb = StringBuilder.with_capacity(s.len() + 8usize)
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c == 92u8):
+            sb.push_str("\\\\")
+        elif(c == 34u8):
+            sb.push_str("\\\"")
+        else:
+            sb.push_byte(c)
+        i += 1usize
+    return sb.to_str()
+
+pub fn str escape_html(str s):
+    StringBuilder sb = StringBuilder.with_capacity(s.len() + 16usize)
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c == 38u8):
+            sb.push_str("&amp;")
+        elif(c == 60u8):
+            sb.push_str("&lt;")
+        elif(c == 62u8):
+            sb.push_str("&gt;")
+        elif(c == 34u8):
+            sb.push_str("&quot;")
+        elif(c == 39u8):
+            sb.push_str("&#x27;")
+        else:
+            sb.push_byte(c)
+        i += 1usize
+    return sb.to_str()
+
+pub fn str escape_json_str(str s):
+    StringBuilder sb = StringBuilder.with_capacity(s.len() + 8usize)
+    escape_json_string(s, sb)
+    return sb.to_str()
+
+pub fn str u8_to_hex2(u8 b):
+    StringBuilder sb = StringBuilder.with_capacity(2usize)
+    u8 hi = b >> 4u8
+    u8 lo = b & 15u8
+    if(hi < 10u8):
+        sb.push_byte(48u8 + hi)
+    else:
+        sb.push_byte(87u8 + hi)
+    if(lo < 10u8):
+        sb.push_byte(48u8 + lo)
+    else:
+        sb.push_byte(87u8 + lo)
+    return sb.to_str()
+
+pub fn str strip_quotes(str s):
+    str t = trim(s)
+    if(t.len() >= 2usize):
+        u8 first = byte_at(t, 0usize)
+        u8 last = byte_at(t, t.len() - 1usize)
+        if((first == 34u8 and last == 34u8) or (first == 39u8 and last == 39u8)):
+            return substr_bytes(t, 1usize, t.len() - 1usize)
+    return move t
+
+pub fn str strip_trailing_slash(str s):
+    usize end = s.len()
+    Slice[u8] bs = s.as_slice()
+    while(end > 0usize and bs[end - 1usize] == 47u8):
+        end -= 1usize
+    return substr_bytes(s, 0usize, end)
+
+pub fn int str_cmp(str a, str b):
+    Slice[u8] ab = a.as_slice()
+    Slice[u8] bb = b.as_slice()
+    usize n = ab.length
+    if(bb.length < n):
+        n = bb.length
+    usize i = 0usize
+    while(i < n):
+        if(ab[i] < bb[i]):
+            return -1
+        if(ab[i] > bb[i]):
+            return 1
+        i += 1usize
+    if(ab.length < bb.length):
+        return -1
+    if(ab.length > bb.length):
+        return 1
+    return 0
+
+pub fn StrList split_non_empty(str s, str delim):
+    StrList out = StrList.new()
+    Vec[StrSpan] spans = split_spans(s, delim)
+    usize i = 0usize
+    while(i < spans.len):
+        match(spans.get(i)):
+            case Option.Some(sp):
+                str part = trim(substr_span(s, sp))
+                if(part.len() > 0usize):
+                    out.push(part)
+            case Option.None:
+                break
+        i += 1usize
+    return move out
+
+pub fn StrList split_lines_list(str s):
+    StrList out = StrList.new()
+    Vec[StrSpan] spans = split_line_spans(s)
+    usize i = 0usize
+    while(i < spans.len):
+        match(spans.get(i)):
+            case Option.Some(sp):
+                out.push(substr_span(s, sp))
+            case Option.None:
+                break
+        i += 1usize
+    return move out
+
+pub fn StrList split_ws_list(str s):
+    StrList out = StrList.new()
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        while(i < bs.length and is_ws(bs[i])):
+            i += 1usize
+        usize start = i
+        while(i < bs.length and not is_ws(bs[i])):
+            i += 1usize
+        if(i > start):
+            out.push(substr_bytes(s, start, i))
+    return move out
+
+pub fn int levenshtein(str a, str b):
+    Slice[u8] ab = a.as_slice()
+    Slice[u8] bb = b.as_slice()
+    usize n = ab.length
+    usize m = bb.length
+    if(n == 0usize):
+        return m as int
+    if(m == 0usize):
+        return n as int
+    Vec[int] prev = Vec::[int].with_capacity(m + 1usize)
+    Vec[int] cur = Vec::[int].with_capacity(m + 1usize)
+    usize j = 0usize
+    while(j <= m):
+        prev.push(j as int)
+        cur.push(0)
+        j += 1usize
+    usize i = 0usize
+    while(i < n):
+        cur.set(0usize, (i + 1usize) as int)
+        j = 0usize
+        while(j < m):
+            int cost = 1
+            if(ab[i] == bb[j]):
+                cost = 0
+            int del_v = 999
+            int ins_v = 999
+            int sub_v = 999
+            match(prev.get(j + 1usize)):
+                case Option.Some(v):
+                    del_v = v + 1
+                case Option.None:
+                    del_v = 999
+            match(cur.get(j)):
+                case Option.Some(v):
+                    ins_v = v + 1
+                case Option.None:
+                    ins_v = 999
+            match(prev.get(j)):
+                case Option.Some(v):
+                    sub_v = v + cost
+                case Option.None:
+                    sub_v = 999
+            int best = del_v
+            if(ins_v < best):
+                best = ins_v
+            if(sub_v < best):
+                best = sub_v
+            cur.set(j + 1usize, best)
+            j += 1usize
+        j = 0usize
+        while(j <= m):
+            match(cur.get(j)):
+                case Option.Some(v):
+                    prev.set(j, v)
+                case Option.None:
+                    break
+            j += 1usize
+        i += 1usize
+    match(prev.get(m)):
+        case Option.Some(v):
+            return v
+        case Option.None:
+            return 999
+    return 999
+
+pub fn str closest_match(str name, StrList candidates, int max_dist):
+    str low = to_ascii_lower(name)
+    str best = ""
+    int best_d = max_dist + 1
+    usize i = 0usize
+    while(i < candidates.len()):
+        str c = candidates.get(i)
+        int d = levenshtein(low, to_ascii_lower(c))
+        if(d < best_d or (d == best_d and d <= max_dist and (best.len() == 0usize or str_cmp(c, best) < 0))):
+            best_d = d
+            best = move c
+        i += 1usize
+    if(best.len() > 0usize):
+        return move best
+    int sub_hits = 0
+    str sub_match = ""
+    i = 0usize
+    while(i < candidates.len()):
+        str c = candidates.get(i)
+        str cl = to_ascii_lower(c)
+        if(cl.len() >= 3usize and (contains(low, cl) or contains(cl, low))):
+            sub_hits += 1
+            sub_match = move c
+        i += 1usize
+    if(sub_hits == 1):
+        return move sub_match
+    return ""
+
+// ---- Strict TOML helpers ----
+
+pub fn str toml_entry_key(TomlDoc doc, TomlEntry ent):
+    unsafe:
+        return str_from_raw_utf8(doc.text.ptr.add(ent.key_start) as *const u8, ent.key_len)
+
+pub fn StrList toml_table_keys(TomlDoc doc, usize table_idx):
+    StrList out = StrList.new()
+    match(doc.nodes.get(table_idx)):
+        case Option.Some(n):
+            match(n.kind):
+                case TomlKind.Table:
+                    usize i = 0usize
+                    while(i < n.len):
+                        match(doc.entries.get(n.start_idx + i)):
+                            case Option.Some(ent):
+                                out.push(toml_entry_key(doc, ent))
+                            case Option.None:
+                                break
+                        i += 1usize
+                default:
+                    return move out
+        case Option.None:
+            return move out
+    out.sort()
+    return move out
+
+pub fn str toml_get_str_or(TomlDoc doc, usize table_idx, str key, str fallback):
+    match(doc.table_get(table_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_str(vidx)):
+                case Option.Some(s):
+                    return move s
+                case Option.None:
+                    return clone_str(fallback)
+        case Option.None:
+            return clone_str(fallback)
+    return clone_str(fallback)
+
+pub fn i64 toml_get_i64_or(TomlDoc doc, usize table_idx, str key, i64 fallback):
+    match(doc.table_get(table_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_i64(vidx)):
+                case Option.Some(v):
+                    return v
+                case Option.None:
+                    return fallback
+        case Option.None:
+            return fallback
+    return fallback
+
+pub fn bool toml_get_bool_or(TomlDoc doc, usize table_idx, str key, bool fallback):
+    match(doc.table_get(table_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_bool(vidx)):
+                case Option.Some(v):
+                    return v
+                case Option.None:
+                    return fallback
+        case Option.None:
+            return fallback
+    return fallback
+
+pub fn StrList toml_get_str_list(TomlDoc doc, usize table_idx, str key):
+    StrList out = StrList.new()
+    match(doc.table_get(table_idx, key)):
+        case Option.Some(aidx):
+            usize alen = doc.array_len(aidx)
+            usize i = 0usize
+            while(i < alen):
+                match(doc.array_get(aidx, i)):
+                    case Option.Some(eidx):
+                        match(doc.as_str(eidx)):
+                            case Option.Some(s):
+                                out.push(s)
+                            case Option.None:
+                                i += 1usize
+                                continue
+                    case Option.None:
+                        break
+                i += 1usize
+        case Option.None:
+            return move out
+    return move out
+
+pub fn bool toml_is_table(TomlDoc doc, usize idx):
+    match(doc.nodes.get(idx)):
+        case Option.Some(n):
+            match(n.kind):
+                case TomlKind.Table:
+                    return true
+                default:
+                    return false
+        case Option.None:
+            return false
+    return false
+
+pub fn bool toml_is_str(TomlDoc doc, usize idx):
+    match(doc.nodes.get(idx)):
+        case Option.Some(n):
+            match(n.kind):
+                case TomlKind.String:
+                    return true
+                default:
+                    return false
+        case Option.None:
+            return false
+    return false
+
+// ---- JSON helpers ----
+
+pub fn str json_entry_key(JsonDoc doc, JsonEntry ent):
+    unsafe:
+        return str_from_raw_utf8(doc.text.ptr.add(ent.key_start) as *const u8, ent.key_len)
+
+pub fn StrList json_object_keys(JsonDoc doc, usize obj_idx):
+    StrList out = StrList.new()
+    match(doc.nodes.get(obj_idx)):
+        case Option.Some(n):
+            match(n.kind):
+                case JsonKind.Object:
+                    usize i = 0usize
+                    while(i < n.child_len):
+                        match(doc.entries.get(n.child_start + i)):
+                            case Option.Some(ent):
+                                out.push(json_entry_key(doc, ent))
+                            case Option.None:
+                                break
+                        i += 1usize
+                default:
+                    return move out
+        case Option.None:
+            return move out
+    return move out
+
+pub fn str json_get_str_or(JsonDoc doc, usize obj_idx, str key, str fallback):
+    match(doc.object_get(obj_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_str(vidx)):
+                case Option.Some(s):
+                    return move s
+                case Option.None:
+                    return clone_str(fallback)
+        case Option.None:
+            return clone_str(fallback)
+    return clone_str(fallback)
+
+pub fn i64 json_get_i64_or(JsonDoc doc, usize obj_idx, str key, i64 fallback):
+    match(doc.object_get(obj_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_i64(vidx)):
+                case Option.Some(v):
+                    return v
+                case Option.None:
+                    return fallback
+        case Option.None:
+            return fallback
+    return fallback
+
+pub fn bool json_get_bool_or(JsonDoc doc, usize obj_idx, str key, bool fallback):
+    match(doc.object_get(obj_idx, key)):
+        case Option.Some(vidx):
+            match(doc.as_bool(vidx)):
+                case Option.Some(v):
+                    return v
+                case Option.None:
+                    return fallback
+        case Option.None:
+            return fallback
+    return fallback
+
+// ---- Directory walking helper ----
+
+fn walk_files_inner(str cur, inout StrList out):
+    match(DirIter.open(cur)):
+        case Result.Err(_):
+            return
+        case Result.Ok(it_val):
+            DirIter it = move it_val
+            loop:
+                match(it.next_name()):
+                    case Result.Err(_):
+                        break
+                    case Result.Ok(opt):
+                        match(opt):
+                            case Option.None:
+                                break
+                            case Option.Some(name):
+                                if(name == "." or name == ".."):
+                                    continue
+                                str full = join(cur, name)
+                                match(symlink_metadata(full)):
+                                    case Result.Ok(md):
+                                        if(md.is_dir()):
+                                            walk_files_inner(full, out)
+                                        elif(md.is_file()):
+                                            out.push(full)
+                                    case Result.Err(_):
+                                        continue
+
+pub fn StrList list_files_recursive(str dir):
+    StrList out = StrList.new()
+    if(exists(dir)):
+        walk_files_inner(dir, out)
+    out.sort()
+    return move out
+
+pub fn StrList list_dir_files_with_suffix(str dir, str suffix):
+    StrList out = StrList.new()
+    match(DirIter.open(dir)):
+        case Result.Err(_):
+            return move out
+        case Result.Ok(it_val):
+            DirIter it = move it_val
+            loop:
+                match(it.next_name()):
+                    case Result.Err(_):
+                        break
+                    case Result.Ok(opt):
+                        match(opt):
+                            case Option.None:
+                                break
+                            case Option.Some(name):
+                                if(name == "." or name == ".."):
+                                    continue
+                                if(ends_with(name, suffix)):
+                                    str full = join(dir, name)
+                                    match(metadata(full)):
+                                        case Result.Ok(md):
+                                            if(md.is_file()):
+                                                out.push(full)
+                                        case Result.Err(_):
+                                            continue
+    out.sort()
+    return move out
+
+pub fn str relative_to(str base, str full):
+    str nb = strip_trailing_slash(base)
+    if(starts_with(full, nb + "/")):
+        return substr_bytes(full, nb.len() + 1usize, full.len())
+    return clone_str(full)
+
+// ---- Strict unit parsers (manifest & replay) ----
+
+pub fn Result[i64, str] parse_size_bytes(str raw):
+    return size_with_limit(raw,268435456i64)
+
+pub fn Result[i64, str] size_with_limit(str raw, i64 cap):
+    str t = trim(raw)
+    if(t.len() == 0usize):
+        return Result::[i64, str].Err("empty size value")
+    Slice[u8] bs = t.as_slice()
+    usize i = 0usize
+    while(i < bs.length and is_ascii_digit(bs[i])):
+        i += 1usize
+    if(i == 0usize):
+        return Result::[i64, str].Err("invalid size format '{raw}'")
+    str num_s = substr_bytes(t, 0usize, i)
+    str unit = to_ascii_lower(trim(substr_bytes(t, i, bs.length)))
+    i64 num = 0i64
+    match(to_i64(num_s)):
+        case Result.Ok(v):
+            num = v
+        case Result.Err(_):
+            return Result::[i64, str].Err("invalid size integer in '{raw}'")
+    i64 mult = 0i64
+    if(unit == "" or unit == "b"):
+        mult = 1i64
+    elif(unit == "kb"):
+        mult = 1000i64
+    elif(unit == "mb"):
+        mult = 1000000i64
+    elif(unit == "gb"):
+        mult = 1000000000i64
+    elif(unit == "kib"):
+        mult = 1024i64
+    elif(unit == "mib"):
+        mult = 1048576i64
+    elif(unit == "gib"):
+        mult = 1073741824i64
+    else:
+        return Result::[i64, str].Err("unknown size unit '{unit}' in '{raw}'")
+    if(num <= 0i64 or num > cap / mult):
+        return Result::[i64, str].Err("size '{raw}' out of allowed bounds (1..{cap} bytes)")
+    i64 val = num * mult
+    if(val <= 0i64 or val > cap):
+        return Result::[i64, str].Err("size '{raw}' out of allowed bounds (1..{cap} bytes)")
+    return Result::[i64, str].Ok(val)
+
+pub fn Result[i64, str] parse_duration_ms(str raw):
+    str t = trim(raw)
+    if(t.len() == 0usize):
+        return Result::[i64, str].Err("empty duration value")
+    Slice[u8] bs = t.as_slice()
+    usize i = 0usize
+    while(i < bs.length and is_ascii_digit(bs[i])):
+        i += 1usize
+    if(i == 0usize):
+        return Result::[i64, str].Err("invalid duration format '{raw}'")
+    str num_s = substr_bytes(t, 0usize, i)
+    str unit = to_ascii_lower(trim(substr_bytes(t, i, bs.length)))
+    i64 num = 0i64
+    match(to_i64(num_s)):
+        case Result.Ok(v):
+            num = v
+        case Result.Err(_):
+            return Result::[i64, str].Err("invalid duration integer in '{raw}'")
+    i64 mult = 0i64
+    if(unit == "ms"):
+        mult = 1i64
+    elif(unit == "s"):
+        mult = 1000i64
+    elif(unit == "m"):
+        mult = 60000i64
+    else:
+        return Result::[i64, str].Err("invalid duration format '{raw}'")
+    if(num <= 0i64 or num > 300000i64 / mult):
+        return Result::[i64, str].Err("duration '{raw}' out of allowed bounds (1..300000 ms)")
+    return Result::[i64, str].Ok(num * mult)
+
+pub fn str guess_mime_type(str rel_path):
+    str low = to_ascii_lower(rel_path)
+    if(ends_with(low, ".html") or ends_with(low, ".htm")):
+        return "text/html"
+    if(ends_with(low, ".css")):
+        return "text/css"
+    if(ends_with(low, ".js") or ends_with(low, ".mjs")):
+        return "text/javascript"
+    if(ends_with(low, ".json")):
+        return "application/json"
+    if(ends_with(low, ".svg")):
+        return "image/svg+xml"
+    if(ends_with(low, ".png")):
+        return "image/png"
+    if(ends_with(low, ".jpg") or ends_with(low, ".jpeg")):
+        return "image/jpeg"
+    if(ends_with(low, ".webp")):
+        return "image/webp"
+    if(ends_with(low, ".ico")):
+        return "image/vnd.microsoft.icon"
+    if(ends_with(low, ".woff2")):
+        return "font/woff2"
+    if(ends_with(low, ".woff")):
+        return "font/woff"
+    if(ends_with(low, ".txt")):
+        return "text/plain"
+    if(ends_with(low, ".xml")):
+        return "application/xml"
+    if(ends_with(low, ".wasm")):
+        return "application/wasm"
+    return "application/octet-stream"
+
+pub fn Result[(), str] write_private_file(str dest_path, Slice[u8] data):
+    str parent_dir = parent(dest_path)
+    if(parent_dir.len() > 0usize):
+        match(create_dir_all(parent_dir)):
+            case Result.Ok(_):
+                int _ok = 0
+            case Result.Err(e):
+                return Result::[(), str].Err("mkdir failed: {io_error_message(e)}")
+    // stdlib uses a unique sibling mkstemp (0600), flush and rename.
+    match(atomic_write_bytes(dest_path, data)):
+        case Result.Err(e):
+            return Result::[(), str].Err("write failed: {io_error_message(e)}")
+        case Result.Ok(_):
+            return Result::[(), str].Ok(())
+    return Result::[(), str].Err("write failed")
+
+pub fn bool str_list_contains(StrList xs, str needle):
+    return xs.contains(needle)
+
+pub fn str_list_sort(inout StrList xs):
+    xs.sort()
+
+pub fn str str_list_join(StrList xs, str sep):
+    return xs.join(sep)
+
+pub fn bool bounded_regular(str path, u64 cap):
+    match(symlink_metadata(path)):
+        case Result.Ok(md):
+            return md.is_file() and md.size <= cap
+        case Result.Err(_):
+            return false
+    return false

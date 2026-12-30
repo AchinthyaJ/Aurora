@@ -1,5 +1,5 @@
 /* Aurora Replay Phase 3 native recording core (ADR-020). GTK-free: window integration lives in
- * aurora_fusion.c. Screenshot bytes never reach disk unless the Python sanitiser accepted them. */
+ * aurora_fusion.c. Screenshot bytes never reach disk unless the sanitiser accepted them. */
 #ifndef AURORA_REPLAY_UI_H
 #define AURORA_REPLAY_UI_H
 
@@ -36,6 +36,8 @@ typedef struct {
     const char *send_script;    /* absolute path of replay_send.py */
     int32_t auto_send;          /* 1 only when the developer turned on [replay] auto_send (ADR-020 amendment) */
     const char *report_url;     /* validated https:// endpoint, or NULL */
+    int32_t disable_shots;
+    int32_t disable_note;
 } AuroraReplayConfig;
 
 typedef struct {
@@ -45,11 +47,14 @@ typedef struct {
     uint32_t events;
     uint32_t shots;
     uint32_t dropped_events;
+    uint32_t samples;
     uint32_t refused_shots;
 } AuroraReplaySession;
 
 /* Classifies a key press. Only the focused application window reports key presses, so no global hook exists. */
 int32_t aurora_replay_match(const AuroraReplayConfig *cfg, uint32_t keyval, uint32_t state, int32_t *action);
+
+void aurora_replay_sample(AuroraReplaySession *s);
 
 /* Starts a session: creates a 0700 directory under session_root and an empty 0600 events log. */
 int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySession *s);
@@ -57,11 +62,11 @@ int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySe
 /* Appends one event as a JSON line. kind/status are restricted to fixed vocabularies; detail is sanitised. */
 int32_t aurora_replay_event(AuroraReplaySession *s, const char *kind, const char *status, const char *detail);
 
-/* Sends PNG bytes through the Python sanitiser; stores its output as shot-NNN.png (0600) only on success. */
+/* Sends PNG bytes through the sanitiser; stores its output as shot-NNN.png (0600) only on success. */
 int32_t aurora_replay_store_shot(const AuroraReplayConfig *cfg, AuroraReplaySession *s,
                                  const uint8_t *png, size_t len);
 
-/* Stops recording and keeps the directory for review (finalisation happens in Python). */
+/* Stops recording and keeps the directory for review (finalisation runs in a separate helper). */
 void aurora_replay_session_stop(AuroraReplaySession *s);
 
 /* Writes the optional user note to description.txt (0600). Cleaned and size-limited to 4000 bytes. */

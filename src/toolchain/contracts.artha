@@ -1,0 +1,1375 @@
+// Aurora Contracts — explicit public DTO validator & deterministic full-stack code generator.
+// Replaces src/cli/contracts.py with zero Python dependency.
+// Uses MVS-safe flat StrList + Copy-element Vec stores (zero non-Copy Vec instantiations).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.toml as toml
+import artha.toml (TomlDoc, toml_error_format)
+import artha.json as json
+import artha.json (JsonWriter)
+import util
+
+pub struct ContractSet:
+    // Types (indexed 0..n_types)
+    pub StrList type_names
+    pub StrList type_descs
+    pub StrList type_sources
+    pub Vec[usize] type_field_start
+    pub Vec[usize] type_field_len
+    // Fields (indexed 0..n_fields)
+    pub StrList f_names
+    pub StrList f_types
+    pub Vec[bool] f_required
+    pub Vec[bool] f_secret
+    pub Vec[bool] f_private
+    pub Vec[bool] f_has_min_len
+    pub Vec[i64] f_min_len
+    pub Vec[bool] f_has_max_len
+    pub Vec[i64] f_max_len
+    pub Vec[bool] f_has_min
+    pub Vec[i64] f_min
+    pub Vec[bool] f_has_max
+    pub Vec[i64] f_max
+    // Endpoints (indexed 0..n_eps)
+    pub StrList ep_names
+    pub StrList ep_methods
+    pub StrList ep_paths
+    pub StrList ep_reqs
+    pub StrList ep_resps
+    pub StrList ep_descs
+    pub StrList ep_sources
+    pub Vec[bool] ep_auth
+    pub Vec[usize] ep_param_start
+    pub Vec[usize] ep_param_len
+    // Endpoint params
+    pub StrList p_names
+    pub StrList p_types
+
+impl ContractSet:
+    pub fn Self new():
+        return ContractSet(
+            type_names: StrList.new(),
+            type_descs: StrList.new(),
+            type_sources: StrList.new(),
+            type_field_start: Vec::[usize].new(),
+            type_field_len: Vec::[usize].new(),
+            f_names: StrList.new(),
+            f_types: StrList.new(),
+            f_required: Vec::[bool].new(),
+            f_secret: Vec::[bool].new(),
+            f_private: Vec::[bool].new(),
+            f_has_min_len: Vec::[bool].new(),
+            f_min_len: Vec::[i64].new(),
+            f_has_max_len: Vec::[bool].new(),
+            f_max_len: Vec::[i64].new(),
+            f_has_min: Vec::[bool].new(),
+            f_min: Vec::[i64].new(),
+            f_has_max: Vec::[bool].new(),
+            f_max: Vec::[i64].new(),
+            ep_names: StrList.new(),
+            ep_methods: StrList.new(),
+            ep_paths: StrList.new(),
+            ep_reqs: StrList.new(),
+            ep_resps: StrList.new(),
+            ep_descs: StrList.new(),
+            ep_sources: StrList.new(),
+            ep_auth: Vec::[bool].new(),
+            ep_param_start: Vec::[usize].new(),
+            ep_param_len: Vec::[usize].new(),
+            p_names: StrList.new(),
+            p_types: StrList.new()
+        )
+    pub fn usize n_types(self):
+        return self.type_names.len()
+    pub fn usize n_endpoints(self):
+        return self.ep_names.len()
+
+fn usize u_at(Vec[usize] v, usize i):
+    match(v.get(i)):
+        case Option.Some(x):
+            return x
+        case Option.None:
+            return 0usize
+    return 0usize
+
+fn bool b_at(Vec[bool] v, usize i):
+    match(v.get(i)):
+        case Option.Some(x):
+            return x
+        case Option.None:
+            return false
+    return false
+
+fn i64 i_at(Vec[i64] v, usize i):
+    match(v.get(i)):
+        case Option.Some(x):
+            return x
+        case Option.None:
+            return 0i64
+    return 0i64
+
+pub fn bool is_primitive_type(str t):
+    return t == "str" or t == "bool" or t == "i32" or t == "i64" or t == "u32" or t == "u64" or t == "int" or t == "f64"
+
+pub fn bool is_sensitive_name(str name):
+    str low = to_ascii_lower(name)
+    if(low == "password" or low == "passwd" or low == "password_hash" or low == "secret" or low == "api_key" or low == "apikey" or low == "private_key" or low == "access_token" or low == "refresh_token" or low == "session_token" or low == "credential" or low == "credentials" or low == "ssn" or low == "token_hash"):
+        return true
+    return contains(low, "password") or contains(low, "secret") or contains(low, "private_key") or contains(low, "api_key") or contains(low, "token_hash")
+
+pub struct UnwrappedType:
+    pub str base
+    pub bool is_opt
+    pub bool is_list
+
+pub fn UnwrappedType unwrap_type(str type_name):
+    str t = trim(type_name)
+    bool is_opt = false
+    bool is_list = false
+    if(starts_with(t, "Option[") and ends_with(t, "]")):
+        is_opt = true
+        t = trim(substr_bytes(t, 7usize, t.len() - 1usize))
+    if(ends_with(t, "[]")):
+        is_list = true
+        t = trim(substr_bytes(t, 0usize, t.len() - 2usize))
+    return UnwrappedType(base: move t, is_opt: is_opt, is_list: is_list)
+
+fn Option[usize] find_type_idx(ContractSet cset, str name):
+    usize i = 0usize
+    while(i < cset.n_types()):
+        if(cset.type_names.get(i) == name):
+            return Option::[usize].Some(i)
+        i += 1usize
+    return Option::[usize].None
+
+fn Option[usize] find_field_idx(ContractSet cset, usize tidx, str fname):
+    usize st = u_at(cset.type_field_start, tidx)
+    usize ln = u_at(cset.type_field_len, tidx)
+    usize i = 0usize
+    while(i < ln):
+        if(cset.f_names.get(st + i) == fname):
+            return Option::[usize].Some(st + i)
+        i += 1usize
+    return Option::[usize].None
+
+fn StrList known_type_names(ContractSet cset):
+    StrList out = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_types()):
+        out.push(cset.type_names.get(i))
+        i += 1usize
+    out.push("bool")
+    out.push("f64")
+    out.push("i32")
+    out.push("i64")
+    out.push("int")
+    out.push("str")
+    out.push("u32")
+    out.push("u64")
+    out.sort()
+    return move out
+
+fn StrList extract_path_params(str path):
+    StrList out = StrList.new()
+    Slice[u8] bs = path.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        if(bs[i] == 58u8):
+            i += 1usize
+            usize start = i
+            if(i < bs.length and is_ident_start(bs[i])):
+                i += 1usize
+                while(i < bs.length and is_ident_char(bs[i])):
+                    i += 1usize
+                str p = substr_bytes(path, start, i)
+                if(not out.contains(p)):
+                    out.push(p)
+        else:
+            i += 1usize
+    out.sort()
+    return move out
+
+fn bool is_valid_method(str m):
+    return m == "GET" or m == "HEAD" or m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" or m == "OPTIONS"
+
+fn str fmt_err(str file, i64 line, i64 col, str msg, str expr, str sugg):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("Contract error in {file}:{line}:{col}.")
+    if(expr.len() > 0usize):
+        sb.push_str("\nExpression: {expr}")
+    sb.push_str("\n{msg}")
+    if(sugg.len() > 0usize):
+        sb.push_str("\nDid you mean '{sugg}'?")
+    return sb.to_str()
+
+fn bool check_type_exists(ContractSet cset, str type_name, str loc_desc, str src, inout StrList diags):
+    UnwrappedType u = unwrap_type(type_name)
+    if(is_primitive_type(u.base)):
+        return true
+    match(find_type_idx(cset, u.base)):
+        case Option.Some(_):
+            return true
+        case Option.None:
+            str sugg = closest_match(u.base, known_type_names(cset), 3)
+            diags.push(fmt_err(src, 1i64, 1i64, "unknown type '{u.base}' referenced in {loc_desc}", type_name, sugg))
+            return false
+    return false
+
+fn StrList response_types_from(ContractSet cset, str start_name):
+    UnwrappedType u0 = unwrap_type(start_name)
+    StrList visited = StrList.new()
+    StrList stack = StrList.new()
+    stack.push(u0.base)
+    while(stack.len() > 0usize):
+        str cur = stack.last()
+        stack.pop()
+        if(visited.contains(cur)):
+            continue
+        match(find_type_idx(cset, cur)):
+            case Option.None:
+                continue
+            case Option.Some(tidx):
+                visited.push(cur)
+                usize st = u_at(cset.type_field_start, tidx)
+                usize ln = u_at(cset.type_field_len, tidx)
+                usize j = 0usize
+                while(j < ln):
+                    UnwrappedType fu = unwrap_type(cset.f_types.get(st + j))
+                    match(find_type_idx(cset, fu.base)):
+                        case Option.Some(_):
+                            stack.push(fu.base)
+                        case Option.None:
+                            int _n = 0
+                    j += 1usize
+    visited.sort()
+    return move visited
+
+pub struct LoadContractsResult:
+    pub ContractSet cset
+    pub StrList diags
+
+pub fn LoadContractsResult load_contracts(str contracts_dir):
+    ContractSet cset = ContractSet.new()
+    StrList diags = StrList.new()
+    if(not exists(contracts_dir)):
+        return LoadContractsResult(cset: move cset, diags: move diags)
+    StrList files = list_dir_files_with_suffix(contracts_dir, ".contracts.toml")
+    usize fi = 0usize
+    while(fi < files.len()):
+        str path = files.get(fi)
+        fi += 1usize
+        str text = ""
+        match(read(path)):
+            case Result.Ok(t):
+                text = move t
+            case Result.Err(e):
+                diags.push(fmt_err(path, 1i64, 1i64, "failed to read contract file: {io_error_message(e)}", "", ""))
+                continue
+        TomlDoc doc = TomlDoc.empty()
+        match(toml.parse(text)):
+            case Result.Ok(d):
+                doc = move d
+            case Result.Err(e):
+                diags.push(fmt_err(path, 1i64, 1i64, "invalid contract TOML: {toml_error_format(e)}", "", ""))
+                continue
+
+        match(doc.table_get(doc.root, "types")):
+            case Option.Some(types_idx):
+                StrList tkeys = toml_table_keys(doc, types_idx)
+                usize ti = 0usize
+                while(ti < tkeys.len()):
+                    str tname = tkeys.get(ti)
+                    ti += 1usize
+                    if(cset.type_names.contains(tname)):
+                        diags.push(fmt_err(path, 1i64, 1i64, "duplicate contract type '{tname}'", "", ""))
+                        continue
+                    if(not is_valid_ident(tname)):
+                        diags.push(fmt_err(path, 1i64, 1i64, "invalid type identifier '{tname}'", "", ""))
+                        continue
+                    match(doc.table_get(types_idx, tname)):
+                        case Option.Some(tdata_idx):
+                            usize fstart = cset.f_names.len()
+                            usize flen = 0usize
+                            match(doc.table_get(tdata_idx, "fields")):
+                                case Option.Some(f_table):
+                                    StrList fkeys = toml_table_keys(doc, f_table)
+                                    usize fki = 0usize
+                                    while(fki < fkeys.len()):
+                                        str fname = fkeys.get(fki)
+                                        fki += 1usize
+                                        if(not is_valid_ident(fname)):
+                                            diags.push(fmt_err(path, 1i64, 1i64, "invalid field name '{fname}' in '{tname}'", "", ""))
+                                            continue
+                                        match(doc.table_get(f_table, fname)):
+                                            case Option.Some(fv_idx):
+                                                str ft = ""
+                                                bool req = true
+                                                bool sec = false
+                                                bool priv = false
+                                                bool hml = false
+                                                i64 ml = 0i64
+                                                bool hxl = false
+                                                i64 xl = 0i64
+                                                bool hmn = false
+                                                i64 mn = 0i64
+                                                bool hmx = false
+                                                i64 mx = 0i64
+                                                if(toml_is_str(doc, fv_idx)):
+                                                    match(doc.as_str(fv_idx)):
+                                                        case Option.Some(s):
+                                                            ft = move s
+                                                        case Option.None:
+                                                            ft = ""
+                                                elif(toml_is_table(doc, fv_idx)):
+                                                    ft = toml_get_str_or(doc, fv_idx, "type", "")
+                                                    req = toml_get_bool_or(doc, fv_idx, "required", true)
+                                                    sec = toml_get_bool_or(doc, fv_idx, "secret", false)
+                                                    priv = toml_get_bool_or(doc, fv_idx, "private", false)
+                                                    match(doc.table_get(fv_idx, "min_len")):
+                                                        case Option.Some(vi):
+                                                            match(doc.as_i64(vi)):
+                                                                case Option.Some(v):
+                                                                    hml = true
+                                                                    ml = v
+                                                                case Option.None:
+                                                                    int _a = 0
+                                                        case Option.None:
+                                                            int _b = 0
+                                                    match(doc.table_get(fv_idx, "max_len")):
+                                                        case Option.Some(vi):
+                                                            match(doc.as_i64(vi)):
+                                                                case Option.Some(v):
+                                                                    hxl = true
+                                                                    xl = v
+                                                                case Option.None:
+                                                                    int _c = 0
+                                                        case Option.None:
+                                                            int _d = 0
+                                                    match(doc.table_get(fv_idx, "minimum")):
+                                                        case Option.Some(vi):
+                                                            match(doc.as_i64(vi)):
+                                                                case Option.Some(v):
+                                                                    hmn = true
+                                                                    mn = v
+                                                                case Option.None:
+                                                                    int _e = 0
+                                                        case Option.None:
+                                                            int _f = 0
+                                                    match(doc.table_get(fv_idx, "maximum")):
+                                                        case Option.Some(vi):
+                                                            match(doc.as_i64(vi)):
+                                                                case Option.Some(v):
+                                                                    hmx = true
+                                                                    mx = v
+                                                                case Option.None:
+                                                                    int _g = 0
+                                                        case Option.None:
+                                                            int _h = 0
+                                                if(ft.len() == 0usize):
+                                                    diags.push(fmt_err(path, 1i64, 1i64, "field '{tname}.{fname}' is missing a type", "", ""))
+                                                cset.f_names.push(fname)
+                                                cset.f_types.push(ft)
+                                                cset.f_required.push(req)
+                                                cset.f_secret.push(sec)
+                                                cset.f_private.push(priv)
+                                                cset.f_has_min_len.push(hml)
+                                                cset.f_min_len.push(ml)
+                                                cset.f_has_max_len.push(hxl)
+                                                cset.f_max_len.push(xl)
+                                                cset.f_has_min.push(hmn)
+                                                cset.f_min.push(mn)
+                                                cset.f_has_max.push(hmx)
+                                                cset.f_max.push(mx)
+                                                flen += 1usize
+                                            case Option.None:
+                                                continue
+                                case Option.None:
+                                    int _nf = 0
+                            cset.type_names.push(tname)
+                            cset.type_descs.push(toml_get_str_or(doc, tdata_idx, "description", ""))
+                            cset.type_sources.push(path)
+                            cset.type_field_start.push(fstart)
+                            cset.type_field_len.push(flen)
+                        case Option.None:
+                            continue
+            case Option.None:
+                int _nt = 0
+
+        match(doc.table_get(doc.root, "endpoints")):
+            case Option.Some(eps_idx):
+                StrList ekeys = toml_table_keys(doc, eps_idx)
+                usize ei = 0usize
+                while(ei < ekeys.len()):
+                    str ename = ekeys.get(ei)
+                    ei += 1usize
+                    if(cset.ep_names.contains(ename)):
+                        diags.push(fmt_err(path, 1i64, 1i64, "duplicate endpoint '{ename}'", "", ""))
+                        continue
+                    match(doc.table_get(eps_idx, ename)):
+                        case Option.Some(edata_idx):
+                            usize pstart = cset.p_names.len()
+                            usize plen = 0usize
+                            match(doc.table_get(edata_idx, "params")):
+                                case Option.Some(pt_idx):
+                                    StrList pkeys = toml_table_keys(doc, pt_idx)
+                                    usize pi = 0usize
+                                    while(pi < pkeys.len()):
+                                        str pk = pkeys.get(pi)
+                                        pi += 1usize
+                                        cset.p_names.push(pk)
+                                        cset.p_types.push(toml_get_str_or(doc, pt_idx, pk, ""))
+                                        plen += 1usize
+                                case Option.None:
+                                    int _np = 0
+                            cset.ep_names.push(ename)
+                            cset.ep_methods.push(to_ascii_upper(toml_get_str_or(doc, edata_idx, "method", "GET")))
+                            cset.ep_paths.push(toml_get_str_or(doc, edata_idx, "path", ""))
+                            cset.ep_reqs.push(toml_get_str_or(doc, edata_idx, "request", ""))
+                            cset.ep_resps.push(toml_get_str_or(doc, edata_idx, "response", ""))
+                            cset.ep_descs.push(toml_get_str_or(doc, edata_idx, "description", ""))
+                            cset.ep_sources.push(path)
+                            cset.ep_auth.push(toml_get_bool_or(doc, edata_idx, "auth_required", false))
+                            cset.ep_param_start.push(pstart)
+                            cset.ep_param_len.push(plen)
+                        case Option.None:
+                            continue
+            case Option.None:
+                int _ne = 0
+
+    // Validate types & fields
+    usize ti = 0usize
+    while(ti < cset.n_types()):
+        str tname = cset.type_names.get(ti)
+        str tsrc = cset.type_sources.get(ti)
+        usize st = u_at(cset.type_field_start, ti)
+        usize ln = u_at(cset.type_field_len, ti)
+        usize j = 0usize
+        while(j < ln):
+            usize fidx = st + j
+            str fname = cset.f_names.get(fidx)
+            str ftype = cset.f_types.get(fidx)
+            check_type_exists(cset, ftype, "{tname}.{fname}", tsrc, diags)
+            UnwrappedType u = unwrap_type(ftype)
+            if(u.is_opt and b_at(cset.f_required, fidx)):
+                diags.push(fmt_err(tsrc, 1i64, 1i64, "optional field '{tname}.{fname}' ({ftype}) cannot be marked required = true", ftype, ""))
+            if(b_at(cset.f_has_min_len, fidx) and b_at(cset.f_has_max_len, fidx) and i_at(cset.f_min_len, fidx) > i_at(cset.f_max_len, fidx)):
+                diags.push(fmt_err(tsrc, 1i64, 1i64, "field '{tname}.{fname}' has min_len > max_len", "", ""))
+            j += 1usize
+        ti += 1usize
+
+    // Validate endpoints & block secret/private fields in responses
+    usize ei = 0usize
+    while(ei < cset.n_endpoints()):
+        str ename = cset.ep_names.get(ei)
+        str emeth = cset.ep_methods.get(ei)
+        str epath = cset.ep_paths.get(ei)
+        str ereq = cset.ep_reqs.get(ei)
+        str eresp = cset.ep_resps.get(ei)
+        str esrc = cset.ep_sources.get(ei)
+        if(not is_valid_method(emeth)):
+            diags.push(fmt_err(esrc, 1i64, 1i64, "invalid HTTP method '{emeth}' in endpoint '{ename}'", "", ""))
+        if(not starts_with(epath, "/")):
+            diags.push(fmt_err(esrc, 1i64, 1i64, "endpoint path '{epath}' must start with '/'", "", ""))
+        StrList path_params = extract_path_params(epath)
+        usize pst = u_at(cset.ep_param_start, ei)
+        usize pln = u_at(cset.ep_param_len, ei)
+        StrList decl_params = StrList.new()
+        usize pi = 0usize
+        while(pi < pln):
+            str pn = cset.p_names.get(pst + pi)
+            decl_params.push(pn)
+            check_type_exists(cset, cset.p_types.get(pst + pi), "endpoint '{ename}' param '{pn}'", esrc, diags)
+            if(not path_params.contains(pn)):
+                diags.push(fmt_err(esrc, 1i64, 1i64, "declared parameter '{pn}' does not appear in route path '{epath}' for endpoint '{ename}'", epath, ""))
+            pi += 1usize
+        pi = 0usize
+        while(pi < path_params.len()):
+            str mp = path_params.get(pi)
+            if(not decl_params.contains(mp)):
+                diags.push(fmt_err(esrc, 1i64, 1i64, "route parameter ':{mp}' in endpoint '{ename}' ({epath}) has no declared contract type", epath, ""))
+            pi += 1usize
+        if(ereq.len() > 0usize):
+            check_type_exists(cset, ereq, "endpoint '{ename}' request", esrc, diags)
+        if(eresp.len() > 0usize):
+            if(check_type_exists(cset, eresp, "endpoint '{ename}' response", esrc, diags)):
+                StrList rts = response_types_from(cset, eresp)
+                usize ri = 0usize
+                while(ri < rts.len()):
+                    str rtn = rts.get(ri)
+                    ri += 1usize
+                    match(find_type_idx(cset, rtn)):
+                        case Option.Some(ridx):
+                            str rsrc = cset.type_sources.get(ridx)
+                            usize rst = u_at(cset.type_field_start, ridx)
+                            usize rln = u_at(cset.type_field_len, ridx)
+                            usize fj = 0usize
+                            while(fj < rln):
+                                usize rf = rst + fj
+                                str rfn = cset.f_names.get(rf)
+                                if(b_at(cset.f_secret, rf) or b_at(cset.f_private, rf) or is_sensitive_name(rfn)):
+                                    diags.push(fmt_err(rsrc, 1i64, 1i64, "sensitive/private field '{rtn}.{rfn}' cannot be exposed in public response of endpoint '{ename}'", "{rtn}.{rfn}", ""))
+                                fj += 1usize
+                        case Option.None:
+                            continue
+        ei += 1usize
+    return LoadContractsResult(cset: move cset, diags: move diags)
+
+fn str find_param_type_in(StrList pnames, StrList ptypes, str name):
+    usize i = 0usize
+    while(i < pnames.len()):
+        if(pnames.get(i) == name):
+            return ptypes.get(i)
+        i += 1usize
+    return ""
+
+pub fn StrList validate_templates_against_contracts(str templates_dir, ContractSet cset):
+    StrList diags = StrList.new()
+    if(not exists(templates_dir)):
+        return move diags
+    StrList files = list_dir_files_with_suffix(templates_dir, ".aurora.html")
+    usize fi = 0usize
+    while(fi < files.len()):
+        str path = files.get(fi)
+        fi += 1usize
+        str text = ""
+        match(read(path)):
+            case Result.Ok(t):
+                text = move t
+            case Result.Err(_):
+                continue
+        str fname = file_name(path)
+        StrList lines = split_lines_list(text)
+        StrList pnames = StrList.new()
+        StrList ptypes = StrList.new()
+        usize li = 0usize
+        while(li < lines.len()):
+            str line = lines.get(li)
+            i64 lineno = (li + 1usize) as i64
+            li += 1usize
+            str st = trim(line)
+            if(starts_with(st, "@param(") and ends_with(st, ")")):
+                StrList parts = split_ws_list(trim(substr_bytes(st, 7usize, st.len() - 1usize)))
+                if(parts.len() == 2usize):
+                    str pt = parts.get(0usize)
+                    str pn = parts.get(1usize)
+                    ptypes.push(pt)
+                    pnames.push(pn)
+                    UnwrappedType u = unwrap_type(pt)
+                    if(not is_primitive_type(u.base) and cset.n_types() > 0usize):
+                        match(find_type_idx(cset, u.base)):
+                            case Option.Some(_):
+                                int _ok = 0
+                            case Option.None:
+                                str sugg = closest_match(u.base, known_type_names(cset), 3)
+                                diags.push(fmt_err(path, lineno, 1i64, "template parameter '{pn}' uses unknown contract type '{u.base}'", st, sugg))
+            elif(starts_with(st, "@for(") and ends_with(st, "):")):
+                StrList parts = split_ws_list(trim(substr_bytes(st, 5usize, st.len() - 2usize)))
+                if(parts.len() == 4usize and parts.get(2usize) == "in"):
+                    str pt = parts.get(0usize)
+                    str pn = parts.get(1usize)
+                    if(is_valid_ident(pt) and is_valid_ident(pn)):
+                        ptypes.push(pt)
+                        pnames.push(pn)
+            if(starts_with(fname, "layout")):
+                continue
+            usize pos = 0usize
+            while(pos < line.len()):
+                str rest = substr_bytes(line, pos, line.len())
+                bool fr = false
+                usize rr = 0usize
+                bool fe = false
+                usize er = 0usize
+                match(find(rest, "{{{{{{")):
+                    case Option.Some(v):
+                        fr = true
+                        rr = v
+                    case Option.None:
+                        fr = false
+                match(find(rest, "{{{{")):
+                    case Option.Some(v):
+                        fe = true
+                        er = v
+                    case Option.None:
+                        fe = false
+                if(not fr and not fe):
+                    break
+                usize rel = er
+                usize open_len = 2usize
+                str closer = "}}}}"
+                if(fr and (not fe or rr <= er)):
+                    rel = rr
+                    open_len = 3usize
+                    closer = "}}}}}}"
+                str after = substr_bytes(rest, rel + open_len, rest.len())
+                usize end_rel = 0usize
+                match(find(after, closer)):
+                    case Option.Some(v):
+                        end_rel = v
+                    case Option.None:
+                        break
+                i64 col = (pos + rel + 1usize) as i64
+                str expr = trim(substr_bytes(after, 0usize, end_rel))
+                pos = pos + rel + open_len + end_rel + closer.len()
+                if(expr == "content"):
+                    continue
+                match(find_byte(expr, 46u8)):
+                    case Option.Some(dot_pos):
+                        str obj = substr_bytes(expr, 0usize, dot_pos)
+                        str fld = substr_bytes(expr, dot_pos + 1usize, expr.len())
+                        if(is_valid_ident(obj) and is_valid_ident(fld)):
+                            str pt = find_param_type_in(pnames, ptypes, obj)
+                            if(pt.len() == 0usize):
+                                diags.push(fmt_err(path, lineno, col, "variable '{obj}' is not declared in template @param list", expr, closest_match(obj, pnames, 3)))
+                            else:
+                                UnwrappedType u = unwrap_type(pt)
+                                match(find_type_idx(cset, u.base)):
+                                    case Option.None:
+                                        int _ok2 = 0
+                                    case Option.Some(tidx):
+                                        match(find_field_idx(cset, tidx, fld)):
+                                            case Option.Some(fidx):
+                                                if(b_at(cset.f_secret, fidx) or b_at(cset.f_private, fidx) or is_sensitive_name(fld)):
+                                                    diags.push(fmt_err(path, lineno, col, "sensitive/private field '{u.base}.{fld}' cannot be rendered in a template", expr, ""))
+                                            case Option.None:
+                                                StrList fnames_t = StrList.new()
+                                                usize st = u_at(cset.type_field_start, tidx)
+                                                usize ln = u_at(cset.type_field_len, tidx)
+                                                usize x = 0usize
+                                                while(x < ln):
+                                                    fnames_t.push(cset.f_names.get(st + x))
+                                                    x += 1usize
+                                                diags.push(fmt_err(path, lineno, col, "The field '{fld}' does not exist in '{u.base}'.", expr, closest_match(fld, fnames_t, 3)))
+                    case Option.None:
+                        if(is_valid_ident(expr) and not pnames.contains(expr)):
+                            diags.push(fmt_err(path, lineno, col, "variable '{expr}' is not declared in template @param list", expr, closest_match(expr, pnames, 3)))
+    return move diags
+
+pub fn str contract_digest(ContractSet cset):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("{{\"endpoints\": {{")
+    StrList enames = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_endpoints()):
+        enames.push(cset.ep_names.get(i))
+        i += 1usize
+    enames.sort()
+    i = 0usize
+    while(i < enames.len()):
+        if(i > 0usize):
+            sb.push_str(", ")
+        str en = enames.get(i)
+        i += 1usize
+        usize ei = 0usize
+        while(ei < cset.n_endpoints()):
+            if(cset.ep_names.get(ei) == en):
+                sb.push_str("{escape_json_str(en)}: {{\"auth_required\": ")
+                sb.push_bool(b_at(cset.ep_auth, ei))
+                sb.push_str(", \"method\": {escape_json_str(cset.ep_methods.get(ei))}, \"params\": {{")
+                usize pst = u_at(cset.ep_param_start, ei)
+                usize pln = u_at(cset.ep_param_len, ei)
+                StrList pns = StrList.new()
+                usize pi = 0usize
+                while(pi < pln):
+                    pns.push(cset.p_names.get(pst + pi))
+                    pi += 1usize
+                pns.sort()
+                pi = 0usize
+                while(pi < pns.len()):
+                    if(pi > 0usize):
+                        sb.push_str(", ")
+                    str pn = pns.get(pi)
+                    usize pj = 0usize
+                    while(pj < pln):
+                        if(cset.p_names.get(pst + pj) == pn):
+                            sb.push_str("{escape_json_str(pn)}: {escape_json_str(cset.p_types.get(pst + pj))}")
+                        pj += 1usize
+                    pi += 1usize
+                sb.push_str("}}, \"path\": {escape_json_str(cset.ep_paths.get(ei))}, \"request\": ")
+                str ereq = cset.ep_reqs.get(ei)
+                if(ereq.len() > 0usize):
+                    sb.push_str("{escape_json_str(ereq)}")
+                else:
+                    sb.push_str("null")
+                sb.push_str(", \"response\": ")
+                str eresp = cset.ep_resps.get(ei)
+                if(eresp.len() > 0usize):
+                    sb.push_str("{escape_json_str(eresp)}")
+                else:
+                    sb.push_str("null")
+                sb.push_str("}}")
+            ei += 1usize
+    sb.push_str("}}, \"types\": {{")
+    StrList tnames = StrList.new()
+    i = 0usize
+    while(i < cset.n_types()):
+        tnames.push(cset.type_names.get(i))
+        i += 1usize
+    tnames.sort()
+    i = 0usize
+    while(i < tnames.len()):
+        if(i > 0usize):
+            sb.push_str(", ")
+        str tn = tnames.get(i)
+        i += 1usize
+        match(find_type_idx(cset, tn)):
+            case Option.Some(tidx):
+                sb.push_str("{escape_json_str(tn)}: {{\"fields\": {{")
+                usize st = u_at(cset.type_field_start, tidx)
+                usize ln = u_at(cset.type_field_len, tidx)
+                usize fi = 0usize
+                while(fi < ln):
+                    if(fi > 0usize):
+                        sb.push_str(", ")
+                    usize fidx = st + fi
+                    sb.push_str("{escape_json_str(cset.f_names.get(fidx))}: {{\"max_len\": ")
+                    if(b_at(cset.f_has_max_len, fidx)):
+                        sb.push_i64(i_at(cset.f_max_len, fidx))
+                    else:
+                        sb.push_str("null")
+                    sb.push_str(", \"maximum\": ")
+                    if(b_at(cset.f_has_max, fidx)):
+                        sb.push_i64(i_at(cset.f_max, fidx))
+                    else:
+                        sb.push_str("null")
+                    sb.push_str(", \"min_len\": ")
+                    if(b_at(cset.f_has_min_len, fidx)):
+                        sb.push_i64(i_at(cset.f_min_len, fidx))
+                    else:
+                        sb.push_str("null")
+                    sb.push_str(", \"minimum\": ")
+                    if(b_at(cset.f_has_min, fidx)):
+                        sb.push_i64(i_at(cset.f_min, fidx))
+                    else:
+                        sb.push_str("null")
+                    sb.push_str(", \"required\": ")
+                    sb.push_bool(b_at(cset.f_required, fidx))
+                    sb.push_str(", \"type\": {escape_json_str(cset.f_types.get(fidx))}}}")
+                    fi += 1usize
+                sb.push_str("}}}}")
+            case Option.None:
+                continue
+    sb.push_str("}}}}")
+    return sha256_hex_str(sb.to_str())
+
+fn write_base_schema(ContractSet cset, str base, bool has_f, usize fidx, str ref_pfx, inout JsonWriter jw):
+    jw.begin_object()
+    if(base == "str"):
+        jw.key("type")
+        jw.val_str("string")
+        if(has_f):
+            if(b_at(cset.f_has_min_len, fidx)):
+                jw.key("minLength")
+                jw.val_i64(i_at(cset.f_min_len, fidx))
+            if(b_at(cset.f_has_max_len, fidx)):
+                jw.key("maxLength")
+                jw.val_i64(i_at(cset.f_max_len, fidx))
+    elif(base == "bool"):
+        jw.key("type")
+        jw.val_str("boolean")
+    elif(base == "f64"):
+        jw.key("type")
+        jw.val_str("number")
+    elif(is_primitive_type(base)):
+        jw.key("type")
+        jw.val_str("integer")
+        if(has_f and b_at(cset.f_has_min, fidx)):
+            jw.key("minimum")
+            jw.val_i64(i_at(cset.f_min, fidx))
+        elif(base == "u32" or base == "u64"):
+            jw.key("minimum")
+            jw.val_i64(0i64)
+        if(has_f and b_at(cset.f_has_max, fidx)):
+            jw.key("maximum")
+            jw.val_i64(i_at(cset.f_max, fidx))
+    else:
+        jw.key("$ref")
+        jw.val_str("{ref_pfx}{base}")
+    jw.end_object()
+
+fn write_type_schema(ContractSet cset, str type_name, bool has_f, usize fidx, str ref_pfx, inout JsonWriter jw):
+    UnwrappedType u = unwrap_type(type_name)
+    if(u.is_opt and not u.is_list and is_primitive_type(u.base)):
+        jw.begin_object()
+        jw.key("type")
+        jw.begin_array()
+        if(u.base == "str"):
+            jw.val_str("string")
+        elif(u.base == "bool"):
+            jw.val_str("boolean")
+        elif(u.base == "f64"):
+            jw.val_str("number")
+        else:
+            jw.val_str("integer")
+        jw.val_str("null")
+        jw.end_array()
+        if(u.base == "str" and has_f):
+            if(b_at(cset.f_has_min_len, fidx)):
+                jw.key("minLength")
+                jw.val_i64(i_at(cset.f_min_len, fidx))
+            if(b_at(cset.f_has_max_len, fidx)):
+                jw.key("maxLength")
+                jw.val_i64(i_at(cset.f_max_len, fidx))
+        jw.end_object()
+        return
+    if(u.is_opt):
+        jw.begin_object()
+        jw.key("anyOf")
+        jw.begin_array()
+        if(u.is_list):
+            jw.begin_object()
+            jw.key("type")
+            jw.val_str("array")
+            jw.key("items")
+            write_base_schema(cset, u.base, has_f, fidx, ref_pfx, jw)
+            jw.end_object()
+        else:
+            write_base_schema(cset, u.base, has_f, fidx, ref_pfx, jw)
+        jw.begin_object()
+        jw.key("type")
+        jw.val_str("null")
+        jw.end_object()
+        jw.end_array()
+        jw.end_object()
+        return
+    if(u.is_list):
+        jw.begin_object()
+        jw.key("type")
+        jw.val_str("array")
+        jw.key("items")
+        write_base_schema(cset, u.base, has_f, fidx, ref_pfx, jw)
+        jw.end_object()
+        return
+    write_base_schema(cset, u.base, has_f, fidx, ref_pfx, jw)
+
+fn write_defs(ContractSet cset, str ref_pfx, inout JsonWriter jw):
+    jw.begin_object()
+    StrList tnames = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_types()):
+        tnames.push(cset.type_names.get(i))
+        i += 1usize
+    tnames.sort()
+    i = 0usize
+    while(i < tnames.len()):
+        str tn = tnames.get(i)
+        i += 1usize
+        match(find_type_idx(cset, tn)):
+            case Option.Some(tidx):
+                jw.key(tn)
+                jw.begin_object()
+                jw.key("additionalProperties")
+                jw.val_bool(false)
+                str desc = cset.type_descs.get(tidx)
+                if(desc.len() > 0usize):
+                    jw.key("description")
+                    jw.val_str(desc)
+                jw.key("properties")
+                jw.begin_object()
+                usize st = u_at(cset.type_field_start, tidx)
+                usize ln = u_at(cset.type_field_len, tidx)
+                StrList reqs = StrList.new()
+                usize fi = 0usize
+                while(fi < ln):
+                    usize fidx = st + fi
+                    str fnm = cset.f_names.get(fidx)
+                    jw.key(fnm)
+                    write_type_schema(cset, cset.f_types.get(fidx), true, fidx, ref_pfx, jw)
+                    if(b_at(cset.f_required, fidx)):
+                        reqs.push(fnm)
+                    fi += 1usize
+                jw.end_object()
+                if(reqs.len() > 0usize):
+                    jw.key("required")
+                    jw.begin_array()
+                    usize ri = 0usize
+                    while(ri < reqs.len()):
+                        jw.val_str(reqs.get(ri))
+                        ri += 1usize
+                    jw.end_array()
+                jw.key("type")
+                jw.val_str("object")
+                jw.end_object()
+            case Option.None:
+                continue
+    jw.end_object()
+
+fn str pretty_json_c(str compact):
+    match(json.parse(compact)):
+        case Result.Ok(doc):
+            return doc.stringify_pretty(doc.root) + "\n"
+        case Result.Err(_):
+            return compact + "\n"
+    return compact + "\n"
+
+pub fn str generate_json_schema(ContractSet cset):
+    str digest = contract_digest(cset)
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("$defs")
+    write_defs(cset, "#/$defs/", jw)
+    jw.key("$schema")
+    jw.val_str("https://json-schema.org/draft/2020-12/schema")
+    jw.key("title")
+    jw.val_str("Aurora Contracts Schema")
+    jw.key("x-aurora-contract-sha256")
+    jw.val_str(digest)
+    jw.end_object()
+    return pretty_json_c(jw.finish())
+
+fn str path_to_openapi(str path):
+    StringBuilder sb = StringBuilder.new()
+    Slice[u8] bs = path.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        if(bs[i] == 58u8):
+            i += 1usize
+            sb.push_byte(123u8)
+            while(i < bs.length and is_ident_char(bs[i])):
+                sb.push_byte(bs[i])
+                i += 1usize
+            sb.push_byte(125u8)
+        else:
+            sb.push_byte(bs[i])
+            i += 1usize
+    return sb.to_str()
+
+pub fn str generate_openapi(ContractSet cset, str title):
+    str digest = contract_digest(cset)
+    StrList paths = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_endpoints()):
+        str oap = path_to_openapi(cset.ep_paths.get(i))
+        if(not paths.contains(oap)):
+            paths.push(oap)
+        i += 1usize
+    paths.sort()
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("components")
+    jw.begin_object()
+    jw.key("schemas")
+    write_defs(cset, "#/components/schemas/", jw)
+    jw.end_object()
+    jw.key("info")
+    jw.begin_object()
+    jw.key("title")
+    jw.val_str(title)
+    jw.key("version")
+    jw.val_str("1.0.0")
+    jw.end_object()
+    jw.key("openapi")
+    jw.val_str("3.1.0")
+    jw.key("paths")
+    jw.begin_object()
+    i = 0usize
+    while(i < paths.len()):
+        str oap = paths.get(i)
+        i += 1usize
+        jw.key(oap)
+        jw.begin_object()
+        usize ei = 0usize
+        while(ei < cset.n_endpoints()):
+            if(path_to_openapi(cset.ep_paths.get(ei)) == oap):
+                jw.key(to_ascii_lower(cset.ep_methods.get(ei)))
+                jw.begin_object()
+                jw.key("operationId")
+                jw.val_str(cset.ep_names.get(ei))
+                usize pst = u_at(cset.ep_param_start, ei)
+                usize pln = u_at(cset.ep_param_len, ei)
+                if(pln > 0usize):
+                    jw.key("parameters")
+                    jw.begin_array()
+                    usize pi = 0usize
+                    while(pi < pln):
+                        jw.begin_object()
+                        jw.key("in")
+                        jw.val_str("path")
+                        jw.key("name")
+                        jw.val_str(cset.p_names.get(pst + pi))
+                        jw.key("required")
+                        jw.val_bool(true)
+                        jw.key("schema")
+                        write_type_schema(cset, cset.p_types.get(pst + pi), false, 0usize, "#/components/schemas/", jw)
+                        jw.end_object()
+                        pi += 1usize
+                    jw.end_array()
+                str ereq = cset.ep_reqs.get(ei)
+                if(ereq.len() > 0usize):
+                    jw.key("requestBody")
+                    jw.begin_object()
+                    jw.key("content")
+                    jw.begin_object()
+                    jw.key("application/json")
+                    jw.begin_object()
+                    jw.key("schema")
+                    write_type_schema(cset, ereq, false, 0usize, "#/components/schemas/", jw)
+                    jw.end_object()
+                    jw.end_object()
+                    jw.key("required")
+                    jw.val_bool(true)
+                    jw.end_object()
+                jw.key("responses")
+                jw.begin_object()
+                jw.key("200")
+                jw.begin_object()
+                str eresp = cset.ep_resps.get(ei)
+                if(eresp.len() > 0usize):
+                    jw.key("content")
+                    jw.begin_object()
+                    jw.key("application/json")
+                    jw.begin_object()
+                    jw.key("schema")
+                    write_type_schema(cset, eresp, false, 0usize, "#/components/schemas/", jw)
+                    jw.end_object()
+                    jw.end_object()
+                jw.key("description")
+                jw.val_str("OK")
+                jw.end_object()
+                jw.key("400")
+                jw.begin_object()
+                jw.key("description")
+                jw.val_str("Validation error")
+                jw.end_object()
+                jw.end_object()
+                jw.key("summary")
+                str edesc = cset.ep_descs.get(ei)
+                if(edesc.len() > 0usize):
+                    jw.val_str(edesc)
+                else:
+                    jw.val_str(cset.ep_names.get(ei))
+                jw.end_object()
+            ei += 1usize
+        jw.end_object()
+    jw.end_object()
+    jw.key("x-aurora-contract-sha256")
+    jw.val_str(digest)
+    jw.end_object()
+    return pretty_json_c(jw.finish())
+
+fn str ts_type(str type_name):
+    UnwrappedType u = unwrap_type(type_name)
+    str m = clone_str(u.base)
+    if(u.base == "str"):
+        m = "string"
+    elif(u.base == "bool"):
+        m = "boolean"
+    elif(is_primitive_type(u.base)):
+        m = "number"
+    if(u.is_list):
+        m = m + "[]"
+    if(u.is_opt):
+        m = m + " | null"
+    return move m
+
+pub fn str generate_typescript_defs(ContractSet cset):
+    str digest = contract_digest(cset)
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("// GENERATED BY aurora contracts generate — DO NOT EDIT.\n")
+    sb.push_str("// Contract SHA-256: {digest}\n")
+    sb.push_str("// SECURITY: TypeScript types never replace server-side validation.\n\n")
+    StrList tnames = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_types()):
+        tnames.push(cset.type_names.get(i))
+        i += 1usize
+    tnames.sort()
+    i = 0usize
+    while(i < tnames.len()):
+        str tn = tnames.get(i)
+        i += 1usize
+        match(find_type_idx(cset, tn)):
+            case Option.Some(tidx):
+                str desc = cset.type_descs.get(tidx)
+                if(desc.len() > 0usize):
+                    sb.push_str("/** {desc} */\n")
+                sb.push_str("export interface {tn} {{\n")
+                usize st = u_at(cset.type_field_start, tidx)
+                usize ln = u_at(cset.type_field_len, tidx)
+                usize fi = 0usize
+                while(fi < ln):
+                    usize fidx = st + fi
+                    str q = "?"
+                    if(b_at(cset.f_required, fidx)):
+                        q = ""
+                    sb.push_str("  {cset.f_names.get(fidx)}{q}: {ts_type(cset.f_types.get(fidx))};\n")
+                    fi += 1usize
+                sb.push_str("}}\n\n")
+            case Option.None:
+                continue
+    return sb.to_str()
+
+pub fn str generate_typescript_client(ContractSet cset):
+    str digest = contract_digest(cset)
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("// GENERATED BY aurora contracts generate — DO NOT EDIT.\n")
+    sb.push_str("// Contract SHA-256: {digest}\n")
+    sb.push_str("// SECURITY: Client typing is ergonomic only; server validates every request.\n\n")
+    if(cset.n_types() > 0usize):
+        StrList tnames = StrList.new()
+        usize ti = 0usize
+        while(ti < cset.n_types()):
+            tnames.push(cset.type_names.get(ti))
+            ti += 1usize
+        tnames.sort()
+        str tjoined = tnames.join(", ")
+        sb.push_str("import type {{ {tjoined} }} from \"./client\";\n\n")
+    sb.push_str("export interface AuroraClientOptions {{\n")
+    sb.push_str("  baseUrl?: string;\n  csrfToken?: string;\n}}\n\n")
+    sb.push_str("export function createAuroraClient(opts: AuroraClientOptions = {{}}) {{\n")
+    sb.push_str("  const base = opts.baseUrl ?? \"\";\n")
+    sb.push_str("  const headers = (hasBody: boolean): Record<string, string> => {{\n")
+    sb.push_str("    const h: Record<string, string> = {{}};\n")
+    sb.push_str("    if (hasBody) h[\"Content-Type\"] = \"application/json\";\n")
+    sb.push_str("    if (opts.csrfToken) h[\"X-Aurora-CSRF\"] = opts.csrfToken;\n")
+    sb.push_str("    return h;\n  }};\n  return {{\n")
+    StrList enames = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_endpoints()):
+        enames.push(cset.ep_names.get(i))
+        i += 1usize
+    enames.sort()
+    i = 0usize
+    while(i < enames.len()):
+        str en = enames.get(i)
+        i += 1usize
+        usize ei = 0usize
+        while(ei < cset.n_endpoints()):
+            if(cset.ep_names.get(ei) == en):
+                StrList args = StrList.new()
+                str path_expr = cset.ep_paths.get(ei)
+                usize pst = u_at(cset.ep_param_start, ei)
+                usize pln = u_at(cset.ep_param_len, ei)
+                usize pi = 0usize
+                while(pi < pln):
+                    str pn = cset.p_names.get(pst + pi)
+                    str pv = cset.p_types.get(pst + pi)
+                    args.push("{pn}: {ts_type(pv)}")
+                    str repl = "${{encodeURIComponent(String({pn}))}}"
+                    path_expr = replace(path_expr, ":{pn}", repl)
+                    pi += 1usize
+                str ereq = cset.ep_reqs.get(ei)
+                bool has_body = ereq.len() > 0usize
+                if(has_body):
+                    args.push("body: {ts_type(ereq)}")
+                str eresp = cset.ep_resps.get(ei)
+                str ret = "void"
+                if(eresp.len() > 0usize):
+                    ret = ts_type(eresp)
+                str hb = "false"
+                str bopt = ""
+                if(has_body):
+                    hb = "true"
+                    bopt = ", body: JSON.stringify(body)"
+                str args_s = args.join(", ")
+                str meth = cset.ep_methods.get(ei)
+                sb.push_str("    async {en}({args_s}): Promise<{ret}> {{\n")
+                sb.push_str("      const res = await fetch(`${{base}}{path_expr}`, {{ method: \"{meth}\", headers: headers({hb}){bopt} }});\n")
+                sb.push_str("      if (!res.ok) throw new Error(`HTTP ${{res.status}}`);\n")
+                if(eresp.len() > 0usize):
+                    sb.push_str("      return (await res.json()) as {ret};\n")
+                sb.push_str("    }},\n")
+            ei += 1usize
+    sb.push_str("  }};\n}}\n")
+    return sb.to_str()
+
+pub fn str generate_artha_contracts(ContractSet cset):
+    str digest = contract_digest(cset)
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("// GENERATED BY aurora contracts generate — DO NOT EDIT.\n")
+    sb.push_str("// Contract SHA-256: {digest}\n")
+    sb.push_str("// Uses verified arthac syntax (zero unsafe, zero aborting int(s)).\n\n")
+    sb.push_str("import aurora.security (ByteBuf, raw_is_valid_utf8)\n")
+    sb.push_str("import aurora.data (JsonWriter)\n\n")
+    sb.push_str("fn usize cgen_skip_ws(ByteBuf b, usize pos):\n    usize i = pos\n    while(i < b.len):\n        u8 c = b.byte_at(i)\n        if(c == 32u8 or c == 9u8 or c == 10u8 or c == 13u8):\n            i += 1usize\n        else:\n            return i\n    return i\n\n")
+    sb.push_str("fn usize cgen_read_json_str(ByteBuf b, usize pos, inout ByteBuf out, inout bool ok):\n    out.clear()\n    if(pos >= b.len or b.byte_at(pos) != 34u8):\n        ok = false\n        return pos\n    usize i = pos + 1usize\n    while(i < b.len):\n        u8 c = b.byte_at(i)\n        if(c == 34u8):\n            if(not raw_is_valid_utf8(out.as_ptr(), out.len)):\n                ok = false\n            else:\n                ok = true\n            return i + 1usize\n        if(c < 32u8):\n            ok = false\n            return i\n        if(c == 92u8):\n            i += 1usize\n            if(i >= b.len):\n                ok = false\n                return i\n            u8 esc = b.byte_at(i)\n            if(esc == 34u8 or esc == 92u8 or esc == 47u8):\n                out.push(esc)\n            elif(esc == 110u8):\n                out.push(10u8)\n            elif(esc == 114u8):\n                out.push(13u8)\n            elif(esc == 116u8):\n                out.push(9u8)\n            else:\n                ok = false\n                return i\n            i += 1usize\n        else:\n            out.push(c)\n            i += 1usize\n    ok = false\n    return i\n\n")
+    sb.push_str("fn usize cgen_read_json_bool(ByteBuf b, usize pos, inout bool out_val, inout bool ok):\n    if(b.eq_sub_str(pos, 4usize, \"true\")):\n        out_val = true\n        ok = true\n        return pos + 4usize\n    if(b.eq_sub_str(pos, 5usize, \"false\")):\n        out_val = false\n        ok = true\n        return pos + 5usize\n    ok = false\n    return pos\n\n")
+    sb.push_str("fn usize cgen_read_json_i64(ByteBuf b, usize pos, inout i64 out_val, inout bool ok):\n    ok = false\n    out_val = 0i64\n    if(pos >= b.len):\n        return pos\n    usize i = pos\n    bool neg = false\n    if(b.byte_at(i) == 45u8):\n        neg = true\n        i += 1usize\n    if(i >= b.len):\n        return pos\n    u64 acc = 0u64\n    u64 limit = 9223372036854775807u64\n    if(neg):\n        limit = 9223372036854775808u64\n    usize digits = 0usize\n    while(i < b.len):\n        u8 c = b.byte_at(i)\n        if(c >= 48u8 and c <= 57u8):\n            u64 d = (c - 48u8) as u64\n            if(acc > (limit - d) / 10u64):\n                return pos\n            acc = acc * 10u64 + d\n            digits += 1usize\n            i += 1usize\n        else:\n            break\n    if(digits == 0usize):\n        return pos\n    if(neg):\n        out_val = (0u64.wrapping_sub(acc)) as i64\n    else:\n        out_val = acc as i64\n    ok = true\n    return i\n\n")
+
+    StrList tnames = StrList.new()
+    usize i = 0usize
+    while(i < cset.n_types()):
+        tnames.push(cset.type_names.get(i))
+        i += 1usize
+    tnames.sort()
+    i = 0usize
+    while(i < tnames.len()):
+        str tn = tnames.get(i)
+        i += 1usize
+        str tlow = to_ascii_lower(tn)
+        match(find_type_idx(cset, tn)):
+            case Option.Some(tidx):
+                usize st = u_at(cset.type_field_start, tidx)
+                usize ln = u_at(cset.type_field_len, tidx)
+                bool all_simple = ln > 0usize
+                bool all_isb = true
+                bool all_public = true
+                usize fi = 0usize
+                while(fi < ln):
+                    usize fidx = st + fi
+                    UnwrappedType u = unwrap_type(cset.f_types.get(fidx))
+                    if(not is_primitive_type(u.base) or u.is_list):
+                        all_simple = false
+                    if(u.base == "f64" or not is_primitive_type(u.base) or u.is_list):
+                        all_isb = false
+                    if(b_at(cset.f_secret, fidx) or b_at(cset.f_private, fidx) or is_sensitive_name(cset.f_names.get(fidx))):
+                        all_public = false
+                    fi += 1usize
+
+                fi = 0usize
+                while(fi < ln):
+                    usize fidx = st + fi
+                    str fnm = cset.f_names.get(fidx)
+                    UnwrappedType u = unwrap_type(cset.f_types.get(fidx))
+                    if(is_primitive_type(u.base) and not u.is_list):
+                        if(u.base == "str"):
+                            i64 min_l = 0i64
+                            if(b_at(cset.f_has_min_len, fidx)):
+                                min_l = i_at(cset.f_min_len, fidx)
+                            i64 max_l = 4096i64
+                            if(b_at(cset.f_has_max_len, fidx)):
+                                max_l = i_at(cset.f_max_len, fidx)
+                            sb.push_str("pub fn bool validate_{tlow}_{fnm}(ByteBuf val):\n    if(val.len < {min_l}usize or val.len > {max_l}usize):\n        return false\n    return raw_is_valid_utf8(val.as_ptr(), val.len)\n\n")
+                        elif(u.base != "bool" and u.base != "f64"):
+                            sb.push_str("pub fn bool validate_{tlow}_{fnm}(i64 val):\n")
+                            if((u.base == "u32" or u.base == "u64") and not b_at(cset.f_has_min, fidx)):
+                                sb.push_str("    if(val < 0i64):\n        return false\n")
+                            if(b_at(cset.f_has_min, fidx)):
+                                i64 mn = i_at(cset.f_min, fidx)
+                                sb.push_str("    if(val < {mn}i64):\n        return false\n")
+                            if(b_at(cset.f_has_max, fidx)):
+                                i64 mx = i_at(cset.f_max, fidx)
+                                sb.push_str("    if(val > {mx}i64):\n        return false\n")
+                            sb.push_str("    return true\n\n")
+                    fi += 1usize
+
+                if(all_simple and all_isb):
+                    sb.push_str("pub fn bool validate_json_{tlow}(ByteBuf body, usize max_bytes):\n")
+                    sb.push_str("    if(body.len == 0usize or body.len > max_bytes):\n        return false\n")
+                    sb.push_str("    if(not raw_is_valid_utf8(body.as_ptr(), body.len)):\n        return false\n")
+                    sb.push_str("    usize pos = cgen_skip_ws(body, 0usize)\n")
+                    sb.push_str("    if(pos >= body.len or body.byte_at(pos) != 123u8):\n        return false\n")
+                    sb.push_str("    pos = cgen_skip_ws(body, pos + 1usize)\n")
+                    sb.push_str("    ByteBuf key = ByteBuf.new()\n    ByteBuf sval = ByteBuf.new()\n")
+                    sb.push_str("    bool ok = false\n    bool bval = false\n    i64 ival = 0i64\n")
+                    fi = 0usize
+                    while(fi < ln):
+                        sb.push_str("    bool seen_{cset.f_names.get(st + fi)} = false\n")
+                        fi += 1usize
+                    sb.push_str("    if(pos < body.len and body.byte_at(pos) != 125u8):\n        loop:\n")
+                    sb.push_str("            pos = cgen_read_json_str(body, pos, key, ok)\n")
+                    sb.push_str("            if(not ok):\n                return false\n")
+                    sb.push_str("            pos = cgen_skip_ws(body, pos)\n")
+                    sb.push_str("            if(pos >= body.len or body.byte_at(pos) != 58u8):\n                return false\n")
+                    sb.push_str("            pos = cgen_skip_ws(body, pos + 1usize)\n")
+                    fi = 0usize
+                    while(fi < ln):
+                        usize fidx = st + fi
+                        str fnm = cset.f_names.get(fidx)
+                        UnwrappedType u = unwrap_type(cset.f_types.get(fidx))
+                        str kw = "if"
+                        if(fi > 0usize):
+                            kw = "elif"
+                        sb.push_str("            {kw}(key.eq_str(\"{fnm}\")):\n")
+                        sb.push_str("                if(seen_{fnm}):\n                    return false\n")
+                        sb.push_str("                seen_{fnm} = true\n")
+                        str pad = "                "
+                        if(u.is_opt):
+                            sb.push_str("                if(body.eq_sub_str(pos, 4usize, \"null\")):\n                    pos += 4usize\n                else:\n")
+                            pad = "                    "
+                        if(u.base == "str"):
+                            sb.push_str("{pad}pos = cgen_read_json_str(body, pos, sval, ok)\n{pad}if(not ok or not validate_{tlow}_{fnm}(sval)):\n{pad}    return false\n")
+                        elif(u.base == "bool"):
+                            sb.push_str("{pad}pos = cgen_read_json_bool(body, pos, bval, ok)\n{pad}if(not ok):\n{pad}    return false\n")
+                        else:
+                            sb.push_str("{pad}pos = cgen_read_json_i64(body, pos, ival, ok)\n{pad}if(not ok or not validate_{tlow}_{fnm}(ival)):\n{pad}    return false\n")
+                        fi += 1usize
+                    sb.push_str("            else:\n                return false\n")
+                    sb.push_str("            pos = cgen_skip_ws(body, pos)\n")
+                    sb.push_str("            if(pos >= body.len):\n                return false\n")
+                    sb.push_str("            if(body.byte_at(pos) == 44u8):\n                pos = cgen_skip_ws(body, pos + 1usize)\n")
+                    sb.push_str("            elif(body.byte_at(pos) == 125u8):\n                break\n")
+                    sb.push_str("            else:\n                return false\n")
+                    sb.push_str("    if(pos >= body.len or body.byte_at(pos) != 125u8):\n        return false\n")
+                    sb.push_str("    pos = cgen_skip_ws(body, pos + 1usize)\n")
+                    sb.push_str("    if(pos != body.len):\n        return false\n")
+                    fi = 0usize
+                    while(fi < ln):
+                        usize fidx = st + fi
+                        if(b_at(cset.f_required, fidx)):
+                            sb.push_str("    if(not seen_{cset.f_names.get(fidx)}):\n        return false\n")
+                        fi += 1usize
+                    sb.push_str("    return true\n\n")
+
+                if(all_simple and all_public):
+                    StrList sig_parts = StrList.new()
+                    fi = 0usize
+                    while(fi < ln):
+                        usize fidx = st + fi
+                        str fnm = cset.f_names.get(fidx)
+                        UnwrappedType u = unwrap_type(cset.f_types.get(fidx))
+                        if(u.is_opt):
+                            sig_parts.push("bool has_{fnm}")
+                        if(u.base == "str"):
+                            sig_parts.push("ByteBuf {fnm}")
+                        elif(u.base == "bool"):
+                            sig_parts.push("bool {fnm}")
+                        else:
+                            sig_parts.push("i64 {fnm}")
+                        fi += 1usize
+                    str sig_s = sig_parts.join(", ")
+                    sb.push_str("pub fn write_json_{tlow}(inout JsonWriter jw, inout ByteBuf out, {sig_s}):\n")
+                    sb.push_str("    jw.obj_begin(out)\n")
+                    fi = 0usize
+                    while(fi < ln):
+                        usize fidx = st + fi
+                        str fnm = cset.f_names.get(fidx)
+                        UnwrappedType u = unwrap_type(cset.f_types.get(fidx))
+                        sb.push_str("    jw.key(out, \"{fnm}\")\n")
+                        str pad = "    "
+                        if(u.is_opt):
+                            sb.push_str("    if(not has_{fnm}):\n        jw.write_null(out)\n    else:\n")
+                            pad = "        "
+                        if(u.base == "str"):
+                            sb.push_str("{pad}jw.write_buf(out, {fnm})\n")
+                        elif(u.base == "bool"):
+                            sb.push_str("{pad}jw.write_bool(out, {fnm})\n")
+                        elif(u.base == "u32" or u.base == "u64"):
+                            sb.push_str("{pad}jw.write_u64(out, {fnm} as u64)\n")
+                        else:
+                            sb.push_str("{pad}jw.write_i64(out, {fnm})\n")
+                        fi += 1usize
+                    sb.push_str("    jw.obj_end(out)\n\n")
+            case Option.None:
+                continue
+    return sb.to_str()
+
+pub fn Result[StrList, str] write_generated_contracts(ContractSet cset, str out_dir, str title):
+    match(create_dir_all(out_dir)):
+        case Result.Ok(_):
+            int _ok = 0
+        case Result.Err(e):
+            return Result::[StrList, str].Err("mkdir failed: {io_error_message(e)}")
+    StrList written = StrList.new()
+    str p1 = join(out_dir, "schema.json")
+    str p2 = join(out_dir, "openapi.json")
+    str p3 = join(out_dir, "client.d.ts")
+    str p4 = join(out_dir, "client.ts")
+    str p5 = join(out_dir, "contracts_gen.artha")
+    atomic_write(p1, generate_json_schema(cset))
+    written.push(p1)
+    atomic_write(p2, generate_openapi(cset, title))
+    written.push(p2)
+    atomic_write(p3, generate_typescript_defs(cset))
+    written.push(p3)
+    atomic_write(p4, generate_typescript_client(cset))
+    written.push(p4)
+    atomic_write(p5, generate_artha_contracts(cset))
+    written.push(p5)
+    return Result::[StrList, str].Ok(move written)
+
+pub fn bool restricted_field(ContractSet cset, usize i):
+    return b_at(cset.f_secret,i) or b_at(cset.f_private,i) or is_sensitive_name(cset.f_names.get(i))

@@ -127,6 +127,17 @@ int main(void) {
     /* Replay (ADR-020): compiled in always, active only when aurora.toml enables it. A missing or unsafe
      * session root turns Replay off for this run and is reported; the application still starts. */
     AuroraReplayConfig replay = aurora_replay_gen;
+    char capture[PATH_MAX], export_path[PATH_MAX];
+    if (replay.enabled && !replay.helper_python) {
+        if (join_path(capture, sizeof(capture), dir, "aurora-replay-capture") ||
+            join_path(export_path, sizeof(export_path), dir, "aurora-replay-export") ||
+            access(capture, X_OK) || access(export_path, X_OK)) {
+            fprintf(stderr, "[aurora:replay] missing native helpers beside the executable\n");
+            return 1;
+        }
+        replay.helper_script = capture;
+        replay.export_script = export_path;
+    }
     char replay_root[PATH_MAX];
     if (replay.enabled && replay_session_root(replay_root, sizeof(replay_root)) == 0) {
         replay.session_root = replay_root;

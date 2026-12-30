@@ -1,0 +1,466 @@
+// Strict PNG validation and fail-closed sensitive-region masking for Replay (ADR-020).
+// Replaces src/cli/pngsafe.py using Artha stdlib artha.compress (zlib CRC-32 + bounded inflate/deflate).
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.compress
+
+pub const usize MAX_DIMENSION = 4096usize
+pub const usize MAX_CHUNK_BYTES = 8388608usize
+pub const usize MAX_IMAGE_BYTES = 67108864usize
+
+pub struct PngInfo:
+    pub usize width
+    pub usize height
+    pub u8 bit_depth
+    pub u8 color_type
+
+pub struct MaskRect:
+    pub usize x
+    pub usize y
+    pub usize w
+    pub usize h
+
+fn u32 read_u32_be(Slice[u8] d, usize off):
+    return ((d[off] as u32) << 24u32) | ((d[off + 1usize] as u32) << 16u32) | ((d[off + 2usize] as u32) << 8u32) | (d[off + 3usize] as u32)
+
+fn push_u32_be(inout Vec[u8] out, u32 v):
+    out.push(((v >> 24u32) & 255u32) as u8)
+    out.push(((v >> 16u32) & 255u32) as u8)
+    out.push(((v >> 8u32) & 255u32) as u8)
+    out.push((v & 255u32) as u8)
+
+fn bool is_png_sig(Slice[u8] d):
+    if(d.length < 8usize):
+        return false
+    return d[0usize] == 137u8 and d[1usize] == 80u8 and d[2usize] == 78u8 and d[3usize] == 71u8 and d[4usize] == 13u8 and d[5usize] == 10u8 and d[6usize] == 26u8 and d[7usize] == 10u8
+
+fn bool is_ascii_letter(u8 b):
+    return (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8)
+
+fn bool chunk_eq(Slice[u8] d, usize off, str tag):
+    Slice[u8] tb = tag.as_slice()
+    return d[off] == tb[0usize] and d[off + 1usize] == tb[1usize] and d[off + 2usize] == tb[2usize] and d[off + 3usize] == tb[3usize]
+
+fn bool is_allowed_chunk(Slice[u8] d, usize off):
+    return chunk_eq(d, off, "IHDR") or chunk_eq(d, off, "PLTE") or chunk_eq(d, off, "IDAT") or chunk_eq(d, off, "IEND") or chunk_eq(d, off, "sRGB") or chunk_eq(d, off, "gAMA") or chunk_eq(d, off, "pHYs") or chunk_eq(d, off, "tRNS") or chunk_eq(d, off, "bKGD")
+
+fn usize channels_for(u8 ctype):
+    if(ctype == 0u8 or ctype == 3u8):
+        return 1usize
+    if(ctype == 2u8):
+        return 3usize
+    if(ctype == 4u8):
+        return 2usize
+    if(ctype == 6u8):
+        return 4usize
+    return 0usize
+
+fn bool valid_color_depth(u8 ctype, u8 depth):
+    if(ctype == 3u8):
+        return depth == 8u8
+    if(ctype == 0u8 or ctype == 2u8 or ctype == 4u8 or ctype == 6u8):
+        return depth == 8u8 or depth == 16u8
+    return false
+
+fn usize bytes_per_pixel(PngInfo info):
+    usize b = (channels_for(info.color_type) * (info.bit_depth as usize)) / 8usize
+    if(b < 1usize):
+        return 1usize
+    return b
+
+fn usize row_bytes(PngInfo info):
+    return (info.width * channels_for(info.color_type) * (info.bit_depth as usize) + 7usize) / 8usize
+
+fn u8 paeth_pred(u8 a_u, u8 b_u, u8 c_u):
+    i32 a = a_u as i32
+    i32 b = b_u as i32
+    i32 c = c_u as i32
+    i32 p = a + b - c
+    i32 pa = p - a
+    if(pa < 0):
+        pa = -pa
+    i32 pb = p - b
+    if(pb < 0):
+        pb = -pb
+    i32 pc = p - c
+    if(pc < 0):
+        pc = -pc
+    if(pa <= pb and pa <= pc):
+        return a_u
+    if(pb <= pc):
+        return b_u
+    return c_u
+
+fn Result[PngInfo, str] parse_ihdr(Slice[u8] d, usize off, u32 len):
+    if(len != 13u32):
+        return Result::[PngInfo, str].Err("IHDR has the wrong length")
+    usize w = read_u32_be(d, off) as usize
+    usize h = read_u32_be(d, off + 4usize) as usize
+    u8 depth = d[off + 8usize]
+    u8 ctype = d[off + 9usize]
+    u8 comp = d[off + 10usize]
+    u8 filt = d[off + 11usize]
+    u8 interlace = d[off + 12usize]
+    if(w < 1usize or w > MAX_DIMENSION or h < 1usize or h > MAX_DIMENSION):
+        return Result::[PngInfo, str].Err("dimensions {w}x{h} outside the allowed range")
+    if(not valid_color_depth(ctype, depth)):
+        return Result::[PngInfo, str].Err("unsupported colour type {ctype} with bit depth {depth}")
+    if(comp != 0u8 or filt != 0u8):
+        return Result::[PngInfo, str].Err("unsupported compression or filter method")
+    if(interlace != 0u8):
+        return Result::[PngInfo, str].Err("interlaced PNG is not accepted")
+    return Result::[PngInfo, str].Ok(PngInfo(width: w, height: h, bit_depth: depth, color_type: ctype))
+
+pub struct DecodedPng:
+    pub PngInfo info
+    pub Vec[u8] pixels
+
+pub fn Result[DecodedPng, str] decode_png(Slice[u8] data, bool unfilter):
+    if(not is_png_sig(data)):
+        return Result::[DecodedPng, str].Err("not a PNG (bad signature)")
+    usize pos = 8usize
+    usize chunk_idx = 0usize
+    usize ihdr_count = 0usize
+    usize iend_count = 0usize
+    bool has_plte = false
+    bool saw_idat = false
+    bool idat_ended = false
+    PngInfo info = PngInfo(width: 0usize, height: 0usize, bit_depth: 0u8, color_type: 0u8)
+    Vec[u8] idat_bytes = Vec::[u8].new()
+
+    loop:
+        if(pos + 8usize > data.length):
+            return Result::[DecodedPng, str].Err("truncated chunk header")
+        u32 clen_u = read_u32_be(data, pos)
+        usize clen = clen_u as usize
+        if(clen > MAX_CHUNK_BYTES):
+            return Result::[DecodedPng, str].Err("chunk exceeds size limit")
+        usize type_off = pos + 4usize
+        if(not (is_ascii_letter(data[type_off]) and is_ascii_letter(data[type_off + 1usize]) and is_ascii_letter(data[type_off + 2usize]) and is_ascii_letter(data[type_off + 3usize]))):
+            return Result::[DecodedPng, str].Err("malformed chunk type")
+        if(pos + 12usize + clen > data.length):
+            return Result::[DecodedPng, str].Err("truncated chunk")
+        usize payload_off = pos + 8usize
+        u32 want_crc = read_u32_be(data, payload_off + clen)
+        // CRC covers type + payload (4 + clen bytes)
+        Vec[u8] crc_buf = Vec::[u8].with_capacity(4usize + clen)
+        usize ci = 0usize
+        while(ci < 4usize + clen):
+            crc_buf.push(data[type_off + ci])
+            ci += 1usize
+        if(crc32(crc_buf.as_slice()) != want_crc):
+            return Result::[DecodedPng, str].Err("CRC mismatch in PNG chunk")
+        if(not is_allowed_chunk(data, type_off)):
+            return Result::[DecodedPng, str].Err("chunk is not allowed in screenshots")
+
+        bool is_ihdr = chunk_eq(data, type_off, "IHDR")
+        bool is_iend = chunk_eq(data, type_off, "IEND")
+        bool is_idat = chunk_eq(data, type_off, "IDAT")
+        bool is_plte = chunk_eq(data, type_off, "PLTE")
+
+        if(chunk_idx == 0usize and not is_ihdr):
+            return Result::[DecodedPng, str].Err("IHDR must be first")
+        if(is_ihdr):
+            ihdr_count += 1usize
+            match(parse_ihdr(data, payload_off, clen_u)):
+                case Result.Ok(p):
+                    info = p
+                case Result.Err(e):
+                    return Result::[DecodedPng, str].Err(move e)
+        if(is_plte):
+            has_plte = true
+        if(is_idat):
+            if(idat_ended):
+                return Result::[DecodedPng, str].Err("image data must be one contiguous run of IDAT chunks")
+            saw_idat = true
+            usize bi = 0usize
+            while(bi < clen):
+                idat_bytes.push(data[payload_off + bi])
+                bi += 1usize
+        elif(saw_idat):
+            idat_ended = true
+        if(is_iend):
+            iend_count += 1usize
+            pos = pos + 12usize + clen
+            if(pos != data.length):
+                return Result::[DecodedPng, str].Err("trailing data after IEND")
+            break
+        pos = pos + 12usize + clen
+        chunk_idx += 1usize
+
+    if(ihdr_count != 1usize or iend_count != 1usize):
+        return Result::[DecodedPng, str].Err("exactly one IHDR and one IEND are required")
+    if(info.color_type == 3u8 and not has_plte):
+        return Result::[DecodedPng, str].Err("palette image without PLTE")
+    if(not saw_idat):
+        return Result::[DecodedPng, str].Err("missing IDAT chunk")
+
+    usize row = row_bytes(info)
+    usize stride = row + 1usize
+    usize expected = info.height * stride
+    if(expected > MAX_IMAGE_BYTES):
+        return Result::[DecodedPng, str].Err("decoded image exceeds the size limit")
+
+    Vec[u8] raw = Vec::[u8].new()
+    match(decompress_bounded(idat_bytes.as_slice(), FORMAT_ZLIB, expected + 1usize)):
+        case Result.Err(e):
+            return Result::[DecodedPng, str].Err("image data is corrupt: {compress_error_message(e)}")
+        case Result.Ok(buf):
+            raw = move buf
+    if(raw.len != expected):
+        return Result::[DecodedPng, str].Err("decoded size {raw.len} does not match header ({expected})")
+
+    if(not unfilter):
+        usize y = 0usize
+        while(y < info.height):
+            match(raw.get(y * stride)):
+                case Option.Some(ft):
+                    if(ft > 4u8):
+                        return Result::[DecodedPng, str].Err("invalid filter type {ft}")
+                case Option.None:
+                    return Result::[DecodedPng, str].Err("truncated scanline")
+            y += 1usize
+        return Result::[DecodedPng, str].Ok(DecodedPng(info: info, pixels: Vec::[u8].new()))
+
+    usize bpp = bytes_per_pixel(info)
+    Vec[u8] out = Vec::[u8].with_capacity(info.height * row)
+    usize total_px = info.height * row
+    usize zi = 0usize
+    while(zi < total_px):
+        out.push(0u8)
+        zi += 1usize
+
+    usize y = 0usize
+    while(y < info.height):
+        usize rbase = y * stride
+        u8 ftype = 0u8
+        match(raw.get(rbase)):
+            case Option.Some(v):
+                ftype = v
+            case Option.None:
+                return Result::[DecodedPng, str].Err("truncated scanline")
+        if(ftype > 4u8):
+            return Result::[DecodedPng, str].Err("invalid filter type {ftype}")
+        usize obase = y * row
+        usize i = 0usize
+        while(i < row):
+            u8 val = 0u8
+            match(raw.get(rbase + 1usize + i)):
+                case Option.Some(v):
+                    val = v
+                case Option.None:
+                    return Result::[DecodedPng, str].Err("truncated scanline")
+            u8 a = 0u8
+            u8 b = 0u8
+            u8 c = 0u8
+            if(i >= bpp):
+                match(out.get(obase + i - bpp)):
+                    case Option.Some(v):
+                        a = v
+                    case Option.None:
+                        a = 0u8
+            if(y > 0usize):
+                match(out.get(obase - row + i)):
+                    case Option.Some(v):
+                        b = v
+                    case Option.None:
+                        b = 0u8
+                if(i >= bpp):
+                    match(out.get(obase - row + i - bpp)):
+                        case Option.Some(v):
+                            c = v
+                        case Option.None:
+                            c = 0u8
+            u8 pred = 0u8
+            if(ftype == 1u8):
+                pred = a
+            elif(ftype == 2u8):
+                pred = b
+            elif(ftype == 3u8):
+                pred = (((a as u32) + (b as u32)) >> 1u32) as u8
+            elif(ftype == 4u8):
+                pred = paeth_pred(a, b, c)
+            u8 recon = (((val as u32) + (pred as u32)) & 255u32) as u8
+            out.set(obase + i, recon)
+            i += 1usize
+        y += 1usize
+    return Result::[DecodedPng, str].Ok(DecodedPng(info: info, pixels: move out))
+
+pub fn Result[PngInfo, str] validate_png(Slice[u8] data):
+    match(decode_png(data, false)):
+        case Result.Ok(dec):
+            return Result::[PngInfo, str].Ok(dec.info)
+        case Result.Err(e):
+            return Result::[PngInfo, str].Err(move e)
+    return Result::[PngInfo, str].Err("validation failed")
+
+fn write_chunk(inout Vec[u8] dst, str ctype, Slice[u8] payload):
+    push_u32_be(dst, payload.length as u32)
+    Slice[u8] tb = ctype.as_slice()
+    Vec[u8] body = Vec::[u8].with_capacity(4usize + payload.length)
+    body.push(tb[0usize])
+    body.push(tb[1usize])
+    body.push(tb[2usize])
+    body.push(tb[3usize])
+    usize i = 0usize
+    while(i < payload.length):
+        body.push(payload[i])
+        i += 1usize
+    u32 crc = crc32(body.as_slice())
+    i = 0usize
+    while(i < body.len):
+        match(body.get(i)):
+            case Option.Some(bv):
+                dst.push(bv)
+            case Option.None:
+                break
+        i += 1usize
+    push_u32_be(dst, crc)
+
+pub fn Result[Vec[u8], str] encode_png(PngInfo info, Slice[u8] pixels):
+    usize row = row_bytes(info)
+    Vec[u8] raw = Vec::[u8].with_capacity(info.height * (row + 1usize))
+    usize y = 0usize
+    while(y < info.height):
+        raw.push(0u8)
+        usize base = y * row
+        usize i = 0usize
+        while(i < row):
+            raw.push(pixels[base + i])
+            i += 1usize
+        y += 1usize
+    Vec[u8] idat = Vec::[u8].new()
+    match(compress(raw.as_slice(), FORMAT_ZLIB, 6)):
+        case Result.Err(e):
+            return Result::[Vec[u8], str].Err("compress failed: {compress_error_message(e)}")
+        case Result.Ok(c):
+            idat = move c
+    Vec[u8] ihdr = Vec::[u8].with_capacity(13usize)
+    push_u32_be(ihdr, info.width as u32)
+    push_u32_be(ihdr, info.height as u32)
+    ihdr.push(info.bit_depth)
+    ihdr.push(info.color_type)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    Vec[u8] out = Vec::[u8].new()
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+    write_chunk(out, "IHDR", ihdr.as_slice())
+    write_chunk(out, "IDAT", idat.as_slice())
+    Vec[u8] empty = Vec::[u8].new()
+    write_chunk(out, "IEND", empty.as_slice())
+    return Result::[Vec[u8], str].Ok(move out)
+
+pub fn Result[Vec[u8], str] mask_png(Slice[u8] data, Vec[MaskRect] regions):
+    DecodedPng dec = DecodedPng(info: PngInfo(width: 0usize, height: 0usize, bit_depth: 0u8, color_type: 0u8), pixels: Vec::[u8].new())
+    match(decode_png(data, true)):
+        case Result.Ok(d):
+            dec = move d
+        case Result.Err(e):
+            return Result::[Vec[u8], str].Err(move e)
+    PngInfo info = dec.info
+    if(info.color_type == 3u8):
+        return Result::[Vec[u8], str].Err("this image format cannot be masked exactly; screenshot refused")
+    usize channels = channels_for(info.color_type)
+    usize sw = 1usize
+    if(info.bit_depth == 16u8):
+        sw = 2usize
+    usize bpp = bytes_per_pixel(info)
+    usize row = row_bytes(info)
+    bool has_alpha = (info.color_type == 4u8 or info.color_type == 6u8)
+    usize ri = 0usize
+    while(ri < regions.len):
+        match(regions.get(ri)):
+            case Option.Some(r):
+                if(r.x < info.width and r.y < info.height and r.w > 0usize and r.h > 0usize):
+                    usize x2 = r.x + r.w
+                    if(x2 > info.width):
+                        x2 = info.width
+                    usize y2 = r.y + r.h
+                    if(y2 > info.height):
+                        y2 = info.height
+                    usize py = r.y
+                    while(py < y2):
+                        usize rbase = py * row
+                        usize px = r.x
+                        while(px < x2):
+                            usize off = rbase + px * bpp
+                            usize ch = 0usize
+                            while(ch < channels):
+                                u8 fill = 0u8
+                                if(has_alpha and ch == channels - 1usize):
+                                    fill = 255u8
+                                usize s = 0usize
+                                while(s < sw):
+                                    dec.pixels.set(off + ch * sw + s, fill)
+                                    s += 1usize
+                                ch += 1usize
+                            px += 1usize
+                        py += 1usize
+            case Option.None:
+                break
+        ri += 1usize
+
+    Vec[u8] encoded = Vec::[u8].new()
+    match(encode_png(info, dec.pixels.as_slice())):
+        case Result.Ok(e):
+            encoded = move e
+        case Result.Err(err):
+            return Result::[Vec[u8], str].Err(move err)
+
+    // Re-decode and prove every masked pixel really is blank (fail closed!)
+    DecodedPng check = DecodedPng(info: PngInfo(width: 0usize, height: 0usize, bit_depth: 0u8, color_type: 0u8), pixels: Vec::[u8].new())
+    match(decode_png(encoded.as_slice(), true)):
+        case Result.Ok(d):
+            check = move d
+        case Result.Err(err):
+            return Result::[Vec[u8], str].Err("re-validation failed: {err}")
+    if(check.info.width != info.width or check.info.height != info.height or check.info.color_type != info.color_type or check.info.bit_depth != info.bit_depth):
+        return Result::[Vec[u8], str].Err("masked image header changed; screenshot refused")
+    ri = 0usize
+    while(ri < regions.len):
+        match(regions.get(ri)):
+            case Option.Some(r):
+                if(r.x < info.width and r.y < info.height and r.w > 0usize and r.h > 0usize):
+                    usize x2 = r.x + r.w
+                    if(x2 > info.width):
+                        x2 = info.width
+                    usize y2 = r.y + r.h
+                    if(y2 > info.height):
+                        y2 = info.height
+                    usize py = r.y
+                    while(py < y2):
+                        usize rbase = py * row
+                        usize px = r.x
+                        while(px < x2):
+                            usize off = rbase + px * bpp
+                            usize ch = 0usize
+                            while(ch < channels):
+                                u8 want = 0u8
+                                if(has_alpha and ch == channels - 1usize):
+                                    want = 255u8
+                                usize s = 0usize
+                                while(s < sw):
+                                    match(check.pixels.get(off + ch * sw + s)):
+                                        case Option.Some(got):
+                                            if(got != want):
+                                                return Result::[Vec[u8], str].Err("masking verification failed; screenshot refused")
+                                        case Option.None:
+                                            return Result::[Vec[u8], str].Err("masking verification truncated")
+                                    s += 1usize
+                                ch += 1usize
+                            px += 1usize
+                        py += 1usize
+            case Option.None:
+                break
+        ri += 1usize
+    return Result::[Vec[u8], str].Ok(move encoded)

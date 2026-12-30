@@ -1,0 +1,140 @@
+// Keep only explicitly opted-in query values and bounded, strictly parsed JSON.
+import artha.core.option
+import artha.string
+import artha.path
+import artha.json
+import manifest
+import contracts
+import util
+import replay_schema
+
+pub struct Policy:
+    pub StrList sensitive
+    pub StrList allowed
+    pub bool bodies
+    pub StrList hidden_keys
+    pub StrList hidden_query
+    pub i64 excluded
+    pub i64 segments
+
+fn remember(inout StrList names, str key):
+    if(names.len() < 4096usize and key.len() <= 64usize and not names.contains(key)):
+        names.push(key)
+
+pub fn Result[Policy,str] capture_policy(str project, str allow, bool bodies):
+    AuroraManifest mf = try load_manifest(project)
+    StrList sensitive = StrList.new()
+    usize i = 0usize
+    while(i < mf.sensitive_fields.len()):
+        sensitive.push(to_ascii_lower(mf.sensitive_fields.get(i)))
+        i += 1usize
+    LoadContractsResult loaded = load_contracts(join(project,mf.contracts_dir))
+    if(loaded.diags.len() > 0usize and (allow.len() > 0usize or bodies)):
+        return Result::[Policy,str].Err("invalid Contracts, cannot establish redaction policy")
+    i = 0usize
+    while(i < loaded.cset.f_names.len()):
+        if(restricted_field(loaded.cset,i)):
+            sensitive.push(to_ascii_lower(loaded.cset.f_names.get(i)))
+        i += 1usize
+    StrList allowed = split_non_empty(to_ascii_lower(allow),",")
+    if(allowed.len() > 64usize):
+        return Result::[Policy,str].Err("at most 64 query names")
+    i = 0usize
+    while(i < allowed.len()):
+        if(allowed.get(i).len() > 64usize):
+            return Result::[Policy,str].Err("invalid query name")
+        i += 1usize
+    return Result::[Policy,str].Ok(Policy(sensitive: move sensitive,allowed: move allowed,bodies: bodies,hidden_keys: StrList.new(),hidden_query: StrList.new(),excluded: 0i64,segments: 0i64))
+
+pub fn str names_json(StrList names):
+    JsonWriter writer = JsonWriter.new()
+    writer.begin_array()
+    usize i = 0usize
+    while(i < names.len()):
+        writer.val_str(names.get(i))
+        i += 1usize
+    writer.end_array()
+    return writer.finish()
+
+fn bool secret(Policy p, str key):
+    str k = to_ascii_lower(key)
+    return p.sensitive.contains(k) or is_sensitive_name(k) or contains(k,"token") or contains(k,"cookie") or contains(k,"authorization") or contains(k,"session")
+
+pub fn str query_json(inout Policy p, str query, inout i32 partial):
+    StrList pairs = split_non_empty(query,"&")
+    StrList result = StrList.new()
+    usize i = 0usize
+    while(i < pairs.len()):
+        str pair = pairs.get(i)
+        i += 1usize
+        str key = clone_str(pair)
+        str value = ""
+        match(find_byte(pair,61u8)):
+            case Option.Some(pos):
+                key = substr_bytes(pair,0usize,pos)
+                value = substr_bytes(pair,pos + 1usize,pair.len())
+            case Option.None:
+                value = ""
+        if(i > 64usize or key.len() == 0usize or key.len() > 64usize or contains(key,"%") or contains(key,"+")):
+            partial = 1
+            continue
+        if(not p.allowed.contains(to_ascii_lower(key)) or secret(p,key) or value.len() >= 32usize or contains(value,"%")):
+            partial = 1
+            remember(p.hidden_query,key)
+            value = "[REDACTED]"
+        else:
+            value = replace(value,"+"," ")
+        result.push("[" + escape_json_str(key) + "," + escape_json_str(value) + "]")
+    return "[" + result.join(",") + "]"
+
+fn str filtered(JsonDoc d, usize idx, usize depth, inout Policy p, inout bool valid):
+    if(depth > 32usize):
+        valid = false
+        return ""
+    StrList parts = StrList.new()
+    usize i = 0usize
+    match(d.node_kind(idx)):
+        case JsonKind.Array:
+            while(i < d.array_len(idx)):
+                parts.push(filtered(d,item(d,idx,i),depth+1usize,p,valid))
+                i += 1usize
+            return "[" + parts.join(",") + "]"
+        case JsonKind.Object:
+            StrList keys = json_object_keys(d,idx)
+            while(i < keys.len()):
+                str key = keys.get(i)
+                i += 1usize
+                str val = ""
+                if(secret(p,key)):
+                    remember(p.hidden_keys,key)
+                    val = escape_json_str("[REDACTED]")
+                else:
+                    val = filtered(d,field(d,idx,key),depth+1usize,p,valid)
+                parts.push(escape_json_str(key) + ":" + val)
+            return "{{" + parts.join(",") + "}}"
+        default:
+            return d.stringify(idx)
+    return ""
+
+pub fn str body_json(inout Policy p, Slice[u8] data, u64 n, bool json_type, inout i32 partial):
+    if(n == 0u64):
+        return "{{\"state\":\"none\",\"length\":0}}"
+    if(p.bodies and json_type and n <= data.length as u64):
+        unsafe:
+            match(from_utf8(slice_from_raw_parts::[u8](data.as_ptr(),n as usize))):
+                case Result.Ok(text):
+                    match(parse_with_options(text,JsonOptions.strict())):
+                        case Result.Ok(doc):
+                            bool valid = true
+                            str clean = filtered(doc,doc.root,0usize,p,valid)
+                            if(valid and clean.len() <= 131072usize):
+                                if(contains(clean,"[REDACTED]")):
+                                    partial = 1
+                                return "{{\"state\":\"recorded\",\"length\":{n},\"data\":{escape_json_str(clean)}}}"
+                        case Result.Err(_):
+                            partial = 1
+                case Result.Err(_):
+                    partial = 1
+    partial = 1
+    p.excluded += 1i64
+    return "{{\"state\":\"excluded\",\"length\":{n}}}"

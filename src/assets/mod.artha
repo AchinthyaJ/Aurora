@@ -12,6 +12,7 @@ pub struct AssetStat:
     pub u64 dev
 
 extern "C":
+    fn i32 aurora_embedded_lookup(*const u8 path, u64 len, *mut AssetStat st)
     fn i32 aurora_open_dir(*const u8 path)
     fn i32 aurora_open_confined(i32 root_fd, *const u8 rel_path, u64 rel_len, i32 allow_dotfiles, *mut AssetStat out_stat)
     fn i32 aurora_stat_is_dir_confined(i32 root_fd, *const u8 rel_path, u64 rel_len, i32 allow_dotfiles)
@@ -270,3 +271,23 @@ pub fn int open_static_asset(int root_fd, ByteBuf req_path, bool allow_dotfiles,
         if(is_dir == 1):
             out_rel.push_str("/index.html")
         return aurora_open_confined(root_fd, out_rel.as_ptr(), out_rel.len as u64, allow_flag, addr_of_mut(out_stat))
+
+// The same path validator protects both packaged and on-disk assets.
+pub fn int embedded_asset(ByteBuf path, bool dots, inout ByteBuf rel, inout AssetStat st):
+    int kind = raw_validate_static_path(path.as_ptr(), path.len, dots, rel)
+    if(kind == ASSET_PATH_INVALID):
+        return OPEN_INVALID_PATH
+    if(kind == ASSET_PATH_FORBIDDEN):
+        return OPEN_FORBIDDEN
+    if(kind == ASSET_PATH_ROOT):
+        rel.clear()
+        rel.push_str("index.html")
+    else:
+        if(kind == ASSET_PATH_FILE):
+            unsafe:
+                int index = aurora_embedded_lookup(rel.as_ptr(), rel.len as u64, addr_of_mut(st))
+                if(index >= 0):
+                    return index
+        rel.push_str("/index.html")
+    unsafe:
+        return aurora_embedded_lookup(rel.as_ptr(), rel.len as u64, addr_of_mut(st))

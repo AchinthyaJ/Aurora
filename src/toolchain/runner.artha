@@ -1,0 +1,404 @@
+// Replay orchestration. Only the developer-selected local project is built.
+// The generated harness pins the fixture digest, never a reporter-selected command.
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.process
+import artha.net
+import artha.time
+import artha.json
+import artha.crypto
+import util
+import builder
+import transport
+import redaction
+import replay
+import replay_schema
+import envsnap
+import bugreport (render_bugreport_html)
+
+fn str arg(i32 i):
+    match(arg_at(i)):
+        case Option.Some(v):
+            return move v
+        case Option.None:
+            return ""
+    return ""
+
+fn i64 integer(str text):
+    match(to_i64(text)):
+        case Result.Ok(v):
+            return v
+        case Result.Err(_):
+            return -1i64
+    return -1i64
+
+fn i64 port(str endpoint):
+    if(not starts_with(endpoint,"127.0.0.1:")):
+        return -1i64
+    return integer(substr_bytes(endpoint,10usize,endpoint.len()))
+
+fn Result[(),str] write_bundle(str path, str payload):
+    if(payload.len() > 16777152usize):
+        return Result::[(),str].Err("bundle too large")
+    match(parse(payload)):
+        case Result.Ok(doc):
+            try validate_payload(doc)
+        case Result.Err(_):
+            return Result::[(),str].Err("invalid capture")
+    StringBuilder bytes = StringBuilder.new()
+    bytes.push_str("AURREPL1")
+    usize n = payload.len()
+    bytes.push_byte(((n >> 24usize) & 255usize) as u8)
+    bytes.push_byte(((n >> 16usize) & 255usize) as u8)
+    bytes.push_byte(((n >> 8usize) & 255usize) as u8)
+    bytes.push_byte((n & 255usize) as u8)
+    bytes.push_str(payload)
+    match(sha256(bytes.as_bytes())):
+        case Result.Err(_):
+            return Result::[(),str].Err("checksum failed")
+        case Result.Ok(hash):
+            bytes.push_bytes(hash.as_slice())
+    return write_private_file(path,bytes.as_bytes())
+
+fn Result[int,str] record(str project, str profile, str dest, str app, i64 listen, i64 upstream, i64 max_rows, i64 max_bytes, bool off, str allow, bool bodies):
+    if(listen < 1i64 or listen > 65535i64 or upstream < 1i64 or upstream > 65535i64 or upstream == listen):
+        return Result::[int,str].Err("use distinct 127.0.0.1:PORT endpoints")
+    if(max_rows < 1i64 or max_rows > 1000i64 or max_bytes < 1i64 or max_bytes > 16777152i64):
+        return Result::[int,str].Err("invalid recording limits")
+    Policy policy = try capture_policy(project,allow,bodies)
+    str fp = try build_fingerprint(project)
+    str name = escape_json_str(file_name(project))
+    str env = build_environment_snapshot_json(project, app, profile, aurora_version(), fp, file_name(project))
+    if(not listen_for_stop()):
+        return Result::[int,str].Err("cannot install recording stop handler")
+    StrList rows = StrList.new()
+    i64 seq = 0i64
+    i64 evicted = 0i64
+    i64 dropped = 0i64
+    u64 start = monotonic_ns()
+    match(TcpListener.bind("127.0.0.1",listen as u16,16)):
+        case Result.Err(e):
+            return Result::[int,str].Err(net_error_message(e))
+        case Result.Ok(server):
+            match(server.set_nonblocking(true)):
+                case Result.Err(e):
+                    return Result::[int,str].Err(net_error_message(e))
+                case Result.Ok(_):
+                    int _ok = 0
+            output("[aurora:replay] loopback proxy 127.0.0.1:{listen}. Stop with Ctrl+C. Only opted-in JSON bodies and allowlisted query values may be retained.")
+            while(not stopping()):
+                match(server.accept()):
+                    case Result.Err(_):
+                        sleep_ms(10u64)
+                    case Result.Ok(client):
+                        match(TcpStream.connect_timeout("127.0.0.1",upstream as u16,1500)):
+                            case Result.Err(_):
+                                dropped += 1i64
+                            case Result.Ok(remote):
+                                str row = proxy_one(client,remote,seq,(monotonic_ns() - start) / 1000000u64,policy)
+                                if(off):
+                                    continue
+                                seq += 1i64
+                                if(row.len() == 0usize or row.len() > (max_bytes as usize)):
+                                    dropped += 1i64
+                                    continue
+                                rows.push(row)
+                                if(rows.len() > (max_rows as usize) or rows.buf.len > (max_bytes as usize)):
+                                    usize first = 0usize
+                                    usize bytes = rows.buf.len
+                                    while(rows.len() - first > (max_rows as usize) or bytes > (max_bytes as usize)):
+                                        bytes -= rows.get(first).len()
+                                        first += 1usize
+                                        evicted += 1i64
+                                    StrList kept = StrList.new()
+                                    while(first < rows.len()):
+                                        kept.push(rows.get(first))
+                                        first += 1usize
+                                    rows = move kept
+    if(not off):
+        str records = rows.join(",")
+        str enabled = "false"
+        if(bodies):
+            enabled = "true"
+        str payload = "{{\"format\":\"aurora.replay\",\"version\":2,\"build\":{{\"name\":{name},\"fingerprint\":\"{fp}\",\"aurora_version\":\"{aurora_version()}\"}},\"recorder\":{{\"max_records\":{max_rows},\"max_bytes\":{max_bytes},\"evicted\":{evicted},\"dropped_oversize\":{dropped},\"record_bodies\":{enabled},\"query_allow\":{names_json(policy.allowed)}}},\"clock\":{{\"source\":\"monotonic_ms\",\"origin\":\"recorder_start\"}},\"random\":\"not_captured\",\"config\":{{\"name\":{name},\"profile\":\"{profile}\"}},\"redaction\":{{\"policy\":\"allowlist-v1\",\"sensitive_names\":{names_json(policy.sensitive)},\"removed_headers\":[],\"redacted_query\":{names_json(policy.hidden_query)},\"excluded_bodies\":{policy.excluded},\"redacted_body_keys\":{names_json(policy.hidden_keys)},\"redacted_path_segments\":{policy.segments}}},\"environment\":{env},\"records\":[{records}]}}"
+        try write_bundle(dest,payload)
+        output("saved {rows.len()} records to {dest}")
+    return Result::[int,str].Ok(0)
+
+fn bool ready():
+    match(TcpStream.connect_timeout("127.0.0.1",8080u16,200)):
+        case Result.Ok(_):
+            return true
+        case Result.Err(_):
+            return false
+    return false
+
+fn str media_type(str value):
+    match(find_byte(value,59u8)):
+        case Option.Some(i):
+            return to_ascii_lower(trim(substr_bytes(value,0usize,i)))
+        case Option.None:
+            return to_ascii_lower(value)
+    return ""
+
+fn Result[int,str] compare(JsonDoc d, StrList checks, str expect, str report, str report_dir, u64 deadline, bool drift):
+    usize records = field(d,d.root,"records")
+    usize rec = field(d,d.root,"recorder")
+    bool partial = (drift and expect != "fixed") or d.array_len(records) == 0usize or json_get_i64_or(d,rec,"evicted",0i64) > 0i64 or json_get_i64_or(d,rec,"dropped_oversize",0i64) > 0i64
+    bool diverged = false
+    bool failure = false
+    usize applied = 0usize
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("records")
+    jw.begin_array()
+    usize i = 0usize
+    while(i < d.array_len(records)):
+        if(monotonic_ns() >= deadline or stopping()):
+            return Result::[int,str].Err("replay interrupted or timed out")
+        usize row = item(d,records,i)
+        i += 1usize
+        usize resp = field(d,row,"response")
+        i64 seq = json_get_i64_or(d,row,"seq",-1i64)
+        i64 want = json_get_i64_or(d,resp,"status",-1i64)
+        bool asserted = false
+        usize a = 0usize
+        while(a < checks.len()):
+            StrList parts = split_non_empty(checks.get(a),"=")
+            if(parts.get(0usize) == "{seq}"):
+                if(asserted):
+                    return Result::[int,str].Err("duplicate assertion")
+                asserted = true
+                applied += 1usize
+                want = integer(parts.get(1usize))
+            a += 1usize
+        bool full = json_get_bool_or(d,row,"complete",false)
+        Observation obs = observe(d,row,full)
+        if(monotonic_ns() >= deadline or stopping()):
+            return Result::[int,str].Err("replay interrupted or timed out")
+        usize headers = field(d,resp,"headers")
+        str media = ""
+        usize j = 0usize
+        while(j < d.array_len(headers)):
+            usize p = item(d,headers,j)
+            if(to_ascii_lower(pair_value(d,p,0usize)) == "content-type"):
+                media = pair_value(d,p,1usize)
+            j += 1usize
+        str result = "MATCHED"
+        if(not full):
+            partial = true
+            result = "INCONCLUSIVE"
+        elif(obs.status != want or (not asserted and media.len() > 0usize and media_type(media) != media_type(obs.media))):
+            diverged = true
+            result = "DIVERGED"
+        elif(want >= 500i64):
+            failure = true
+        jw.begin_object()
+        jw.key("seq")
+        jw.val_i64(seq)
+        jw.key("expected")
+        jw.val_i64(want)
+        jw.key("observed")
+        jw.val_i64(obs.status)
+        jw.key("result")
+        jw.val_str(result)
+        jw.end_object()
+    jw.end_array()
+    if(applied != checks.len()):
+        return Result::[int,str].Err("assertion references an unknown sequence")
+    int code = 0
+    str verdict = "MATCHED"
+    if(diverged):
+        code = 1
+        verdict = "DIVERGED"
+    elif(partial or (expect == "reproduce" and not failure)):
+        code = 2
+        verdict = "INCONCLUSIVE"
+    elif(expect == "fixed"):
+        verdict = "EXPECTED BEHAVIOUR VERIFIED"
+    elif(failure):
+        verdict = "FAILURE REPRODUCED"
+    jw.key("verdict")
+    jw.val_str(verdict)
+    jw.key("libraries")
+    jw.val_str(library_report(d))
+    jw.key("build_drift")
+    jw.val_bool(drift)
+    jw.end_object()
+    str json = jw.finish()
+    output(json)
+    if(report.len() > 0usize):
+        try write_private_file(report,json.as_slice())
+    if(report_dir.len() > 0usize):
+        try private_dir(report_dir)
+        str html = render_bugreport_html(verdict,json,StrList.new(),json)
+        try write_private_file(join(report_dir,"report.json"),json.as_slice())
+        try write_private_file(join(report_dir,"report.html"),html.as_slice())
+    return Result::[int,str].Ok(code)
+
+fn Result[int,str] run_app(Command cmd, JsonDoc d, StrList checks, str expect, str report, str report_dir, u64 duration, bool drift):
+    match(cmd.spawn()):
+        case Result.Err(e):
+            return Result::[int,str].Err(process_error_message(e))
+        case Result.Ok(child):
+            Child app = move child
+            u64 start = monotonic_ns()
+            u64 deadline = start + duration * 1000000000u64
+            bool up = false
+            while(not stopping() and monotonic_ns() < deadline and monotonic_ns() - start < 5000000000u64):
+                if(ready()):
+                    up = true
+                    break
+                sleep_ms(30u64)
+            Result[int,str] verdict = Result::[int,str].Err("application did not become ready")
+            if(up):
+                verdict = compare(d,checks,expect,report,report_dir,deadline,drift)
+            app.kill_group(15)
+            match(app.wait_timeout(2000)):
+                case Result.Ok(st):
+                    if(st.timed_out):
+                        app.kill_group(9)
+                        app.wait()
+                case Result.Err(_):
+                    return Result::[int,str].Err("failed to reap application")
+            return move verdict
+    return Result::[int,str].Err("launch failed")
+
+pub fn Result[int,str] run_or_record(str root, bool recording):
+    str project = ""
+    str profile = "dev"
+    str dest = "aurora-replay.aurora"
+    str binary = ""
+    str expect = ""
+    str report = ""
+    str report_dir = ""
+    str digest = ""
+    bool off = false
+    str allow = ""
+    bool bodies = false
+    bool allow_drift = false
+    i64 listen = 9090i64
+    i64 upstream = 8080i64
+    i64 max_rows = 200i64
+    i64 max_bytes = 8388608i64
+    i64 memory = 0i64
+    i64 cpus = 0i64
+    i64 duration = 600i64
+    StrList checks = StrList.new()
+    i32 i = 4
+    if(recording):
+        i = 3
+    while(i < args_count()):
+        str key = arg(i)
+        i += 1
+        if(key == "--record-bodies" and recording):
+            bodies = true
+            continue
+        if(key == "--record-off" and recording):
+            off = true
+            continue
+        if(key == "--allow-build-drift" and not recording):
+            allow_drift = true
+            continue
+        str v = ""
+        match(find_byte(key,61u8)):
+            case Option.Some(eq):
+                v = substr_bytes(key,eq + 1usize,key.len())
+                key = substr_bytes(key,0usize,eq)
+            case Option.None:
+                v = arg(i)
+                i += 1
+        if(v.len() == 0usize or starts_with(v,"--")):
+            return Result::[int,str].Err("missing value for {key}")
+        if(key == "--project"):
+            project = move v
+        elif(key == "--profile"):
+            profile = move v
+        elif(recording and key == "--query-allow"):
+            allow = move v
+        elif(recording and key == "--listen"):
+            listen = port(v)
+        elif(recording and key == "--upstream"):
+            upstream = port(v)
+        elif(recording and key == "--max-records"):
+            max_rows = integer(v)
+        elif(recording and key == "--max-bytes"):
+            max_bytes = integer(v)
+        elif(recording and key == "--out"):
+            dest = move v
+        elif(recording and key == "--app"):
+            binary = move v
+        elif(not recording and key == "--expect"):
+            expect = move v
+        elif(not recording and key == "--report-dir"):
+            report_dir = move v
+        elif(not recording and key == "--report"):
+            report = move v
+        elif(not recording and key == "--sha256"):
+            digest = move v
+        elif(not recording and key == "--cpu-limit"):
+            cpus = integer(v)
+            if(cpus < 1i64 or cpus > 1024i64):
+                return Result::[int,str].Err("invalid CPU count")
+        elif(not recording and key == "--memory-limit"):
+            memory = try size_with_limit(v,68719476736i64)
+            if(memory < 67108864i64):
+                return Result::[int,str].Err("minimum memory is 64MiB")
+        elif(not recording and key == "--max-duration"):
+            duration = integer(v)
+        elif(not recording and key == "--assert"):
+            StrList parts = split_non_empty(v,"=")
+            if(parts.len() != 2usize or count(v,"=") != 1usize or integer(parts.get(0usize)) < 0i64 or integer(parts.get(1usize)) < 100i64 or integer(parts.get(1usize)) > 599i64):
+                return Result::[int,str].Err("expected --assert SEQ=STATUS")
+            checks.push(v)
+        else:
+            return Result::[int,str].Err("unsupported option: {key}")
+    if(not exists(project) or (profile != "dev" and profile != "release") or duration < 1i64 or duration > 3600i64):
+        return Result::[int,str].Err("invalid --project, --profile or --max-duration")
+    if(recording):
+        return record(project,profile,dest,binary,listen,upstream,max_rows,max_bytes,off,allow,bodies)
+    if((expect != "" and expect != "reproduce" and expect != "fixed") or (expect == "fixed" and checks.len() == 0usize) or (expect == "reproduce" and checks.len() > 0usize)):
+        return Result::[int,str].Err("use --expect reproduce or --expect fixed --assert SEQ=STATUS")
+    DecodedReplay dec = try decode_replay_bundle(arg(3))
+    if(digest.len() > 0usize and digest != dec.bundle_sha256):
+        return Result::[int,str].Err("fixture digest changed")
+    JsonDoc d = JsonDoc.empty()
+    match(parse(dec.payload_json)):
+        case Result.Err(_):
+            return Result::[int,str].Err("bad bundle")
+        case Result.Ok(doc):
+            d = move doc
+    str fp = try build_fingerprint(project)
+    bool drift = fp != json_get_str_or(d,field(d,d.root,"build"),"fingerprint","")
+    if(profile != json_get_str_or(d,field(d,d.root,"config"),"profile","")):
+        drift = true
+    if(drift and not allow_drift):
+        return Result::[int,str].Err("build fingerprint mismatch")
+    BuildProjectResult app = try build_project(root,project,profile,false,true,false,"")
+    if(not listen_for_stop() or not enter_isolation(memory as u64,cpus as i32)):
+        return Result::[int,str].Err("network isolation or requested limits unavailable. Refusing execution.")
+    str storage = ""
+    match(create_temp_dir("/tmp","aurora-replay-")):
+        case Result.Err(e):
+            return Result::[int,str].Err(io_error_message(e))
+        case Result.Ok(dir):
+            storage = move dir
+    Command cmd = Command.new(app.bin_path)
+    cmd.cwd(project)
+    cmd.env_clear()
+    cmd.env("PATH","/usr/bin:/bin")
+    cmd.env("LANG","C.UTF-8")
+    cmd.env("HOME",storage)
+    cmd.env("TMPDIR",storage)
+    cmd.env("XDG_CONFIG_HOME",join(storage,"config"))
+    cmd.env("XDG_CACHE_HOME",join(storage,"cache"))
+    cmd.env("XDG_DATA_HOME",join(storage,"data"))
+    cmd.env("AURORA_PUBLIC_DIR",app.public_dir)
+    cmd.env("AURORA_HOST","127.0.0.1")
+    cmd.env("AURORA_PORT","8080")
+    Result[int,str] verdict = run_app(cmd,d,checks,expect,report,report_dir,duration as u64,drift)
+    remove_dir_all(storage)
+    return move verdict

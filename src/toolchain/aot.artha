@@ -1,0 +1,856 @@
+// Aurora AOT — ahead-of-time optimizer, classifier, build cache, and report generator.
+// Replaces src/cli/aot.py using Artha v0.3.0 stdlib (artha.fs, artha.crypto, artha.json, artha.string).
+// Uses MVS-safe flat StrList + Copy-element Vec stores.
+
+import artha.core.option
+import artha.alloc.vec
+import artha.string
+import artha.fs
+import artha.path
+import artha.crypto
+import artha.json
+import util
+
+pub struct AotReport:
+    pub i64 build_duration_ms
+    pub i64 routes_compiled
+    pub i64 route_conflicts
+    pub i64 route_shadows
+    pub i64 static_pages_generated
+    pub i64 dynamic_routes_retained
+    pub i64 interactive_routes
+    pub i64 templates_compiled
+    pub i64 templates_pruned
+    pub i64 assets_optimized
+    pub i64 assets_bytes_before
+    pub i64 assets_bytes_after
+    pub i64 embedded_assets_bytes
+    pub i64 generated_code_bytes
+    pub i64 cache_hits
+    pub i64 cache_misses
+    pub StrList warnings
+    pub StrList d_kinds
+    pub StrList d_names
+    pub StrList d_classes
+    pub StrList d_actions
+    pub StrList d_reasons
+    pub Vec[i64] d_bytes
+
+pub fn AotReport empty_aot_report():
+    return AotReport(
+        build_duration_ms: 0i64,
+        routes_compiled: 0i64,
+        route_conflicts: 0i64,
+        route_shadows: 0i64,
+        static_pages_generated: 0i64,
+        dynamic_routes_retained: 0i64,
+        interactive_routes: 0i64,
+        templates_compiled: 0i64,
+        templates_pruned: 0i64,
+        assets_optimized: 0i64,
+        assets_bytes_before: 0i64,
+        assets_bytes_after: 0i64,
+        embedded_assets_bytes: 0i64,
+        generated_code_bytes: 0i64,
+        cache_hits: 0i64,
+        cache_misses: 0i64,
+        warnings: StrList.new(),
+        d_kinds: StrList.new(),
+        d_names: StrList.new(),
+        d_classes: StrList.new(),
+        d_actions: StrList.new(),
+        d_reasons: StrList.new(),
+        d_bytes: Vec::[i64].new()
+    )
+
+fn add_decision(inout AotReport r, str kind, str name, str cls, str action, str reason, i64 obytes):
+    r.d_kinds.push(kind)
+    r.d_names.push(name)
+    r.d_classes.push(cls)
+    r.d_actions.push(action)
+    r.d_reasons.push(reason)
+    r.d_bytes.push(obytes)
+
+pub fn str format_aot_report(AotReport r):
+    i64 saved = r.assets_bytes_before - r.assets_bytes_after
+    i64 pct_tenths = 0i64
+    if(r.assets_bytes_before > 0i64):
+        pct_tenths = (saved * 1000i64) / r.assets_bytes_before
+    i64 pct_w = pct_tenths / 10i64
+    i64 pct_f = pct_tenths % 10i64
+    if(pct_f < 0i64):
+        pct_f = -pct_f
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("[aurora:aot] build: {r.build_duration_ms} ms | generated code: {r.generated_code_bytes} bytes\n")
+    sb.push_str("[aurora:aot] routes: {r.routes_compiled} compiled, {r.route_conflicts} conflict(s), {r.route_shadows} shadow(s)\n")
+    sb.push_str("[aurora:aot] classification: {r.static_pages_generated} static page(s), {r.dynamic_routes_retained} dynamic, {r.interactive_routes} interactive\n")
+    sb.push_str("[aurora:aot] templates: {r.templates_compiled} compiled, {r.templates_pruned} unreachable pruned\n")
+    sb.push_str("[aurora:aot] assets: {r.assets_optimized} optimized ({r.assets_bytes_before} -> {r.assets_bytes_after} bytes, -{pct_w}.{pct_f}%)\n")
+    sb.push_str("[aurora:aot] cache: {r.cache_hits} hit(s), {r.cache_misses} miss(es)")
+    if(r.embedded_assets_bytes > 0i64):
+        sb.push_str("\n[aurora:aot] embedded assets: {r.embedded_assets_bytes} bytes (.rodata C table)")
+    usize i = 0usize
+    while(i < r.warnings.len()):
+        sb.push_str("\n[aurora:aot] warning: {r.warnings.get(i)}")
+        i += 1usize
+    return sb.to_str()
+
+fn str pretty_json_str(str compact):
+    match(parse(compact)):
+        case Result.Ok(doc):
+            return doc.stringify_pretty(doc.root) + "\n"
+        case Result.Err(_):
+            return compact + "\n"
+    return compact + "\n"
+
+pub fn str aot_report_json(AotReport r):
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("assets_bytes_after")
+    jw.val_i64(r.assets_bytes_after)
+    jw.key("assets_bytes_before")
+    jw.val_i64(r.assets_bytes_before)
+    jw.key("assets_optimized")
+    jw.val_i64(r.assets_optimized)
+    jw.key("build_duration_ms")
+    jw.val_i64(r.build_duration_ms)
+    jw.key("cache_hits")
+    jw.val_i64(r.cache_hits)
+    jw.key("cache_misses")
+    jw.val_i64(r.cache_misses)
+    jw.key("decisions")
+    jw.begin_array()
+    usize i = 0usize
+    while(i < r.d_kinds.len()):
+        jw.begin_object()
+        jw.key("action")
+        jw.val_str(r.d_actions.get(i))
+        jw.key("classification")
+        jw.val_str(r.d_classes.get(i))
+        jw.key("kind")
+        jw.val_str(r.d_kinds.get(i))
+        jw.key("name")
+        jw.val_str(r.d_names.get(i))
+        i64 ob = 0i64
+        match(r.d_bytes.get(i)):
+            case Option.Some(v):
+                ob = v
+            case Option.None:
+                ob = 0i64
+        if(ob > 0i64):
+            jw.key("output_bytes")
+            jw.val_i64(ob)
+        jw.key("reason")
+        jw.val_str(r.d_reasons.get(i))
+        jw.end_object()
+        i += 1usize
+    jw.end_array()
+    jw.key("dynamic_routes_retained")
+    jw.val_i64(r.dynamic_routes_retained)
+    jw.key("embedded_assets_bytes")
+    jw.val_i64(r.embedded_assets_bytes)
+    jw.key("generated_code_bytes")
+    jw.val_i64(r.generated_code_bytes)
+    jw.key("interactive_routes")
+    jw.val_i64(r.interactive_routes)
+    jw.key("route_conflicts")
+    jw.val_i64(r.route_conflicts)
+    jw.key("route_shadows")
+    jw.val_i64(r.route_shadows)
+    jw.key("routes_compiled")
+    jw.val_i64(r.routes_compiled)
+    jw.key("static_pages_generated")
+    jw.val_i64(r.static_pages_generated)
+    jw.key("templates_compiled")
+    jw.val_i64(r.templates_compiled)
+    jw.key("templates_pruned")
+    jw.val_i64(r.templates_pruned)
+    jw.key("warnings")
+    jw.begin_array()
+    i = 0usize
+    while(i < r.warnings.len()):
+        jw.val_str(r.warnings.get(i))
+        i += 1usize
+    jw.end_array()
+    jw.end_object()
+    return pretty_json_str(jw.finish())
+
+pub fn str route_shape(str pattern):
+    Vec[StrSpan] parts = split_spans(pattern, "/")
+    StringBuilder sb = StringBuilder.new()
+    usize i = 0usize
+    while(i < parts.len):
+        if(i > 0usize):
+            sb.push_byte(47u8)
+        match(parts.get(i)):
+            case Option.Some(sp):
+                str seg = substr_span(pattern, sp)
+                if(starts_with(seg, ":")):
+                    sb.push_str(":*")
+                else:
+                    sb.push_str(seg)
+            case Option.None:
+                break
+        i += 1usize
+    return sb.to_str()
+
+pub struct RouteAnalysis:
+    pub StrList methods
+    pub StrList patterns
+    pub StrList shapes
+    pub StrList files
+    pub Vec[i64] lines
+    pub StrList reasons
+    pub StrList conflicts
+    pub StrList shadows
+
+fn scan_route_calls_on_line(str line, str file_path, i64 lineno, inout RouteAnalysis ra):
+    str needle1 = ".add_route("
+    str needle2 = "must_route("
+    usize pos = 0usize
+    while(pos < line.len()):
+        str rest = substr_bytes(line, pos, line.len())
+        usize off = 0usize
+        bool is_must = false
+        bool found = false
+        match(find(rest, needle1)):
+            case Option.Some(v):
+                off = v
+                found = true
+            case Option.None:
+                found = false
+        match(find(rest, needle2)):
+            case Option.Some(v):
+                if(not found or v < off):
+                    off = v
+                    is_must = true
+                    found = true
+            case Option.None:
+                int _n = 0
+        if(not found):
+            break
+        usize arg_start = pos + off + needle1.len()
+        if(is_must):
+            arg_start = pos + off + needle2.len()
+        pos = arg_start
+        str after = substr_bytes(line, arg_start, line.len())
+        usize close_idx = 0usize
+        match(find_byte(after, 41u8)):
+            case Option.Some(v):
+                close_idx = v
+            case Option.None:
+                continue
+        StrList args = split_non_empty(substr_bytes(after, 0usize, close_idx), ",")
+        usize m_idx = 0usize
+        if(is_must):
+            m_idx = 1usize
+        if(args.len() < m_idx + 2usize):
+            continue
+        str meth = trim(args.get(m_idx))
+        str pat_raw = trim(args.get(m_idx + 1usize))
+        if(not is_valid_ident(meth)):
+            continue
+        if(pat_raw.len() < 2usize or byte_at(pat_raw, 0usize) != 34u8 or byte_at(pat_raw, pat_raw.len() - 1usize) != 34u8):
+            continue
+        str pattern = substr_bytes(pat_raw, 1usize, pat_raw.len() - 1usize)
+        str shape = route_shape(pattern)
+        str reason = "conservative default until explicitly verified @static"
+        if(contains(pattern, ":")):
+            reason = "parameterized route segment requires runtime dispatch"
+        elif(contains(pattern, "/api/") or meth == "METHOD_POST" or meth == "METHOD_PUT" or meth == "METHOD_PATCH" or meth == "METHOD_DELETE"):
+            reason = "API or state-changing method retained at runtime"
+        ra.methods.push(meth)
+        ra.patterns.push(pattern)
+        ra.shapes.push(shape)
+        ra.files.push(file_path)
+        ra.lines.push(lineno)
+        ra.reasons.push(reason)
+
+pub fn RouteAnalysis analyze_routes(str entry_dir):
+    RouteAnalysis ra = RouteAnalysis(
+        methods: StrList.new(),
+        patterns: StrList.new(),
+        shapes: StrList.new(),
+        files: StrList.new(),
+        lines: Vec::[i64].new(),
+        reasons: StrList.new(),
+        conflicts: StrList.new(),
+        shadows: StrList.new()
+    )
+    if(not exists(entry_dir)):
+        return move ra
+    StrList sfiles = list_dir_files_with_suffix(entry_dir, ".artha")
+    usize fi = 0usize
+    while(fi < sfiles.len()):
+        str fpath = sfiles.get(fi)
+        fi += 1usize
+        match(read(fpath)):
+            case Result.Ok(text):
+                StrList lines = split_lines_list(text)
+                usize li = 0usize
+                while(li < lines.len()):
+                    scan_route_calls_on_line(lines.get(li), fpath, (li + 1usize) as i64, ra)
+                    li += 1usize
+            case Result.Err(_):
+                continue
+    usize n = ra.methods.len()
+    usize i = 0usize
+    while(i < n):
+        str mi = ra.methods.get(i)
+        str si = ra.shapes.get(i)
+        usize j = 0usize
+        while(j < i):
+            if(ra.methods.get(j) == mi and ra.shapes.get(j) == si):
+                i64 li = 0i64
+                i64 lj = 0i64
+                match(ra.lines.get(i)):
+                    case Option.Some(v):
+                        li = v
+                    case Option.None:
+                        li = 0i64
+                match(ra.lines.get(j)):
+                    case Option.Some(v):
+                        lj = v
+                    case Option.None:
+                        lj = 0i64
+                ra.conflicts.push("duplicate/conflicting route {mi} \"{ra.patterns.get(i)}\" at {ra.files.get(i)}:{li} conflicts with \"{ra.patterns.get(j)}\" at {ra.files.get(j)}:{lj}")
+                break
+            j += 1usize
+        i += 1usize
+
+    i = 0usize
+    while(i < n):
+        str sr_shape = ra.shapes.get(i)
+        str sr_meth = ra.methods.get(i)
+        if(not contains(sr_shape, ":*")):
+            StrList sp = split_non_empty(sr_shape, "/")
+            usize j = 0usize
+            while(j < n):
+                str pr_shape = ra.shapes.get(j)
+                if(ra.methods.get(j) == sr_meth and contains(pr_shape, ":*")):
+                    StrList pp = split_non_empty(pr_shape, "/")
+                    if(sp.len() == pp.len()):
+                        bool matches = true
+                        usize k = 0usize
+                        while(k < sp.len()):
+                            str sseg = sp.get(k)
+                            str pseg = pp.get(k)
+                            if(sseg != pseg and pseg != ":*"):
+                                matches = false
+                                break
+                            k += 1usize
+                        if(matches):
+                            ra.shadows.push("static route {sr_meth} \"{ra.patterns.get(i)}\" takes precedence over parameterized \"{ra.patterns.get(j)}\"")
+                j += 1usize
+        i += 1usize
+    return move ra
+
+fn bool is_private_word(str w):
+    return w == "session" or w == "auth" or w == "user" or w == "cookie" or w == "csrf" or w == "current_user" or w == "request" or w == "query" or w == "header" or w == "body" or w == "token" or w == "password" or w == "secret" or w == "env" or w == "rand" or w == "now" or w == "timestamp"
+
+fn StrList find_private_tokens(str text):
+    StrList hits = StrList.new()
+    Slice[u8] bs = text.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        if(is_ident_char(bs[i])):
+            usize start = i
+            while(i < bs.length and is_ident_char(bs[i])):
+                i += 1usize
+            str w = to_ascii_lower(substr_bytes(text, start, i))
+            if(is_private_word(w) and not hits.contains(w)):
+                hits.push(w)
+        else:
+            i += 1usize
+    hits.sort()
+    return move hits
+
+pub struct ClassResult:
+    pub str classification
+    pub str reason
+
+pub fn Result[ClassResult, str] classify_template(str path, StrList explicit_static):
+    str text = ""
+    match(read(path)):
+        case Result.Ok(t):
+            text = move t
+        case Result.Err(e):
+            return Result::[ClassResult, str].Err("failed to read {path}: {io_error_message(e)}")
+    str name = file_name(path)
+    bool marked_static = split_lines_list(text).contains("@static") or explicit_static.contains(name)
+    bool has_live = contains(to_ascii_lower(text),"data-aurora-")
+    bool has_params = contains(text, "@param(")
+    bool has_ctrl = contains(text, "@if(") or contains(text, "@for(")
+    bool has_interp = contains(text,"{{{{")
+    StrList phits = find_private_tokens(text)
+
+    if(marked_static):
+        if(has_live):
+            return Result::[ClassResult, str].Err("{path}: cannot mark template @static because it contains Aurora Live interactive attributes")
+        if(has_params or has_ctrl or has_interp):
+            return Result::[ClassResult, str].Err("{path}: cannot mark template @static because it contains dynamic parameters/expressions")
+        if(phits.len() > 0usize):
+            str pj = phits.join(", ")
+            return Result::[ClassResult, str].Err("{path}: refusing to pre-render @static template referencing private/request-dependent identifier(s): {pj}")
+        return Result::[ClassResult, str].Ok(ClassResult(
+            classification: "STATIC",
+            reason: "explicitly marked @static with zero params, Live attrs, or private/request references"
+        ))
+    if(has_live):
+        return Result::[ClassResult, str].Ok(ClassResult(
+            classification: "INTERACTIVE",
+            reason: "contains declarative data-aurora-* interactive attributes"
+        ))
+    if(has_params or has_ctrl or has_interp):
+        return Result::[ClassResult, str].Ok(ClassResult(
+            classification: "DYNAMIC",
+            reason: "contains template parameters, control flow, or runtime interpolation"
+        ))
+    if(phits.len() > 0usize):
+        str pj = phits.join(", ")
+        return Result::[ClassResult, str].Ok(ClassResult(
+            classification: "DYNAMIC",
+            reason: "conservative fallback due to sensitive/request-like token(s): {pj}"
+        ))
+    return Result::[ClassResult, str].Ok(ClassResult(
+        classification: "STATIC",
+        reason: "pure markup with zero parameters, Live attrs, or request-dependent tokens"
+    ))
+
+fn Result[str, str] render_static_template(str templates_dir, str path):
+    str text = ""
+    match(read(path)):
+        case Result.Ok(t):
+            text = move t
+        case Result.Err(e):
+            return Result::[str, str].Err("failed to read {path}: {io_error_message(e)}")
+    StrList lines = split_lines_list(text)
+    str layout_name = ""
+    usize body_start = 0usize
+    usize i = 0usize
+    while(i < lines.len()):
+        str st = trim(lines.get(i))
+        if(st.len() == 0usize or st == "@static"):
+            body_start = i + 1usize
+            i += 1usize
+            continue
+        if(starts_with(st, "@layout(") and ends_with(st, ")")):
+            layout_name = strip_quotes(substr_bytes(st, 8usize, st.len() - 1usize))
+            if(file_name(layout_name) != layout_name):
+                return Result::[str, str].Err("{path}:{i + 1usize}: invalid layout name '{layout_name}'")
+            body_start = i + 1usize
+            i += 1usize
+            continue
+        break
+    StringBuilder body_sb = StringBuilder.new()
+    i = body_start
+    while(i < lines.len()):
+        body_sb.push_str(lines.get(i))
+        body_sb.push_byte(10u8)
+        i += 1usize
+    str body = body_sb.to_str()
+    if(layout_name.len() > 0usize):
+        str lp = join(templates_dir, layout_name)
+        if(not exists(lp)):
+            return Result::[str, str].Err("{path}: layout '{layout_name}' not found")
+        str ltext = ""
+        match(read(lp)):
+            case Result.Ok(t):
+                ltext = move t
+            case Result.Err(e):
+                return Result::[str, str].Err("failed to read {lp}: {io_error_message(e)}")
+        str layout_rest = replace(ltext,"{{{{{{ content }}}}}}","")
+        if(contains(layout_rest,"{{{{") or contains(layout_rest,"@param") or contains(layout_rest,"@if") or contains(layout_rest,"@for") or contains(to_ascii_lower(layout_rest),"data-aurora-")):
+            return Result::[str,str].Err("refusing dynamic layout for static page: {lp}")
+        str marker = "{{{{{{ content }}}}}}"
+        match(find(ltext, marker)):
+            case Option.None:
+                return Result::[str, str].Err("{lp}: layout missing '{{{{{{{{{{{{ content }}}}}}}}}}}}'")
+            case Option.Some(mpos):
+                str before = substr_bytes(ltext, 0usize, mpos)
+                str after = substr_bytes(ltext, mpos + marker.len(), ltext.len())
+                return Result::[str, str].Ok(before + body + after)
+    return Result::[str, str].Ok(move body)
+
+pub fn str minify_css(str css):
+    StringBuilder raw = StringBuilder.with_capacity(css.len())
+    Slice[u8] bs = css.as_slice()
+    usize i = 0usize
+    u8 in_str = 0u8
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(in_str != 0u8):
+            raw.push_byte(c)
+            if(c == 92u8 and i + 1usize < bs.length):
+                i += 1usize
+                raw.push_byte(bs[i])
+            elif(c == in_str):
+                in_str = 0u8
+            i += 1usize
+            continue
+        if(c == 34u8 or c == 39u8):
+            in_str = c
+            raw.push_byte(c)
+            i += 1usize
+            continue
+        if(c == 47u8 and i + 1usize < bs.length and bs[i + 1usize] == 42u8):
+            i += 2usize
+            while(i + 1usize < bs.length and not (bs[i] == 42u8 and bs[i + 1usize] == 47u8)):
+                i += 1usize
+            if(i + 1usize < bs.length):
+                i += 2usize
+            else:
+                i = bs.length
+            continue
+        raw.push_byte(c)
+        i += 1usize
+    StrList lines = split_lines_list(raw.to_str())
+    StringBuilder out = StringBuilder.with_capacity(css.len())
+    bool first = true
+    i = 0usize
+    while(i < lines.len()):
+        str t = trim(lines.get(i))
+        if(t.len() > 0usize):
+            if(not first):
+                out.push_byte(10u8)
+            out.push_str(t)
+            first = false
+        i += 1usize
+    return out.to_str()
+
+pub fn str minify_html(str html_text):
+    str lower = to_ascii_lower(html_text)
+    if(contains(lower,"<script") or contains(lower,"<style") or contains(lower,"<textarea") or contains(lower,"<pre") or contains(lower,"<template") or contains(lower,"<svg")):
+        return clone_str(html_text)
+    StringBuilder out = StringBuilder.with_capacity(html_text.len())
+    Slice[u8] bs = html_text.as_slice()
+    usize i = 0usize
+    usize n = bs.length
+    while(i < n):
+        if(bs[i] == 60u8 and i + 3usize < n and bs[i + 1usize] == 33u8 and bs[i + 2usize] == 45u8 and bs[i + 3usize] == 45u8):
+            bool keep = (i + 4usize < n and bs[i + 4usize] == 91u8)
+            usize end = i + 4usize
+            while(end + 2usize < n and not (bs[end] == 45u8 and bs[end + 1usize] == 45u8 and bs[end + 2usize] == 62u8)):
+                end += 1usize
+            if(end + 2usize < n):
+                end += 3usize
+            else:
+                end = n
+            if(keep):
+                out.push_str(substr_bytes(html_text, i, end))
+            i = end
+            continue
+        out.push_byte(bs[i])
+        i += 1usize
+    return trim(out.to_str())
+
+pub fn StrList find_referenced_templates(str src_dir, str templates_dir):
+    StrList all_tpls = list_dir_files_with_suffix(templates_dir, ".aurora.html")
+    StrList referenced = StrList.new()
+    if(not exists(src_dir)):
+        usize i = 0usize
+        while(i < all_tpls.len()):
+            str nm = file_name(all_tpls.get(i))
+            if(not starts_with(nm, "layout")):
+                referenced.push(nm)
+            i += 1usize
+        return move referenced
+    StringBuilder src_blob = StringBuilder.new()
+    StrList sfiles = list_dir_files_with_suffix(src_dir, ".artha")
+    usize si = 0usize
+    while(si < sfiles.len()):
+        match(read(sfiles.get(si))):
+            case Result.Ok(t):
+                src_blob.push_str(t)
+                src_blob.push_byte(10u8)
+            case Result.Err(_):
+                int _e = 0
+        si += 1usize
+    str blob = src_blob.to_str()
+    // A wildcard import can reference any generated renderer.
+    bool wildcard = contains(blob,"import templates_gen\n")
+    usize ti = 0usize
+    while(ti < all_tpls.len()):
+        str nm = file_name(all_tpls.get(ti))
+        if(not starts_with(nm, "layout")):
+            str stem = sanitize_ident(replace(nm, ".aurora.html", ""))
+            if(wildcard or contains(blob, "render_tpl_{stem}") or contains(blob, nm)):
+                referenced.push(nm)
+        ti += 1usize
+    return move referenced
+
+fn i64 generate_embedded_assets_c(StrList rels, StrList mimes, StrList full_paths, StrList digests, str out_c):
+    StringBuilder sb = StringBuilder.new()
+    sb.push_str("/* GENERATED BY Aurora AOT (--embed-assets) — DO NOT EDIT. */\n")
+    sb.push_str("#include <stddef.h>\n#include <stdint.h>\n\n")
+    sb.push_str("typedef struct {{\n    const char *path;\n    const char *content_type;\n    const char *etag;\n    const uint8_t *data;\n    size_t len;\n}} AuroraEmbeddedAsset;\n\n")
+    StringBuilder entries = StringBuilder.new()
+    i64 total = 0i64
+    usize i = 0usize
+    while(i < rels.len()):
+        str rel = rels.get(i)
+        str mime = mimes.get(i)
+        str fp = full_paths.get(i)
+        str dig = digests.get(i)
+        match(read_bytes(fp)):
+            case Result.Ok(data):
+                sb.push_str("static const uint8_t aurora_asset_{i}[] = {{ ")
+                if(data.len == 0usize):
+                    sb.push_str("0x00u")
+                else:
+                    usize b = 0usize
+                    while(b < data.len):
+                        if(b > 0usize):
+                            sb.push_str(", ")
+                        match(data.get(b)):
+                            case Option.Some(bv):
+                                sb.push_str("0x{u8_to_hex2(bv)}u")
+                            case Option.None:
+                                break
+                        b += 1usize
+                sb.push_str(" }};\n")
+                str etag_short = substr_bytes(dig, 0usize, 16usize)
+                entries.push_str("    {{ \"/{escape_c_str_content(rel)}\", \"{escape_c_str_content(mime)}\", \"\\\"{etag_short}\\\"\", aurora_asset_{i}, {data.len}u }},\n")
+                total += data.len as i64
+            case Result.Err(_):
+                return -1i64
+        i += 1usize
+    sb.push_str("\nconst AuroraEmbeddedAsset aurora_embedded_assets[] = {{\n")
+    sb.push_str(entries.to_str())
+    sb.push_str("}};\nconst size_t aurora_embedded_asset_count = {rels.len()}u;\n")
+    str pd = parent(out_c)
+    if(pd.len() > 0usize):
+        create_dir_all(pd)
+    atomic_write(out_c, sb.to_str())
+    return total
+
+pub fn Result[AotReport, str] run_aot_analysis(
+    str project_dir,
+    str out_dir,
+    str cache_dir,
+    bool minify,
+    bool embed_assets,
+    i64 embed_warn_bytes,
+    StrList explicit_static,
+    str templates_dir_name,
+    str public_dir_name,
+    str live_asset
+):
+    AotReport report = empty_aot_report()
+    str src_dir = join(project_dir, "src")
+    str templates_dir = join(project_dir, templates_dir_name)
+    str public_dir = join(project_dir, public_dir_name)
+    str out_public = join(out_dir, "public")
+    match(create_dir_all(out_public)):
+        case Result.Ok(_):
+            int _ok = 0
+        case Result.Err(e):
+            return Result::[AotReport, str].Err("mkdir failed: {io_error_message(e)}")
+
+    JsonWriter mjw = JsonWriter.new()
+    mjw.begin_object()
+    mjw.key("assets")
+    mjw.begin_object()
+
+    StrList emb_rels = StrList.new()
+    StrList emb_mimes = StrList.new()
+    StrList emb_paths = StrList.new()
+    StrList emb_digests = StrList.new()
+
+    if(exists(public_dir)):
+        StrList pfiles = list_files_recursive(public_dir)
+        usize fi = 0usize
+        while(fi < pfiles.len()):
+            str fp = pfiles.get(fi)
+            fi += 1usize
+            str rel = relative_to(public_dir, fp)
+            if(live_asset.len() > 0usize and rel == "aurora-live.js"):
+                fp = clone_str(live_asset)
+            Vec[u8] raw = Vec::[u8].new()
+            match(read_bytes(fp)):
+                case Result.Ok(b):
+                    raw = move b
+                case Result.Err(e):
+                    return Result::[AotReport,str].Err(io_error_message(e))
+            report.assets_bytes_before += raw.len as i64
+            str mode = "raw"
+            if(minify):
+                mode = "min-v2"
+            Vec[u8] key_in = Vec::[u8].new()
+            str prefix = "{mode}:{rel}:"
+            Slice[u8] pbs = prefix.as_slice()
+            usize pi = 0usize
+            while(pi < pbs.length):
+                key_in.push(pbs[pi])
+                pi += 1usize
+            pi = 0usize
+            while(pi < raw.len):
+                match(raw.get(pi)):
+                    case Option.Some(bv):
+                        key_in.push(bv)
+                    case Option.None:
+                        break
+                pi += 1usize
+            str ckey = sha256_hex_bytes(key_in.as_slice())
+            str cache_path = join(join(cache_dir, "assets"), ckey)
+            Vec[u8] opt_bytes = Vec::[u8].new()
+            if(exists(cache_path)):
+                match(read_bytes(cache_path)):
+                    case Result.Ok(cb):
+                        opt_bytes = move cb
+                        report.cache_hits += 1i64
+                    case Result.Err(_):
+                        report.cache_misses += 1i64
+                        opt_bytes = move raw
+            else:
+                report.cache_misses += 1i64
+                str ext = to_ascii_lower(extension(rel))
+                if(minify and ext == "css"):
+                    str min_s = minify_css(from_utf8_lossy(raw.as_slice()))
+                    Slice[u8] mbs = min_s.as_slice()
+                    usize mi = 0usize
+                    while(mi < mbs.length):
+                        opt_bytes.push(mbs[mi])
+                        mi += 1usize
+                elif(minify and (ext == "html" or ext == "htm")):
+                    str min_s = minify_html(from_utf8_lossy(raw.as_slice()))
+                    Slice[u8] mbs = min_s.as_slice()
+                    usize mi = 0usize
+                    while(mi < mbs.length):
+                        opt_bytes.push(mbs[mi])
+                        mi += 1usize
+                else:
+                    opt_bytes = move raw
+                create_dir_all(join(cache_dir, "assets"))
+                atomic_write_bytes(cache_path, opt_bytes.as_slice())
+            report.assets_bytes_after += opt_bytes.len as i64
+            report.assets_optimized += 1i64
+            str dst = join(out_public, rel)
+            str dpar = parent(dst)
+            if(dpar.len() > 0usize):
+                create_dir_all(dpar)
+            try write_private_file(dst, opt_bytes.as_slice())
+            str digest = sha256_hex_bytes(opt_bytes.as_slice())
+            str mime = guess_mime_type(rel)
+            str etag_short = substr_bytes(digest, 0usize, 16usize)
+            mjw.key("/{rel}")
+            mjw.begin_object()
+            mjw.key("bytes")
+            mjw.val_i64(opt_bytes.len as i64)
+            mjw.key("content_type")
+            mjw.val_str(mime)
+            mjw.key("etag")
+            mjw.val_str("\"{etag_short}\"")
+            mjw.key("sha256")
+            mjw.val_str(digest)
+            mjw.end_object()
+            if(embed_assets):
+                emb_rels.push(rel)
+                emb_mimes.push(mime)
+                emb_paths.push(dst)
+                emb_digests.push(digest)
+    mjw.end_object()
+    mjw.key("schema")
+    mjw.val_i64(1i64)
+    mjw.end_object()
+    atomic_write(join(out_public, "asset-manifest.json"), pretty_json_str(mjw.finish()))
+
+    RouteAnalysis ra = analyze_routes(src_dir)
+    report.routes_compiled = ra.methods.len() as i64
+    report.route_conflicts = ra.conflicts.len() as i64
+    report.route_shadows = ra.shadows.len() as i64
+    report.dynamic_routes_retained = ra.methods.len() as i64
+    usize ri = 0usize
+    while(ri < ra.methods.len()):
+        add_decision(report, "route", "{ra.methods.get(ri)} {ra.patterns.get(ri)}", "DYNAMIC", "compiled", ra.reasons.get(ri), 0i64)
+        ri += 1usize
+    if(ra.conflicts.len() > 0usize):
+        return Result::[AotReport, str].Err(ra.conflicts.join("; "))
+
+    if(exists(templates_dir)):
+        StrList referenced = find_referenced_templates(src_dir, templates_dir)
+        str static_out_dir = join(out_dir, "static_pages")
+        StrList tfiles = list_dir_files_with_suffix(templates_dir, ".aurora.html")
+        usize ti = 0usize
+        while(ti < tfiles.len()):
+            str tf = tfiles.get(ti)
+            ti += 1usize
+            str nm = file_name(tf)
+            if(starts_with(nm, "layout")):
+                continue
+            ClassResult cls = ClassResult(classification: "DYNAMIC", reason: "")
+            match(classify_template(tf, explicit_static)):
+                case Result.Ok(c):
+                    cls = move c
+                case Result.Err(e):
+                    return Result::[AotReport, str].Err(move e)
+            if(cls.classification == "STATIC" and (explicit_static.contains(nm) or marked_for_publication(tf))):
+                str rendered = ""
+                match(render_static_template(templates_dir, tf)):
+                    case Result.Ok(s):
+                        rendered = move s
+                    case Result.Err(e):
+                        return Result::[AotReport, str].Err(move e)
+                if(minify):
+                    rendered = minify_html(rendered)
+                str ckey = sha256_hex_str("static:{nm}:{rendered}")
+                str cpath = join(join(cache_dir, "static_pages"), ckey)
+                if(exists(cpath)):
+                    report.cache_hits += 1i64
+                    match(read(cpath)):
+                        case Result.Ok(cs):
+                            rendered = move cs
+                        case Result.Err(_):
+                            int _rc = 0
+                else:
+                    report.cache_misses += 1i64
+                    create_dir_all(join(cache_dir, "static_pages"))
+                    atomic_write(cpath, rendered)
+                create_dir_all(static_out_dir)
+                str filename = replace(nm, ".aurora.html", ".html")
+                str dest = join(static_out_dir,filename)
+                try write_private_file(dest,rendered.as_slice())
+                if(embed_assets):
+                    if(emb_rels.contains(filename)):
+                        return Result::[AotReport,str].Err("duplicate embedded path {filename}")
+                    emb_rels.push(filename)
+                    emb_paths.push(dest)
+                    emb_mimes.push("text/html")
+                    emb_digests.push(sha256_hex_str(rendered))
+                report.static_pages_generated += 1i64
+                add_decision(report, "template", nm, "STATIC", "prerendered", cls.reason, rendered.len() as i64)
+            elif(not referenced.contains(nm)):
+                report.templates_pruned += 1i64
+                add_decision(report, "template", nm, cls.classification, "pruned", "unreferenced by src/*.artha; omitted from generated build output", 0i64)
+            else:
+                report.templates_compiled += 1i64
+                if(cls.classification == "INTERACTIVE"):
+                    report.interactive_routes += 1i64
+                add_decision(report, "template", nm, cls.classification, "compiled", cls.reason, 0i64)
+
+    if(embed_assets):
+        if(live_asset.len() > 0usize and not emb_rels.contains("aurora-live.js")):
+            emb_rels.push("aurora-live.js")
+            emb_paths.push(live_asset)
+            emb_mimes.push("application/javascript")
+            emb_digests.push(sha256_file_hex(live_asset))
+        if(emb_rels.len() == 0usize):
+            return Result::[AotReport,str].Err("embedding requires files under the configured public directory")
+        str emb_c = join(out_dir, "assets_embedded.c")
+        report.embedded_assets_bytes = generate_embedded_assets_c(emb_rels, emb_mimes, emb_paths, emb_digests, emb_c)
+        if(report.embedded_assets_bytes < 0i64):
+            return Result::[AotReport,str].Err("cannot read an embedded asset")
+        if(report.embedded_assets_bytes > embed_warn_bytes):
+            report.warnings.push("embedded assets total {report.embedded_assets_bytes} bytes (exceeds warning threshold {embed_warn_bytes})")
+
+    atomic_write(join(out_dir, "aot-report.json"), aot_report_json(report))
+    return Result::[AotReport, str].Ok(move report)
+
+// A pure fragment in an authenticated route is not permission to publish a file.
+fn bool marked_for_publication(str path):
+    match(read(path)):
+        case Result.Ok(text):
+            return split_lines_list(text).contains("@static")
+        case Result.Err(_):
+            return false
+    return false

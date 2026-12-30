@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and runs the native Replay recording-core tests (native/aurora_replay_ui.c).
 
-Uses the real Python sanitiser helper, so the native path is tested against the same validation as the
+Uses both the reference and Artha sanitiser helpers, so the native path is tested against the same validation as the
 Python tests. Runs again under AddressSanitizer and UndefinedBehaviorSanitizer. Skips with a notice
 if clang is not installed.
 """
@@ -47,14 +47,17 @@ def main() -> int:
                 print(f"[FAIL] native build ({label}):\n{build.stderr}")
                 return 1
             env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1")
-            run = subprocess.run(
-                [str(exe), sys.executable, str(REPO / "src" / "cli" / "replay_capture.py"),
-                 str(work / "valid.png"), str(work / "junk.bin"), str(REPO / "src" / "cli" / "replay_export.py")],
-                capture_output=True, text=True, env=env, timeout=120)
-            if run.returncode != 0:
-                print(f"[FAIL] native tests ({label}):\n{run.stdout}{run.stderr}")
-                return 1
-            print(f"[ok] native replay UI tests ({label})")
+            for mode, interpreter, capture, export in [
+                ("reference", sys.executable, REPO / "src/cli/replay_capture.py", REPO / "src/cli/replay_export.py"),
+                ("native", "", REPO / "build/aurora-replay-capture", REPO / "build/aurora-replay-export"),
+            ]:
+                run = subprocess.run(
+                    [exe, interpreter, capture, work / "valid.png", work / "junk.bin", export],
+                    capture_output=True, text=True, env=env, timeout=120)
+                if run.returncode != 0:
+                    print(f"[FAIL] native tests ({label}, {mode}):\n{run.stdout}{run.stderr}")
+                    return 1
+                print(f"[ok] native replay UI tests ({label}, {mode})")
         print("ALL NATIVE REPLAY TESTS PASSED")
         return 0
     finally:
