@@ -130,6 +130,24 @@
   byId('open-report-btn').addEventListener('click', requestOpen);
   byId('empty-open-btn').addEventListener('click', requestOpen);
 
+  // Theme toggle (light/dark, follows system preference initially)
+  const cssVar = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const themeBtn = byId('theme-toggle');
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    themeBtn.textContent = dark ? 'Light mode' : 'Dark mode';
+    if (hasReport) {
+      if (activeTab === 'overview') activeStartupDrawer();
+      if (activeTab === 'resources') for (const d of activeChartDrawers) d(null);
+    }
+  }
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  applyTheme(prefersDark);
+  themeBtn.addEventListener('click', () => {
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!isDark);
+  });
+
   function showEmpty(errMsg) {
     hasReport = false;
     byId('empty-state').hidden = false;
@@ -386,19 +404,22 @@
       canvas.width = W;
       canvas.height = padT + stages.length * rowH + padB;
       const ctx = canvas.getContext('2d');
+      const cText = cssVar('--canvas-text') || '#526b75';
+      const cGrid = cssVar('--canvas-grid') || '#e7eff0';
+      const cInk = cssVar('--ink') || '#122933';
       ctx.clearRect(0, 0, W, canvas.height);
       ctx.font = '12px system-ui, sans-serif';
       stages.forEach(([label, val], idx) => {
         const y = padT + idx * rowH;
-        const barW = Math.max(4, (val / maxV) * (W - padL - padR));
-        ctx.fillStyle = '#526b75';
+        const barW = Math.max(6, (val / maxV) * (W - padL - padR));
+        ctx.fillStyle = cText;
         ctx.textAlign = 'right';
         ctx.fillText(label, padL - 12, y + 16);
-        ctx.fillStyle = '#e7eff0';
+        ctx.fillStyle = cGrid;
         ctx.fillRect(padL, y + 5, W - padL - padR, 14);
-        ctx.fillStyle = idx === stages.length - 1 ? '#0a7a70' : '#2563eb';
+        ctx.fillStyle = idx === stages.length - 1 ? '#0b9b8d' : '#3b82f6';
         ctx.fillRect(padL, y + 5, barW, 14);
-        ctx.fillStyle = '#122933';
+        ctx.fillStyle = cInk;
         ctx.textAlign = 'left';
         ctx.fillText(val.toFixed(0) + ' ms', padL + barW + 8, y + 16);
       });
@@ -563,6 +584,8 @@
         const W = 960, H = 190, pL = 78, pR = 20, pT = 16, pB = 28;
         const plotW = W - pL - pR, plotH = H - pT - pB;
         const ctx = canvas.getContext('2d');
+        const cGrid = cssVar('--canvas-grid') || '#e2ecee';
+        const cText = cssVar('--canvas-text') || '#526b75';
         ctx.clearRect(0, 0, W, H);
         const tMin = samples[0].t_ms, tMax = Math.max(samples[samples.length - 1].t_ms, tMin + 1);
         let yMax = 0;
@@ -570,7 +593,7 @@
         if (yMax <= 0) yMax = 1;
         const xOf = t => pL + ((t - tMin) / (tMax - tMin)) * plotW;
         const yOf = v => pT + plotH - (v / yMax) * plotH;
-        ctx.strokeStyle = '#e2ecee'; ctx.lineWidth = 1; ctx.fillStyle = '#526b75';
+        ctx.strokeStyle = cGrid; ctx.lineWidth = 1; ctx.fillStyle = cText;
         ctx.font = '11px system-ui, sans-serif'; ctx.textAlign = 'right';
         for (let g = 0; g <= 4; g++) {
           const val = yMax * (g / 4), y = yOf(val);
@@ -583,16 +606,25 @@
           ctx.fillText((t / 1000).toFixed(1) + 's', xOf(t), H - 8);
         }
         for (const sr of activeSeries) {
-          ctx.strokeStyle = sr.color; ctx.lineWidth = 2.2; ctx.beginPath();
-          let started = false;
-          for (const s of samples) {
-            if (!isNum(s[sr.key]) || s[sr.key] < 0) continue;
-            const x = xOf(s.t_ms), y = yOf(s[sr.key]);
-            if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+          const pts = [];
+          for (const s of samples) if (isNum(s[sr.key]) && s[sr.key] >= 0) pts.push([xOf(s.t_ms), yOf(s[sr.key])]);
+          if (pts.length >= 2) {
+            ctx.save();
+            ctx.globalAlpha = 0.1;
+            ctx.fillStyle = sr.color;
+            ctx.beginPath();
+            ctx.moveTo(pts[0][0], pT + plotH);
+            for (const p of pts) ctx.lineTo(p[0], p[1]);
+            ctx.lineTo(pts[pts.length - 1][0], pT + plotH);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
           }
+          ctx.strokeStyle = sr.color; ctx.lineWidth = 2.4; ctx.beginPath();
+          pts.forEach((p, idx) => { if (idx === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]); });
           ctx.stroke();
-          if (samples.length === 1 && isNum(samples[0][sr.key])) {
-            ctx.fillStyle = sr.color; ctx.beginPath(); ctx.arc(xOf(samples[0].t_ms), yOf(samples[0][sr.key]), 4, 0, Math.PI * 2); ctx.fill();
+          if (pts.length === 1) {
+            ctx.fillStyle = sr.color; ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], 4.5, 0, Math.PI * 2); ctx.fill();
           }
         }
         if (isNum(hoverIdx) && hoverIdx >= 0 && hoverIdx < samples.length) {

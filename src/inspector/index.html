@@ -16,6 +16,7 @@
       </div>
     </div>
     <div class="topbar-badges">
+      <button type="button" id="theme-toggle" class="btn btn-dark" title="Switch light or dark theme">Dark mode</button>
       <button type="button" id="open-report-btn" class="btn btn-dark">Open report…</button>
       <span class="badge badge-teal">Offline · Private</span>
       <span class="badge badge-muted">Read-only</span>
@@ -29,7 +30,12 @@
     <h1>Open a bug report</h1>
     <p class="muted">Drop a <code>.aurbug</code> file anywhere in this window, or pick one from your computer.</p>
     <button type="button" id="empty-open-btn" class="btn btn-primary">Choose .aurbug file…</button>
-    <p class="muted small hint-line">Everything stays on your computer. No project, compiler, or internet needed.</p>
+    <div class="trust-row">
+      <span class="chip-static">Offline only</span>
+      <span class="chip-static">Read-only</span>
+      <span class="chip-static">Nothing uploaded</span>
+    </div>
+    <p class="muted small hint-line">No project, compiler, or internet needed.</p>
     <p id="empty-error" class="empty-error" hidden></p>
   </div>
 </section>
