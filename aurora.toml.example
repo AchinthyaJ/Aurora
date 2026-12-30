@@ -1,9 +1,9 @@
-# Optional Aurora project configuration (schema = 1).
-# Static websites (Model A) require no aurora.toml at all.
+# Aurora project configuration (schema = 1).
+# Lists all essential Aurora subsystems with safe defaults.
 
 schema = 1
 name = "my-aurora-app"
-model = "fullstack" # "static" | "fullstack" | "ui"
+model = "fullstack" # "static" | "fullstack" | "ui" | "desktop"
 
 [server]
 host = "127.0.0.1" # Default loopback; never bind 0.0.0.0 implicitly in dev
@@ -22,3 +22,44 @@ write_timeout_ms = 15000
 keepalive_timeout_ms = 10000
 max_requests_per_conn = 1000
 trust_proxy_headers = false
+
+[permissions]
+filesystem_read = ["./public"]
+filesystem_write = []
+network = []
+process = false
+environment = ["AURORA_HOST", "AURORA_PORT", "AURORA_DEV_MODE"]
+
+[limits]
+request_size = "1MB"
+request_timeout = "15s"
+connections = 1024
+memory_mb = 256
+max_open_files = 4096
+
+[aot]
+enabled = true
+minify_assets = true
+embed_assets = false
+cache_dir = ".aurora-cache"
+
+[contracts]
+dir = "contracts"
+
+[replay]
+enabled = false
+debug_shortcut = "Super+Shift+F6"
+screenshot_shortcut = "F10"
+allow_user_remapping = true
+capture_screenshots = true
+allow_bug_description = true
+auto_upload = false
+
+# Uncomment for an optional Aurora Fusion desktop target (zero-port aurora://app):
+# [fusion]
+# title = "My Aurora App"
+# width = 1280
+# height = 720
+# resizable = true
+# allowed_origins = ["aurora://app"]
+# capabilities = ["app.ready", "window.minimize", "window.toggle_maximize", "window.close", "window.begin_drag"]

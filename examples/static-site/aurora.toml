@@ -1,0 +1,42 @@
+# Aurora Static Site example (Model A — zero Artha code).
+
+schema = 1
+name = "static-site"
+model = "static"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+public_dir = "public"
+
+[permissions]
+filesystem_read = ["./public"]
+filesystem_write = []
+network = []
+process = false
+environment = ["AURORA_HOST", "AURORA_PORT", "AURORA_DEV_MODE"]
+
+[limits]
+request_size = "1MB"
+request_timeout = "5s"
+connections = 512
+memory_mb = 128
+max_open_files = 1024
+
+[aot]
+enabled = true
+minify_assets = true
+embed_assets = false
+cache_dir = ".aurora-cache"
+
+[contracts]
+dir = "contracts"
+
+[replay]
+enabled = false
+debug_shortcut = "Super+Shift+F6"
+screenshot_shortcut = "F10"
+allow_user_remapping = true
+capture_screenshots = true
+allow_bug_description = true
+auto_upload = false
