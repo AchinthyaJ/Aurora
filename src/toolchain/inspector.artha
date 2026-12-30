@@ -53,40 +53,73 @@ fn Result[JsonDoc,str] document(str raw):
             return Result::[JsonDoc,str].Err(json_error_format(e))
     return Result::[JsonDoc,str].Err("invalid JSON")
 
-fn Result[int,str] show(str root, str tmp, BugEntryStore store, bool launch):
-    str static_dir = join(root,"src/inspector")
-    str public = join(tmp,"inspector-assets/public")
+pub fn Result[str,str] build_inspector_payload(BugEntryStore store, str source_path, Slice[u8] raw_bytes, str shot_out_dir):
     str note_raw = try entry(store,"description.txt","")
     str note = try validate_description(note_raw)
     str events = try entry(store,"events.json","[]")
     JsonDoc edoc = try document(events)
     if(not array_ok(edoc,edoc.root,1000usize)):
-        return Result::[int,str].Err("invalid event list")
+        return Result::[str,str].Err("invalid event list")
     str env = try entry(store,"environment.json","{{}}")
     JsonDoc envdoc = try document(env)
     str lock = try entry(store,"dependencies.lock","{{}}")
     JsonDoc deps = try document(lock)
-    str comp = compare_libraries(deps,field(deps,deps.root,"loaded_libraries"))
+    usize loaded_libs = field(deps,deps.root,"loaded_libraries")
+    str comp = compare_libraries(deps,loaded_libs)
+    str comp_detail = compare_libraries_json(deps,loaded_libs)
     str resources = try entry(store,"resources.json","{{}}")
     JsonDoc samples = try document(resources)
     str report = try entry(store,"report.json","{{}}")
     JsonDoc meta = try document(report)
+    str redactions = try entry(store,"redactions.json","{{}}")
+    JsonDoc reddoc = try document(redactions)
     i64 dropped = json_get_i64_or(meta,meta.root,"dropped_events",0i64)
     i64 refused = json_get_i64_or(meta,meta.root,"refused_screenshots",0i64)
     str limits = "Dropped events: {dropped}. Refused screenshots: {refused}."
     StrList images = StrList.new()
+    StrList manifest_rows = StrList.new()
     usize i = 0usize
     while(i < store.len()):
         str name = store.name_at(i)
+        Slice[u8] ed = store.data_at(i)
+        str esha = sha256_hex_bytes(ed)
+        manifest_rows.push("{{\"name\":{escape_json_str(name)},\"bytes\":{ed.length},\"sha256\":{escape_json_str(esha)}}}")
         if(is_screenshot_name(name)):
             if(images.len() >= 10usize):
-                return Result::[int,str].Err("too many screenshots")
-            PngInfo info = try validate_png(store.data_at(i))
-            images.push(escape_json_str(file_name(name)))
-            try write_private_file(join(public,file_name(name)),store.data_at(i))
+                return Result::[str,str].Err("too many screenshots")
+            PngInfo info = try validate_png(ed)
+            str fname = file_name(name)
+            images.push("{{\"file\":{escape_json_str(fname)},\"bytes\":{ed.length},\"width\":{info.width},\"height\":{info.height},\"bit_depth\":{info.bit_depth as i64},\"color_type\":{info.color_type as i64},\"sha256\":{escape_json_str(esha)}}}")
+            if(shot_out_dir.len() > 0usize):
+                try write_private_file(join(shot_out_dir,fname),ed)
         i += 1usize
-    str names = images.join(",")
-    str data = "{{\"note\":{escape_json_str(note)},\"events\":{events},\"environment\":{env},\"resources\":{resources},\"comparison\":{escape_json_str(comp)},\"limits\":{escape_json_str(limits)},\"images\":[{names}]}}"
+    str bsha = sha256_hex_bytes(raw_bytes)
+    str bname = file_name(source_path)
+    str bundle_json = "{{\"file_name\":{escape_json_str(bname)},\"bytes\":{raw_bytes.length},\"sha256\":{escape_json_str(bsha)},\"entries\":[" + manifest_rows.join(",") + "]}}"
+    str imgs_json = images.join(",")
+    return Result::[str,str].Ok("{{\"bundle\":{bundle_json},\"note\":{escape_json_str(note)},\"events\":{events},\"environment\":{env},\"dependencies\":{lock},\"resources\":{resources},\"report\":{report},\"redactions\":{redactions},\"comparison\":{escape_json_str(comp)},\"comparison_detail\":{comp_detail},\"limits\":{escape_json_str(limits)},\"images\":[{imgs_json}]}}")
+
+pub fn Result[int,str] decode_aurbug_to_dir(str path, str out_dir):
+    Vec[u8] raw = try load_binary(path,50331772u64)
+    BugEntryStore store = try decode_aurbug(raw.as_slice())
+    match(create_dir_all(out_dir)):
+        case Result.Err(e):
+            return Result::[int,str].Err(io_error_message(e))
+        case Result.Ok(_):
+            int _ok = 0
+    str data = try build_inspector_payload(store,path,raw.as_slice(),out_dir)
+    try write_private_file(join(out_dir,"data.json"),data.as_slice())
+    return Result::[int,str].Ok(0)
+
+pub fn Result[str,str] inspect_aurbug_json(str path):
+    Vec[u8] raw = try load_binary(path,50331772u64)
+    BugEntryStore store = try decode_aurbug(raw.as_slice())
+    return build_inspector_payload(store,path,raw.as_slice(),"")
+
+fn Result[int,str] show(str root, str tmp, BugEntryStore store, str source_path, Slice[u8] raw_bytes, bool launch):
+    str static_dir = join(root,"src/inspector")
+    str public = join(tmp,"inspector-assets/public")
+    str data = try build_inspector_payload(store,source_path,raw_bytes,public)
     str html = try load_text(join(static_dir,"index.html"))
     html = html + "<pre id='data' hidden>" + escape_html(data) + "</pre></html>"
     try write_private_file(join(public,"index.html"),html.as_slice())
@@ -94,7 +127,7 @@ fn Result[int,str] show(str root, str tmp, BugEntryStore store, bool launch):
     str css = try load_text(join(static_dir,"style.css"))
     try write_private_file(join(public,"inspect.js"),js.as_slice())
     try write_private_file(join(public,"style.css"),css.as_slice())
-    str config = "[fusion]\ntitle = \"Replay Inspector\"\nwidth = 1120\nheight = 820\ncapabilities = [\"app.ready\"]\n"
+    str config = "[fusion]\ntitle = \"Aurora Replay Inspector\"\nwidth = 1280\nheight = 860\ncapabilities = [\"app.ready\"]\n"
     try write_private_file(join(tmp,"aurora.toml"),config.as_slice())
     str exe = try build_desktop_launcher(root,join(tmp,"inspector"),"release",tmp)
     if(not launch):
@@ -143,7 +176,7 @@ fn Result[int,str] handle(str root, str action, str path, str dest, str tmp):
         raw = try unpack(raw.as_slice(),tmp)
     BugEntryStore store = try decode_aurbug(raw.as_slice())
     if(action == "open"):
-        return show(root,tmp,store,true)
+        return show(root,tmp,store,path,raw.as_slice(),true)
     if(action == "zip"):
         ZipWriter zip = ZipWriter.new()
         match(zip.add_file("report.aurbug",raw.as_slice(),LEVEL_DEFAULT)):

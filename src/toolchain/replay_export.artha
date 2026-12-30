@@ -17,10 +17,33 @@ import replay_schema
 extern "C":
     fn i32 getppid()
 
+fn append_opt_i64(inout StringBuilder sb, JsonDoc doc, str key):
+    i64 v = json_get_i64_or(doc, doc.root, key, -1i64)
+    if(v >= 0i64):
+        sb.push_str(",\"{key}\":{v}")
+
 fn str resource_samples(str dir):
     str path = join(dir,"resources.jsonl")
     StrList samples = StrList.new()
-    if(bounded_regular(path,600000u64)):
+    i64 sample_count = 0i64
+    i64 first_t = -1i64
+    i64 last_t = -1i64
+    i64 first_cpu = -1i64
+    i64 last_cpu = -1i64
+    i64 max_peak_rss = 0i64
+    i64 first_rss = -1i64
+    i64 last_rss = -1i64
+    i64 max_threads = -1i64
+    i64 max_fds = -1i64
+    i64 first_minflt = -1i64
+    i64 last_minflt = -1i64
+    i64 first_majflt = -1i64
+    i64 last_majflt = -1i64
+    i64 first_vcsw = -1i64
+    i64 last_vcsw = -1i64
+    i64 first_ivcsw = -1i64
+    i64 last_ivcsw = -1i64
+    if(bounded_regular(path,1600000u64)):
         match(read(path)):
             case Result.Ok(raw):
                 StrList lines = split_lines_list(raw)
@@ -36,10 +59,205 @@ fn str resource_samples(str dir):
                             i64 cpu = json_get_i64_or(doc,doc.root,"cpu_ms",-1i64)
                             i64 rss = json_get_i64_or(doc,doc.root,"peak_rss_kib",-1i64)
                             if(t >= 0i64 and cpu >= 0i64 and rss >= 0i64):
-                                samples.push("{{\"t_ms\":{t},\"cpu_ms\":{cpu},\"peak_rss_kib\":{rss}}}")
+                                StringBuilder sb = StringBuilder.new()
+                                sb.push_str("{{\"t_ms\":{t},\"cpu_ms\":{cpu},\"peak_rss_kib\":{rss}")
+                                append_opt_i64(sb, doc, "user_cpu_ms")
+                                append_opt_i64(sb, doc, "sys_cpu_ms")
+                                append_opt_i64(sb, doc, "rss_kib")
+                                append_opt_i64(sb, doc, "vsize_kib")
+                                append_opt_i64(sb, doc, "threads")
+                                append_opt_i64(sb, doc, "fds")
+                                append_opt_i64(sb, doc, "minor_faults")
+                                append_opt_i64(sb, doc, "major_faults")
+                                append_opt_i64(sb, doc, "vol_ctx_switches")
+                                append_opt_i64(sb, doc, "invol_ctx_switches")
+                                sb.push_byte(125u8)
+                                samples.push(sb.to_str())
+                                sample_count += 1i64
+                                if(first_t < 0i64):
+                                    first_t = t
+                                    first_cpu = cpu
+                                last_t = t
+                                last_cpu = cpu
+                                if(rss > max_peak_rss):
+                                    max_peak_rss = rss
+                                i64 cur_rss = json_get_i64_or(doc,doc.root,"rss_kib",-1i64)
+                                if(cur_rss >= 0i64):
+                                    if(first_rss < 0i64):
+                                        first_rss = cur_rss
+                                    last_rss = cur_rss
+                                i64 thr = json_get_i64_or(doc,doc.root,"threads",-1i64)
+                                if(thr > max_threads):
+                                    max_threads = thr
+                                i64 fds = json_get_i64_or(doc,doc.root,"fds",-1i64)
+                                if(fds > max_fds):
+                                    max_fds = fds
+                                i64 minf = json_get_i64_or(doc,doc.root,"minor_faults",-1i64)
+                                if(minf >= 0i64):
+                                    if(first_minflt < 0i64):
+                                        first_minflt = minf
+                                    last_minflt = minf
+                                i64 majf = json_get_i64_or(doc,doc.root,"major_faults",-1i64)
+                                if(majf >= 0i64):
+                                    if(first_majflt < 0i64):
+                                        first_majflt = majf
+                                    last_majflt = majf
+                                i64 vc = json_get_i64_or(doc,doc.root,"vol_ctx_switches",-1i64)
+                                if(vc >= 0i64):
+                                    if(first_vcsw < 0i64):
+                                        first_vcsw = vc
+                                    last_vcsw = vc
+                                i64 ic = json_get_i64_or(doc,doc.root,"invol_ctx_switches",-1i64)
+                                if(ic >= 0i64):
+                                    if(first_ivcsw < 0i64):
+                                        first_ivcsw = ic
+                                    last_ivcsw = ic
             case Result.Err(_):
                 int _e = 0
-    return "{{\"samples\":[" + samples.join(",") + "],\"scope\":\"Fusion host process\"}}"
+    i64 dur_ms = 0i64
+    i64 cpu_delta = 0i64
+    if(sample_count >= 2i64 and last_t >= first_t):
+        dur_ms = last_t - first_t
+        if(last_cpu >= first_cpu):
+            cpu_delta = last_cpu - first_cpu
+    elif(sample_count == 1i64):
+        dur_ms = last_t
+        cpu_delta = last_cpu
+    i64 rss_growth = 0i64
+    str rss_trend = "unknown"
+    if(sample_count >= 2i64 and first_rss >= 0i64 and last_rss >= 0i64):
+        rss_growth = last_rss - first_rss
+        if(rss_growth > 4096i64 or (first_rss > 0i64 and rss_growth * 20i64 > first_rss)):
+            rss_trend = "growing"
+        elif(rss_growth < -4096i64 or (first_rss > 0i64 and rss_growth * -20i64 > first_rss)):
+            rss_trend = "decreasing"
+        else:
+            rss_trend = "flat"
+    i64 minflt_delta = -1i64
+    if(first_minflt >= 0i64 and last_minflt >= first_minflt):
+        minflt_delta = last_minflt - first_minflt
+    i64 majflt_delta = -1i64
+    if(first_majflt >= 0i64 and last_majflt >= first_majflt):
+        majflt_delta = last_majflt - first_majflt
+    i64 ctx_delta = -1i64
+    if(first_vcsw >= 0i64 and last_vcsw >= first_vcsw and first_ivcsw >= 0i64 and last_ivcsw >= first_ivcsw):
+        ctx_delta = (last_vcsw - first_vcsw) + (last_ivcsw - first_ivcsw)
+    JsonWriter sjw = JsonWriter.new()
+    sjw.begin_object()
+    sjw.key("sample_count")
+    sjw.val_i64(sample_count)
+    sjw.key("duration_ms")
+    sjw.val_i64(dur_ms)
+    sjw.key("cpu_ms_delta")
+    sjw.val_i64(cpu_delta)
+    sjw.key("peak_rss_kib")
+    sjw.val_i64(max_peak_rss)
+    if(first_rss >= 0i64):
+        sjw.key("rss_start_kib")
+        sjw.val_i64(first_rss)
+        sjw.key("rss_end_kib")
+        sjw.val_i64(last_rss)
+        sjw.key("rss_growth_kib")
+        sjw.val_i64(rss_growth)
+    sjw.key("rss_trend")
+    sjw.val_str(rss_trend)
+    if(max_threads >= 0i64):
+        sjw.key("max_threads")
+        sjw.val_i64(max_threads)
+    if(max_fds >= 0i64):
+        sjw.key("max_fds")
+        sjw.val_i64(max_fds)
+    if(minflt_delta >= 0i64):
+        sjw.key("minor_faults_delta")
+        sjw.val_i64(minflt_delta)
+    if(majflt_delta >= 0i64):
+        sjw.key("major_faults_delta")
+        sjw.val_i64(majflt_delta)
+    if(ctx_delta >= 0i64):
+        sjw.key("ctx_switches_delta")
+        sjw.val_i64(ctx_delta)
+    sjw.end_object()
+    str summary = sjw.finish()
+    return "{{\"samples\":[" + samples.join(",") + "],\"scope\":\"Fusion host process\",\"summary\":" + summary + "}}"
+
+fn Result[str, str] read_session_meta(str session_dir):
+    str mpath = join(session_dir, "session_meta.json")
+    if(not exists_no_follow(mpath)):
+        return Result::[str, str].Ok("")
+    match(symlink_metadata(mpath)):
+        case Result.Err(_):
+            return Result::[str, str].Err("session metadata unreadable")
+        case Result.Ok(md):
+            if(not md.is_file() or md.size > 8192u64):
+                return Result::[str, str].Err("session metadata invalid or exceeds size limit")
+    str raw = ""
+    match(read(mpath)):
+        case Result.Err(e):
+            return Result::[str, str].Err("session metadata read error: {io_error_message(e)}")
+        case Result.Ok(s):
+            raw = move s
+    match(parse_with_options(raw, JsonOptions.strict())):
+        case Result.Err(_):
+            return Result::[str, str].Err("session metadata is not valid strict JSON")
+        case Result.Ok(doc):
+            if(json_get_i64_or(doc, doc.root, "schema", -1i64) != 1i64):
+                return Result::[str, str].Err("unsupported session metadata schema")
+            if(private_data(doc, doc.root)):
+                return Result::[str, str].Err("session metadata contains forbidden private fields")
+            return Result::[str, str].Ok(doc.stringify(doc.root))
+    return Result::[str, str].Ok("")
+
+fn str build_event_summary(str events_json):
+    i64 total = 0i64
+    i64 c_started = 0i64
+    i64 c_completed = 0i64
+    i64 c_failed = 0i64
+    i64 c_timed_out = 0i64
+    i64 c_interrupted = 0i64
+    i64 c_unknown = 0i64
+    f64 first_t = -1.0
+    f64 last_t = 0.0
+    match(parse(events_json)):
+        case Result.Ok(doc):
+            usize n = doc.array_len(doc.root)
+            total = n as i64
+            usize i = 0usize
+            while(i < n):
+                match(doc.array_get(doc.root, i)):
+                    case Option.Some(row):
+                        str st = json_get_str_or(doc, row, "status", "")
+                        if(st == "STARTED"):
+                            c_started += 1i64
+                        elif(st == "COMPLETED"):
+                            c_completed += 1i64
+                        elif(st == "FAILED"):
+                            c_failed += 1i64
+                        elif(st == "TIMED_OUT"):
+                            c_timed_out += 1i64
+                        elif(st == "INTERRUPTED"):
+                            c_interrupted += 1i64
+                        else:
+                            c_unknown += 1i64
+                        match(doc.as_f64(field(doc, row, "t_s"))):
+                            case Option.Some(t):
+                                if(first_t < 0.0 or t < first_t):
+                                    first_t = t
+                                if(t > last_t):
+                                    last_t = t
+                            case Option.None:
+                                int _nt = 0
+                    case Option.None:
+                        break
+                i += 1usize
+        case Result.Err(_):
+            int _e = 0
+    if(first_t < 0.0):
+        first_t = 0.0
+    i64 failures = c_failed + c_timed_out + c_interrupted
+    f64 dur = last_t - first_t
+    if(dur < 0.0):
+        dur = 0.0
+    return "{{\"total\":{total},\"failures\":{failures},\"started\":{c_started},\"completed\":{c_completed},\"failed\":{c_failed},\"timed_out\":{c_timed_out},\"interrupted\":{c_interrupted},\"unknown\":{c_unknown},\"first_t_s\":{first_t},\"last_t_s\":{last_t},\"duration_s\":{dur}}}"
 
 
 const usize MAX_EVENTS_BYTES = 1048576usize
@@ -246,9 +464,19 @@ fn int main():
             output("refused: {e}")
             return 2
 
+    str meta_json = ""
+    match(read_session_meta(sdir)):
+        case Result.Ok(m):
+            meta_json = move m
+        case Result.Err(e):
+            output("refused: {e}")
+            return 2
+
     BugEntryStore entries = BugEntryStore.new()
     StrList shot_names = StrList.new()
-    if(include_shots):
+    StrList shots_meta = StrList.new()
+    usize captured_shots = 0usize
+    if(true):
         match(DirIter.open(sdir)):
             case Result.Err(_):
                 return 2
@@ -267,61 +495,104 @@ fn int main():
                                     if(starts_with(nm, "shot-")):
                                         names.push(nm)
                 names.sort()
-                usize si = 0usize
-                while(si < names.len()):
-                    str nm = names.get(si)
-                    si += 1usize
-                    if(not is_shot_file_name(nm)):
-                        output("refused: unexpected screenshot entry: {nm}")
-                        return 2
-                    if(shot_names.len() >= MAX_SHOTS):
-                        output("refused: too many screenshots")
-                        return 2
-                    str sp = join(sdir, nm)
-                    match(symlink_metadata(sp)):
-                        case Result.Err(_):
+                if(include_shots):
+                    usize si = 0usize
+                    while(si < names.len()):
+                        str nm = names.get(si)
+                        si += 1usize
+                        if(not is_shot_file_name(nm)):
+                            output("refused: unexpected screenshot entry: {nm}")
                             return 2
-                        case Result.Ok(smd):
-                            if(not smd.is_file() or smd.size > 4194304u64):
-                                output("refused: screenshot is not a regular file: {nm}")
+                        if(shot_names.len() >= MAX_SHOTS):
+                            output("refused: too many screenshots")
+                            return 2
+                        str sp = join(sdir, nm)
+                        match(symlink_metadata(sp)):
+                            case Result.Err(_):
                                 return 2
-                    Vec[u8] sbytes = Vec::[u8].new()
-                    match(read_bytes(sp)):
-                        case Result.Ok(b):
-                            sbytes = move b
-                        case Result.Err(_):
-                            return 2
-                    match(validate_png(sbytes.as_slice())):
-                        case Result.Err(e):
-                            output("refused: screenshot {nm} failed validation: {e}")
-                            return 2
-                        case Result.Ok(_):
-                            int _ok = 0
-                    str ename = "screenshots/{nm}"
-                    shot_names.push(ename)
-                    entries.add_bytes(ename, sbytes.as_slice())
+                            case Result.Ok(smd):
+                                if(not smd.is_file() or smd.size > 4194304u64):
+                                    output("refused: screenshot is not a regular file: {nm}")
+                                    return 2
+                        Vec[u8] sbytes = Vec::[u8].new()
+                        match(read_bytes(sp)):
+                            case Result.Ok(b):
+                                sbytes = move b
+                            case Result.Err(_):
+                                return 2
+                        PngInfo pinfo = PngInfo(width: 0usize, height: 0usize, bit_depth: 0u8, color_type: 0u8)
+                        match(validate_png(sbytes.as_slice())):
+                            case Result.Err(e):
+                                output("refused: screenshot {nm} failed validation: {e}")
+                                return 2
+                            case Result.Ok(pi):
+                                pinfo = move pi
+                        str ename = "screenshots/{nm}"
+                        str ssha = sha256_hex_bytes(sbytes.as_slice())
+                        shots_meta.push("{{\"name\":{escape_json_str(ename)},\"bytes\":{sbytes.len},\"width\":{pinfo.width},\"height\":{pinfo.height},\"bit_depth\":{pinfo.bit_depth as i64},\"color_type\":{pinfo.color_type as i64},\"sha256\":{escape_json_str(ssha)}}}")
+                        shot_names.push(ename)
+                        entries.add_bytes(ename, sbytes.as_slice())
+                    captured_shots = shot_names.len()
+                else:
+                    captured_shots = names.len()
 
-    str redactions = "{{\"policy\":\"screenshots are the application window only; sensitive regions were masked at capture\"}}"
+    i64 masked_regions_count = 0i64
+    str profile_name = "UNKNOWN"
+    if(meta_json.len() > 0usize):
+        match(parse(meta_json)):
+            case Result.Ok(mdoc):
+                if(json_get_bool_or(mdoc, mdoc.root, "dev_mode", false)):
+                    profile_name = "dev"
+                else:
+                    profile_name = "release"
+                masked_regions_count = json_get_i64_or(mdoc, field(mdoc, mdoc.root, "replay"), "masked_regions_count", 0i64)
+            case Result.Err(_):
+                int _em = 0
+    bool shots_inc_b = include_shots and shot_names.len() > 0usize
+    str redactions = "{{\"policy\":\"screenshots are the application window only; sensitive regions were masked at capture\",\"screenshots_included\":{shots_inc_b},\"screenshots_captured\":{captured_shots},\"screenshots_refused\":{refused},\"masked_regions_count\":{masked_regions_count},\"dropped_events\":{dropped},\"excluded_categories\":[\"cookies_and_auth\",\"http_traffic\",\"ipc_payloads\",\"console_text\",\"environment_variables\",\"user_identifiers\",\"non_system_paths\"]}}"
     str resources = resource_samples(sdir)
+    str res_summary = "{{}}"
+    match(parse(resources)):
+        case Result.Ok(rdoc):
+            usize sidx = field(rdoc, rdoc.root, "summary")
+            if(sidx != rdoc.nodes.len):
+                res_summary = rdoc.stringify(sidx)
+        case Result.Err(_):
+            int _er = 0
     i32 pid = 0
     unsafe:
         pid = getppid()
     str exe = "/proc/{pid}/exe"
-    str env_json = build_environment_snapshot_json("",exe,"UNKNOWN","0.3.0","","Fusion")
+    str env_json = build_environment_snapshot_json("",exe,profile_name,"0.3.0","","Fusion")
     str deps_lock = "{{\"schema\":1,\"loaded_libraries\":\"UNKNOWN\"}}"
     match(parse(env_json)):
         case Result.Ok(doc):
-            usize libs = field(doc,field(doc,doc.root,"dependencies"),"libraries")
-            deps_lock = "{{\"schema\":1,\"loaded_libraries\":" + doc.stringify(libs) + "}}"
+            usize dep_idx = field(doc, doc.root, "dependencies")
+            usize libs = field(doc, dep_idx, "libraries")
+            usize bin_idx = field(doc, dep_idx, "binary")
+            usize need_idx = field(doc, dep_idx, "needed")
+            i64 res_n = json_get_i64_or(doc, dep_idx, "resolved_count", -1i64)
+            i64 unres_n = json_get_i64_or(doc, dep_idx, "unresolved_count", -1i64)
+            StringBuilder dsb = StringBuilder.new()
+            dsb.push_str("{{\"schema\":1,\"loaded_libraries\":" + doc.stringify(libs))
+            if(bin_idx != doc.nodes.len):
+                dsb.push_str(",\"binary\":" + doc.stringify(bin_idx))
+            if(need_idx != doc.nodes.len):
+                dsb.push_str(",\"needed\":" + doc.stringify(need_idx))
+            if(res_n >= 0i64):
+                dsb.push_str(",\"resolved_count\":{res_n}")
+            if(unres_n >= 0i64):
+                dsb.push_str(",\"unresolved_count\":{unres_n}")
+            dsb.push_byte(125u8)
+            deps_lock = dsb.to_str()
         case Result.Err(_):
             return 2
-    StrList shots = StrList.new()
-    usize si = 0usize
-    while(si < shot_names.len()):
-        shots.push("{{\"name\":{escape_json_str(shot_names.get(si))},\"bytes\":{entries.size_at(si)}}}")
-        si += 1usize
-    str shot_list = shots.join(",")
-    str report = "{{\"schema\":1,\"events\":{events_json},\"screenshots\":[{shot_list}],\"redactions\":{redactions},\"dropped_events\":{dropped},\"refused_screenshots\":{refused}}}"
+    str event_summary = build_event_summary(events_json)
+    str shot_list = shots_meta.join(",")
+    str fusion_field = ""
+    if(meta_json.len() > 0usize):
+        fusion_field = ",\"fusion\":" + meta_json
+    str report = "{{\"schema\":1,\"events\":{events_json},\"event_summary\":{event_summary},\"screenshots\":[{shot_list}],\"resources_summary\":{res_summary},\"redactions\":{redactions},\"dropped_events\":{dropped},\"refused_screenshots\":{refused},\"included_screenshots\":{shot_names.len()}{fusion_field}}}"
     entries.add_str("report.json", report + "\n")
     entries.add_str("report.html", render_bugreport_html(desc, events_json, shot_names, redactions))
     entries.add_str("description.txt", desc)

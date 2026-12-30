@@ -101,6 +101,20 @@ int main(int argc, char **argv) {
 
     /* 5b. Note: control characters dropped, newline kept, 0600, and never cut inside a UTF-8 character. */
     CHECK(aurora_replay_write_note(&s, "ok\x07 caf\xc3\xa9\nline") == AURORA_REPLAY_OK, "note written");
+    /* 5c. Session metadata: 0600, valid JSON kept, control bytes rejected. */
+    CHECK(aurora_replay_write_meta(&s, "{\"schema\":1,\"framework\":\"Aurora Fusion\"}") == AURORA_REPLAY_OK, "meta written");
+    char meta_path[700]; snprintf(meta_path, sizeof(meta_path), "%s/session_meta.json", s.dir);
+    CHECK(mode_of(meta_path) == 0600, "meta is 0600");
+    CHECK(aurora_replay_write_meta(&s, "{\"bad\":\x07 1}") == AURORA_REPLAY_ERR_INVALID_ARG, "meta rejects control chars");
+    /* 5d. Resource sample emits extended process counters alongside legacy fields. */
+    aurora_replay_sample(&s);
+    char res_path[700]; snprintf(res_path, sizeof(res_path), "%s/resources.jsonl", s.dir);
+    FILE *rf = fopen(res_path, "rb");
+    char rbuf[512] = {0};
+    size_t rlen = rf ? fread(rbuf, 1, sizeof(rbuf) - 1, rf) : 0;
+    if (rf) fclose(rf);
+    CHECK(rlen > 0 && strstr(rbuf, "\"user_cpu_ms\":") != NULL && strstr(rbuf, "\"threads\":") != NULL && strstr(rbuf, "\"fds\":") != NULL,
+          "resource sample includes extended counters");
     char note_path[700]; snprintf(note_path, sizeof(note_path), "%s/description.txt", s.dir);
     CHECK(mode_of(note_path) == 0600, "note is 0600");
     FILE *nf = fopen(note_path, "rb");

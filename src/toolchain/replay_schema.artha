@@ -103,7 +103,7 @@ fn bool body_ok(JsonDoc d, usize n):
                 return false
     return (state == "none" or state == "excluded") and shape(d, n, "length state")
 
-fn bool private_data(JsonDoc d, usize n):
+pub fn bool private_data(JsonDoc d, usize n):
     StrList forbidden = split_ws_list("hostname user username serial serial_number uuid machine_id mac mac_address env environment_variables home cwd")
     StrList keys = json_object_keys(d, n)
     usize i = 0usize

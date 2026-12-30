@@ -72,6 +72,9 @@ void aurora_replay_session_stop(AuroraReplaySession *s);
 /* Writes the optional user note to description.txt (0600). Cleaned and size-limited to 4000 bytes. */
 int32_t aurora_replay_write_note(AuroraReplaySession *s, const char *text);
 
+/* Writes allowlisted runtime metadata JSON to session_meta.json (0600, max 8192 bytes). */
+int32_t aurora_replay_write_meta(AuroraReplaySession *s, const char *json);
+
 /* Split capture path (ADR-020). aurora_replay_sanitise is thread-safe and touches no session state, so the host
  * runs it on a worker thread. aurora_replay_commit_shot runs on the window thread and writes the file. */
 int32_t aurora_replay_sanitise(const AuroraReplayConfig *cfg, const uint8_t *png, size_t len,

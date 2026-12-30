@@ -223,7 +223,14 @@ def reports(tmp):
     event = dict(id="ev-000001", kind="ipc", t_s=1.5, status="FAILED", detail="offline", confirmed=True)
     (session / "events.jsonl").write_text(json.dumps(event) + "\n")
     (session / "description.txt").write_text("Example <script>unsafe()</script>")
-    (session / "resources.jsonl").write_text('{"t_ms":300,"cpu_ms":11,"peak_rss_kib":128}\n')
+    (session / "resources.jsonl").write_text(
+        '{"t_ms":300,"cpu_ms":11,"peak_rss_kib":128,"rss_kib":120,"threads":3,"fds":9}\n'
+        '{"t_ms":1300,"cpu_ms":21,"peak_rss_kib":160,"rss_kib":150,"threads":4,"fds":10}\n'
+    )
+    meta = {"schema": 1, "framework": "Aurora Fusion", "gtk_version": "3.24", "webkit_version": "2.46",
+            "display_backend": "wayland", "dev_mode": False, "started_utc": "2026-12-30T00:00:00Z",
+            "replay": {"masked_regions_count": 1}}
+    (session / "session_meta.json").write_text(json.dumps(meta))
     rgba = bytes([255, 8, 6, 255] * 16)
     image = pngsafe.encode_rgba8(4, 4, rgba)
     mask = '[{"x":1,"y":1,"w":2,"h":2}]'
@@ -238,11 +245,28 @@ def reports(tmp):
             "--refused", "0", "--screenshots", choice)
         entries = bugreport.decode(report.read_bytes())
         assert ("screenshots/shot-001.png" in entries) == (choice == "yes")
-        assert json.loads(entries["report.json"])["events"] == [event]
-        assert json.loads(entries["resources.json"])["samples"][0]["cpu_ms"] == 11
+        rep = json.loads(entries["report.json"])
+        assert rep["events"] == [event]
+        assert rep["event_summary"]["failures"] == 1
+        assert rep["fusion"]["framework"] == "Aurora Fusion"
+        if choice == "yes":
+            assert rep["screenshots"][0]["width"] == 4 and rep["screenshots"][0]["height"] == 4
+            assert len(rep["screenshots"][0]["sha256"]) == 64
+        res = json.loads(entries["resources.json"])
+        assert res["samples"][0]["cpu_ms"] == 11
+        assert res["summary"]["cpu_ms_delta"] == 10 and res["summary"]["max_threads"] == 4 and res["summary"]["max_fds"] == 10
+        assert "excluded_categories" in json.loads(entries["redactions.json"])
+        assert "resolved_count" in json.loads(entries["dependencies.lock"])
         assert b"<script>" not in entries["report.html"]
         assert report.stat().st_mode & 0o777 == 0o600
-    native("replay", "inspect-bug", report)
+    (session / "session_meta.json").write_text(json.dumps(dict(meta, hostname="private-host")))
+    run(CLI.with_name("aurora-replay-export"), "export", "--session", session, "--dropped", "0",
+        "--refused", "0", "--screenshots", "no", code=2)
+    (session / "session_meta.json").write_text(json.dumps(meta))
+    run(CLI.with_name("aurora-replay-export"), "export", "--session", session, "--dropped", "0",
+        "--refused", "0", "--screenshots", "yes")
+    summary = native("replay", "inspect-bug", report)
+    assert b"bundle sha256" in summary and b"failures      : 1" in summary and b"GTK 3.24" in summary
     legacy = tmp / "legacy.aurbug"
     legacy.write_bytes(bugreport.encode(entries))
     native("replay", "inspect-bug", legacy)

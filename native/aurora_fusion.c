@@ -400,6 +400,7 @@ int32_t aurora_fusion_settings_save_atomic(const char *app_id, const char *json,
 
 #include "aurora_sys.h"
 #include <gtk/gtk.h>
+#include <time.h>
 #include <webkit2/webkit2.h>
 
 static const char *DEFAULT_FUSION_CSP =
@@ -439,9 +440,134 @@ typedef struct {
     int replay_pending;         /* captures being sanitised on worker threads */
     int replay_export_wanted;   /* stop requested; export once no capture is pending */
     int replay_include_shots;   /* the user ticked "Include screenshots" in the note popup (off by default) */
+    double replay_last_resize_ms;
+    gint replay_last_w;
+    gint replay_last_h;
+    char replay_started_utc[32];
 } FusionRuntime;
 
 /* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
+
+static void replay_format_utc(char *buf, size_t cap) {
+    if (!buf || cap < 21) return;
+    time_t now = time(NULL);
+    struct tm utc;
+    if (!gmtime_r(&now, &utc)) {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+             utc.tm_hour, utc.tm_min, utc.tm_sec);
+}
+
+static const char *replay_display_backend(FusionRuntime *rt) {
+    GdkDisplay *disp = rt->window ? gtk_widget_get_display(GTK_WIDGET(rt->window)) : NULL;
+    if (disp) {
+        const char *dn = G_OBJECT_TYPE_NAME(disp);
+        if (dn && strstr(dn, "Wayland")) return "wayland";
+        if (dn && strstr(dn, "X11")) return "x11";
+    }
+    return "unknown";
+}
+
+static unsigned int replay_count_regions(const AuroraReplayConfig *cfg) {
+    if (!cfg || !cfg->regions_json) return 0u;
+    unsigned int count = 0u;
+    for (const char *p = cfg->regions_json; *p; p++) {
+        if (*p == '{') count++;
+    }
+    return count;
+}
+
+static void replay_write_session_meta(FusionRuntime *rt, const char *stop_reason) {
+    if (!rt->replay_cfg || rt->replay.dir[0] == '\0') return;
+    gint w = 0, h = 0, scale = 1;
+    gboolean composited = FALSE;
+    if (rt->window) {
+        gtk_window_get_size(rt->window, &w, &h);
+        scale = gtk_widget_get_scale_factor(GTK_WIDGET(rt->window));
+        GdkScreen *screen = gtk_widget_get_screen(GTK_WIDGET(rt->window));
+        if (screen) composited = gdk_screen_is_composited(screen);
+    }
+    gint mon_w = 0, mon_h = 0, mon_scale = 0;
+    GdkDisplay *disp = rt->window ? gtk_widget_get_display(GTK_WIDGET(rt->window)) : NULL;
+    if (disp) {
+        GdkMonitor *mon = gdk_display_get_primary_monitor(disp);
+        if (!mon && gdk_display_get_n_monitors(disp) > 0) {
+            mon = gdk_display_get_monitor(disp, 0);
+        }
+        if (mon) {
+            GdkRectangle geom;
+            gdk_monitor_get_geometry(mon, &geom);
+            mon_w = geom.width;
+            mon_h = geom.height;
+            mon_scale = gdk_monitor_get_scale_factor(mon);
+        }
+    }
+    double base = rt->t_start_ms;
+    double dur_s = rt->replay.started_ms > 0.0 ? (aurora_fusion_monotonic_ms() - rt->replay.started_ms) / 1000.0 : 0.0;
+    if (dur_s < 0.0) dur_s = 0.0;
+    char stopped_utc[32] = "";
+    if (stop_reason && stop_reason[0] != '\0') {
+        replay_format_utc(stopped_utc, sizeof(stopped_utc));
+    }
+    char safe_reason[96];
+    size_t ro = 0;
+    for (size_t i = 0; stop_reason && stop_reason[i] && ro + 1 < sizeof(safe_reason); i++) {
+        unsigned char c = (unsigned char)stop_reason[i];
+        safe_reason[ro++] = (c < 0x20 || c > 0x7e || c == '"' || c == '\\') ? ' ' : (char)c;
+    }
+    safe_reason[ro] = '\0';
+    char json[1536];
+    int n = snprintf(
+        json, sizeof(json),
+        "{\"schema\":1,\"framework\":\"Aurora Fusion\","
+        "\"gtk_version\":\"%u.%u.%u\",\"webkit_version\":\"%u.%u.%u\","
+        "\"display_backend\":\"%s\",\"dev_mode\":%s,"
+        "\"started_utc\":\"%s\",\"stopped_utc\":\"%s\",\"duration_s\":%.3f,"
+        "\"stop_reason\":\"%s\","
+        "\"window\":{\"width\":%d,\"height\":%d,\"maximized\":%s,\"fullscreen\":%s,"
+        "\"focused\":%s,\"borderless\":%s,\"decoration_fallback\":%s,"
+        "\"composited\":%s,\"scale_factor\":%d,\"resizable\":%s},"
+        "\"screen\":{\"width\":%d,\"height\":%d,\"scale_factor\":%d},"
+        "\"startup_ms\":{\"gtk_init\":%.2f,\"webview_init\":%.2f,"
+        "\"load_started\":%.2f,\"load_committed\":%.2f,"
+        "\"load_finished\":%.2f,\"app_ready\":%.2f},"
+        "\"replay\":{\"screenshots_disabled\":%s,\"note_disabled\":%s,"
+        "\"auto_send\":%s,\"masked_regions_count\":%u},"
+        "\"capabilities_count\":%zu}",
+        gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
+        webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
+        replay_display_backend(rt),
+        (rt->cfg && rt->cfg->dev_mode) ? "true" : "false",
+        rt->replay_started_utc, stopped_utc, dur_s,
+        safe_reason,
+        (int)w, (int)h,
+        rt->is_maximized ? "true" : "false",
+        rt->is_fullscreen ? "true" : "false",
+        rt->is_focused ? "true" : "false",
+        rt->borderless_active ? "true" : "false",
+        rt->decoration_fallback ? "true" : "false",
+        composited ? "true" : "false",
+        (int)scale,
+        (rt->cfg && rt->cfg->resizable) ? "true" : "false",
+        (int)mon_w, (int)mon_h, (int)mon_scale,
+        rt->t_gtk_init_ms - base,
+        rt->t_webview_init_ms - base,
+        rt->t_load_started_ms > 0.0 ? rt->t_load_started_ms - base : -1.0,
+        rt->t_load_committed_ms > 0.0 ? rt->t_load_committed_ms - base : -1.0,
+        rt->t_load_finished_ms > 0.0 ? rt->t_load_finished_ms - base : -1.0,
+        rt->t_app_ready_ms > 0.0 ? rt->t_app_ready_ms - base : -1.0,
+        rt->replay_cfg->disable_shots ? "true" : "false",
+        rt->replay_cfg->disable_note ? "true" : "false",
+        rt->replay_cfg->auto_send ? "true" : "false",
+        replay_count_regions(rt->replay_cfg),
+        rt->cfg ? rt->cfg->allowed_capability_count : (size_t)0);
+    if (n > 0 && (size_t)n < sizeof(json)) {
+        aurora_replay_write_meta(&rt->replay, json);
+    }
+}
 
 static void replay_update_label(FusionRuntime *rt) {
     if (!rt->replay_label) return;
@@ -478,6 +604,11 @@ static void replay_start(FusionRuntime *rt) {
         fprintf(stderr, "[aurora:replay] could not start a recording session (directory or permissions)\n");
         return;
     }
+    replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
+    rt->replay_last_resize_ms = 0.0;
+    rt->replay_last_w = 0;
+    rt->replay_last_h = 0;
+    replay_write_session_meta(rt, "");
     aurora_replay_sample(&rt->replay);
     aurora_replay_event(&rt->replay, "recording", "STARTED", "user started recording");
     replay_update_label(rt);
@@ -637,6 +768,7 @@ static void replay_stop(FusionRuntime *rt, const char *reason, int sync) {
     if (!rt->replay.recording) return;
     aurora_replay_sample(&rt->replay);
     aurora_replay_event(&rt->replay, "recording", "COMPLETED", reason);
+    replay_write_session_meta(rt, reason);
     aurora_replay_session_stop(&rt->replay);
     replay_update_label(rt);
     if (rt->replay_tick_id != 0) {
@@ -817,6 +949,15 @@ static gboolean on_window_state_event(GtkWidget *widget, GdkEventWindowState *ev
     rt->is_maximized = (event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) ? 1u : 0u;
     rt->is_fullscreen = (event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) ? 1u : 0u;
     rt->is_focused = (event->new_window_state & GDK_WINDOW_STATE_FOCUSED) ? 1u : 0u;
+    if (rt->replay.recording) {
+        gint w = 0, h = 0;
+        gtk_window_get_size(rt->window, &w, &h);
+        char det[128];
+        snprintf(det, sizeof(det), "maximized=%u fullscreen=%u focused=%u size=%dx%d",
+                 (unsigned)rt->is_maximized, (unsigned)rt->is_fullscreen, (unsigned)rt->is_focused,
+                 (int)w, (int)h);
+        aurora_replay_event(&rt->replay, "window_state", "COMPLETED", det);
+    }
     push_window_state(rt);
     return FALSE;
 }
@@ -825,6 +966,19 @@ static gboolean on_configure_event(GtkWidget *widget, GdkEventConfigure *event, 
     (void)widget;
     (void)event;
     FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (rt->replay.recording) {
+        gint w = 0, h = 0;
+        gtk_window_get_size(rt->window, &w, &h);
+        double now = aurora_fusion_monotonic_ms();
+        if ((w != rt->replay_last_w || h != rt->replay_last_h) && (now - rt->replay_last_resize_ms >= 300.0)) {
+            rt->replay_last_w = w;
+            rt->replay_last_h = h;
+            rt->replay_last_resize_ms = now;
+            char det[64];
+            snprintf(det, sizeof(det), "size=%dx%d", (int)w, (int)h);
+            aurora_replay_event(&rt->replay, "window_resize", "COMPLETED", det);
+        }
+    }
     push_window_state(rt);
     return FALSE;
 }
@@ -845,12 +999,42 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event,
     double now = aurora_fusion_monotonic_ms();
     if (load_event == WEBKIT_LOAD_STARTED) {
         rt->t_load_started_ms = now;
+        if (rt->replay.recording) aurora_replay_event(&rt->replay, "page_load", "STARTED", "load started");
     } else if (load_event == WEBKIT_LOAD_COMMITTED) {
         rt->t_load_committed_ms = now;
+        if (rt->replay.recording) aurora_replay_event(&rt->replay, "page_load", "COMPLETED", "load committed");
     } else if (load_event == WEBKIT_LOAD_FINISHED) {
         rt->t_load_finished_ms = now;
+        if (rt->replay.recording) aurora_replay_event(&rt->replay, "page_load", "COMPLETED", "load finished");
         push_window_state(rt);
     }
+}
+
+static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent load_event,
+                               const gchar *failing_uri, GError *error, gpointer user_data) {
+    (void)web_view;
+    (void)load_event;
+    (void)failing_uri;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (rt->replay.recording) {
+        char det[128];
+        snprintf(det, sizeof(det), "load failed (code=%d)", error ? error->code : -1);
+        aurora_replay_event(&rt->replay, "page_load", "FAILED", det);
+    }
+    return FALSE;
+}
+
+static void on_web_process_terminated(WebKitWebView *web_view,
+                                      WebKitWebProcessTerminationReason reason,
+                                      gpointer user_data) {
+    (void)web_view;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (!rt->replay.recording) return;
+    const char *detail = "web process terminated";
+    if (reason == WEBKIT_WEB_PROCESS_CRASHED) detail = "web process crashed";
+    else if (reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) detail = "web process exceeded memory limit";
+    else if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) detail = "web process terminated by api";
+    aurora_replay_event(&rt->replay, "web_process", "FAILED", detail);
 }
 
 static gboolean on_context_menu(WebKitWebView *web_view,
@@ -884,6 +1068,9 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
         const gchar *uri = webkit_uri_request_get_uri(req);
         if (!uri || aurora_fusion_check_navigation(rt->cfg, uri) != AURORA_FUSION_OK) {
             fprintf(stderr, "[aurora:fusion] blocked navigation to disallowed URI: %s\n", uri ? uri : "(null)");
+            if (rt->replay.recording) {
+                aurora_replay_event(&rt->replay, "navigation", "FAILED", "blocked navigation to disallowed URI");
+            }
             webkit_policy_decision_ignore(decision);
             return TRUE;
         }
@@ -922,6 +1109,10 @@ static void on_aurora_uri_request(WebKitURISchemeRequest *request, gpointer user
     int32_t fd = aurora_open_confined(rt->assets_root_fd, (const uint8_t *)rel, (uint64_t)rlen, 0, &st);
     if (fd < 0 || st.size > AURORA_FUSION_MAX_ASSET_BYTES) {
         if (fd >= 0) close(fd);
+        if (rt->replay.recording) {
+            aurora_replay_event(&rt->replay, "asset", "FAILED",
+                                (fd == AURORA_OPEN_FORBIDDEN) ? "asset forbidden (403)" : "asset not found (404)");
+        }
         const char *msg = "Not Found";
         GInputStream *stream = g_memory_input_stream_new_from_data(g_strdup(msg), (gssize)strlen(msg), g_free);
         WebKitURISchemeResponse *resp = webkit_uri_scheme_response_new(stream, (gint64)strlen(msg));
@@ -1005,8 +1196,16 @@ static void on_ipc_message(WebKitUserContentManager *mgr,
     int32_t ok = aurora_fusion_check_capability(rt->cfg, cap_str, payload_len);
     if (ok != AURORA_FUSION_OK) {
         fprintf(stderr, "[aurora:fusion] denied IPC capability '%s'\n", cap_str);
+        if (rt->replay.recording) {
+            aurora_replay_event(&rt->replay, "ipc", "FAILED", "capability denied");
+        }
         g_free(cap_str);
         return;
+    }
+    if (rt->replay.recording && strcmp(cap_str, "replay.toggle") != 0) {
+        char idet[128];
+        snprintf(idet, sizeof(idet), "capability=%s", cap_str);
+        aurora_replay_event(&rt->replay, "ipc", "COMPLETED", idet);
     }
 
     if (strcmp(cap_str, "window.minimize") == 0) {
@@ -1048,6 +1247,10 @@ static void on_ipc_message(WebKitUserContentManager *mgr,
         int32_t recovered = 0;
         const char *fb = "{}";
         if (aurora_fusion_settings_load_safe(app_id, fb, buf, sizeof(buf), &recovered) == AURORA_FUSION_OK) {
+            if (rt->replay.recording) {
+                aurora_replay_event(&rt->replay, "settings", "COMPLETED",
+                                    recovered ? "settings recovered from fallback" : "settings loaded");
+            }
             char ev[AURORA_FUSION_MAX_SETTINGS_BYTES + 64];
             snprintf(ev, sizeof(ev), "{\"data\":%s,\"recovered\":%s}", buf, recovered ? "true" : "false");
             push_js_event(rt, "aurora:settings", ev);
@@ -1061,8 +1264,10 @@ static void on_ipc_message(WebKitUserContentManager *mgr,
                 int32_t src = aurora_fusion_settings_save_atomic(app_id, data_json, strlen(data_json));
                 if (src != AURORA_FUSION_OK) {
                     fprintf(stderr, "[aurora:fusion] rejected settings.save (%d)\n", src);
+                    if (rt->replay.recording) aurora_replay_event(&rt->replay, "settings", "FAILED", "save rejected");
                     push_js_event(rt, "aurora:settings-saved", "{\"ok\":false}");
                 } else {
+                    if (rt->replay.recording) aurora_replay_event(&rt->replay, "settings", "COMPLETED", "settings saved");
                     push_js_event(rt, "aurora:settings-saved", "{\"ok\":true}");
                 }
                 g_free(data_json);
@@ -1240,6 +1445,8 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
         gtk_overlay_add_overlay(GTK_OVERLAY(overlay), label);
         gtk_widget_set_no_show_all(label, TRUE);
         rt.replay_label = label;
+        g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), &rt);
+        g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), &rt);
         g_signal_connect(window, "key-press-event", G_CALLBACK(on_replay_key_press), &rt);
         g_signal_connect(window, "destroy", G_CALLBACK(on_replay_window_destroy), &rt);
         gtk_container_add(GTK_CONTAINER(window), overlay);

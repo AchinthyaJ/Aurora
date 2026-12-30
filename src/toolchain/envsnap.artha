@@ -125,9 +125,11 @@ pub struct ElfHeader:
     pub str elf_class
     pub str machine
     pub str elf_type
+    pub str interpreter
+    pub str build_id
 
 pub fn ElfHeader read_elf_header(str path):
-    ElfHeader eh = ElfHeader(valid: false, elf_class: unknown_val(), machine: unknown_val(), elf_type: unknown_val())
+    ElfHeader eh = ElfHeader(valid: false, elf_class: unknown_val(), machine: unknown_val(), elf_type: unknown_val(), interpreter: unknown_val(), build_id: unknown_val())
     if(not has_executable("readelf")):
         return move eh
     StrList args = StrList.new()
@@ -155,6 +157,46 @@ pub fn ElfHeader read_elf_header(str path):
                     eh.elf_type = move v
             case Option.None:
                 int _n = 0
+    StrList largs = StrList.new()
+    largs.push("-l")
+    largs.push("-W")
+    largs.push(path)
+    CmdOutput lout = run_cmd("readelf", largs)
+    if(lout.ok):
+        StrList llines = split_lines_list(lout.stdout)
+        i = 0usize
+        while(i < llines.len()):
+            str lln = llines.get(i)
+            i += 1usize
+            if(contains(lln, "Requesting program interpreter:")):
+                match(find(lln, "Requesting program interpreter:")):
+                    case Option.Some(pos):
+                        str interp = trim(substr_bytes(lln, pos + 31usize, lln.len()))
+                        if(ends_with(interp, "]")):
+                            interp = trim(substr_bytes(interp, 0usize, interp.len() - 1usize))
+                        if(starts_with(interp, "/lib") or starts_with(interp, "/usr/")):
+                            eh.interpreter = move interp
+                    case Option.None:
+                        int _ni = 0
+    StrList nargs = StrList.new()
+    nargs.push("-n")
+    nargs.push("-W")
+    nargs.push(path)
+    CmdOutput nout = run_cmd("readelf", nargs)
+    if(nout.ok):
+        StrList nlines = split_lines_list(nout.stdout)
+        i = 0usize
+        while(i < nlines.len()):
+            str nln = nlines.get(i)
+            i += 1usize
+            if(contains(nln, "Build ID:")):
+                match(find(nln, "Build ID:")):
+                    case Option.Some(pos):
+                        str bid = trim(substr_bytes(nln, pos + 9usize, nln.len()))
+                        if(bid.len() >= 8usize and bid.len() <= 64usize and is_valid_hex_lower(bid, bid.len())):
+                            eh.build_id = move bid
+                    case Option.None:
+                        int _nb = 0
     return move eh
 
 pub fn StrList needed_libraries(str path):
@@ -260,11 +302,37 @@ pub fn Option[str] find_soname_prefix(LdCache cache, str base_name):
 pub struct OsInfo:
     pub str id
     pub str version_id
+    pub str pretty_name
     pub str kernel
+    pub str display_server
+    pub i64 uptime_s
+
+fn str detect_display_server():
+    match(get_env("WAYLAND_DISPLAY")):
+        case Option.Some(v):
+            if(v.len() > 0usize):
+                return "wayland"
+        case Option.None:
+            int _nw = 0
+    match(get_env("DISPLAY")):
+        case Option.Some(v):
+            if(v.len() > 0usize):
+                return "x11"
+        case Option.None:
+            int _nx = 0
+    match(get_env("XDG_SESSION_TYPE")):
+        case Option.Some(v):
+            str low = to_ascii_lower(trim(v))
+            if(low == "wayland" or low == "x11" or low == "tty"):
+                return move low
+        case Option.None:
+            int _ns = 0
+    return "unknown"
 
 pub fn OsInfo read_os_info():
     str id = unknown_val()
     str vid = unknown_val()
+    str pname = unknown_val()
     match(read("/etc/os-release")):
         case Result.Ok(raw):
             StrList lines = split_lines_list(raw)
@@ -276,6 +344,8 @@ pub fn OsInfo read_os_info():
                     id = strip_quotes(substr_bytes(t, 3usize, t.len()))
                 elif(starts_with(t, "VERSION_ID=")):
                     vid = strip_quotes(substr_bytes(t, 11usize, t.len()))
+                elif(starts_with(t, "PRETTY_NAME=")):
+                    pname = strip_quotes(substr_bytes(t, 12usize, t.len()))
         case Result.Err(_):
             int _e = 0
     str kernel = unknown_val()
@@ -284,14 +354,40 @@ pub fn OsInfo read_os_info():
             kernel = trim(k)
         case Result.Err(_):
             kernel = unknown_val()
-    return OsInfo(id: move id, version_id: move vid, kernel: move kernel)
+    i64 uptime_s = -1i64
+    match(read("/proc/uptime")):
+        case Result.Ok(up):
+            StrList parts = split_ws_list(up)
+            if(parts.len() >= 1usize):
+                str first = parts.get(0usize)
+                match(find_byte(first, 46u8)):
+                    case Option.Some(dot):
+                        first = substr_bytes(first, 0usize, dot)
+                    case Option.None:
+                        int _nd = 0
+                match(to_i64(first)):
+                    case Result.Ok(sec):
+                        if(sec >= 0i64):
+                            uptime_s = sec
+                    case Result.Err(_):
+                        uptime_s = -1i64
+        case Result.Err(_):
+            uptime_s = -1i64
+    return OsInfo(id: move id, version_id: move vid, pretty_name: move pname, kernel: move kernel, display_server: detect_display_server(), uptime_s: uptime_s)
 
 pub struct CpuInfo:
     pub str model
     pub str arch
+    pub i64 logical_cores
+    pub i64 physical_cores
+    pub StrList features
 
 pub fn CpuInfo read_cpu_info():
     str model = unknown_val()
+    i64 logical = 0i64
+    i64 physical = -1i64
+    StrList feats = StrList.new()
+    StrList wanted_feats = split_ws_list("sse4_2 avx avx2 avx512f fma aes bmi2 sha_ni neon sve")
     match(read("/proc/cpuinfo")):
         case Result.Ok(raw):
             StrList lines = split_lines_list(raw)
@@ -299,12 +395,37 @@ pub fn CpuInfo read_cpu_info():
             while(i < lines.len()):
                 str ln = lines.get(i)
                 i += 1usize
-                if(model == unknown_val() and starts_with(ln, "model name")):
+                if(starts_with(ln, "processor")):
+                    logical += 1i64
+                elif(model == unknown_val() and starts_with(ln, "model name")):
                     match(find_byte(ln, 58u8)):
                         case Option.Some(c):
                             model = trim(substr_bytes(ln, c + 1usize, ln.len()))
                         case Option.None:
                             int _n = 0
+                elif(physical < 0i64 and starts_with(ln, "cpu cores")):
+                    match(find_byte(ln, 58u8)):
+                        case Option.Some(c):
+                            match(to_i64(trim(substr_bytes(ln, c + 1usize, ln.len())))):
+                                case Result.Ok(pc):
+                                    if(pc > 0i64):
+                                        physical = pc
+                                case Result.Err(_):
+                                    physical = -1i64
+                        case Option.None:
+                            int _nc = 0
+                elif(feats.len() == 0usize and (starts_with(ln, "flags") or starts_with(ln, "Features"))):
+                    match(find_byte(ln, 58u8)):
+                        case Option.Some(c):
+                            StrList toks = split_ws_list(substr_bytes(ln, c + 1usize, ln.len()))
+                            usize fi = 0usize
+                            while(fi < wanted_feats.len()):
+                                str wf = wanted_feats.get(fi)
+                                if(toks.contains(wf)):
+                                    feats.push(wf)
+                                fi += 1usize
+                        case Option.None:
+                            int _nf = 0
         case Result.Err(_):
             int _e = 0
     str arch = "x86_64"
@@ -314,9 +435,29 @@ pub fn CpuInfo read_cpu_info():
         CmdOutput uo = run_cmd("uname", uargs)
         if(uo.ok):
             arch = trim(uo.stdout)
-    return CpuInfo(model: move model, arch: move arch)
+    if(logical <= 0i64):
+        logical = -1i64
+    return CpuInfo(model: move model, arch: move arch, logical_cores: logical, physical_cores: physical, features: move feats)
 
-pub fn i64 read_mem_total_bytes():
+pub struct MemInfo:
+    pub i64 total_bytes
+    pub i64 available_bytes
+    pub i64 swap_total_bytes
+    pub i64 swap_free_bytes
+
+fn i64 parse_meminfo_line(str ln):
+    StrList parts = split_ws_list(ln)
+    if(parts.len() >= 2usize):
+        match(to_i64(parts.get(1usize))):
+            case Result.Ok(kb):
+                if(kb >= 0i64):
+                    return kb * 1024i64
+            case Result.Err(_):
+                return -1i64
+    return -1i64
+
+pub fn MemInfo read_mem_info():
+    MemInfo mi = MemInfo(total_bytes: -1i64, available_bytes: -1i64, swap_total_bytes: -1i64, swap_free_bytes: -1i64)
     match(read("/proc/meminfo")):
         case Result.Ok(raw):
             StrList lines = split_lines_list(raw)
@@ -325,16 +466,30 @@ pub fn i64 read_mem_total_bytes():
                 str ln = lines.get(i)
                 i += 1usize
                 if(starts_with(ln, "MemTotal:")):
-                    StrList parts = split_ws_list(ln)
-                    if(parts.len() >= 2usize):
-                        match(to_i64(parts.get(1usize))):
-                            case Result.Ok(kb):
-                                return kb * 1024i64
-                            case Result.Err(_):
-                                return -1i64
+                    mi.total_bytes = parse_meminfo_line(ln)
+                elif(starts_with(ln, "MemAvailable:")):
+                    mi.available_bytes = parse_meminfo_line(ln)
+                elif(starts_with(ln, "SwapTotal:")):
+                    mi.swap_total_bytes = parse_meminfo_line(ln)
+                elif(starts_with(ln, "SwapFree:")):
+                    mi.swap_free_bytes = parse_meminfo_line(ln)
         case Result.Err(_):
-            return -1i64
-    return -1i64
+            return move mi
+    return move mi
+
+pub fn i64 read_mem_total_bytes():
+    MemInfo mi = read_mem_info()
+    return mi.total_bytes
+
+pub fn str read_loadavg_str():
+    match(read("/proc/loadavg")):
+        case Result.Ok(raw):
+            StrList parts = split_ws_list(raw)
+            if(parts.len() >= 3usize):
+                return parts.get(0usize) + " " + parts.get(1usize) + " " + parts.get(2usize)
+        case Result.Err(_):
+            return ""
+    return ""
 
 pub fn str git_revision(str project_dir):
     if(not has_executable("git")):
@@ -391,7 +546,8 @@ pub fn str arthac_version_str():
 pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str profile, str aurora_version, str fingerprint, str name):
     OsInfo osi = read_os_info()
     CpuInfo cpu = read_cpu_info()
-    i64 mem_total = read_mem_total_bytes()
+    MemInfo mem = read_mem_info()
+    str loadavg = read_loadavg_str()
     str git_rev = unknown_val()
     if(project_dir.len() > 0usize):
         git_rev = git_revision(project_dir)
@@ -442,16 +598,28 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
     jw.begin_object()
     if(app_bin.len() > 0usize and exists(app_bin)):
         str bsha = sha256_file_hex(app_bin)
+        i64 bsize = -1i64
+        match(metadata(app_bin)):
+            case Result.Ok(bmd):
+                bsize = bmd.size as i64
+            case Result.Err(_):
+                bsize = -1i64
         ElfHeader eh = read_elf_header(app_bin)
         StrList needed = needed_libraries(app_bin)
         LdCache cache = load_ld_cache()
         jw.key("binary")
         jw.begin_object()
+        if(eh.build_id != unknown_val()):
+            jw.key("build_id")
+            jw.val_str(eh.build_id)
         jw.key("elf")
         if(eh.valid):
             jw.begin_object()
             jw.key("class")
             jw.val_str(eh.elf_class)
+            if(eh.interpreter != unknown_val()):
+                jw.key("interpreter")
+                jw.val_str(eh.interpreter)
             jw.key("machine")
             jw.val_str(eh.machine)
             jw.key("type")
@@ -464,7 +632,12 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
             jw.val_str(bsha)
         else:
             jw.val_str(unknown_val())
+        if(bsize >= 0i64):
+            jw.key("size_bytes")
+            jw.val_i64(bsize)
         jw.end_object()
+        i64 resolved_n = 0i64
+        i64 unresolved_n = 0i64
         jw.key("libraries")
         jw.begin_array()
         usize i = 0usize
@@ -474,7 +647,14 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
             jw.begin_object()
             match(resolve_library(sn, cache)):
                 case Option.Some(rpath):
+                    resolved_n += 1i64
                     str lsha = sha256_file_hex(rpath)
+                    i64 lsize = -1i64
+                    match(metadata(rpath)):
+                        case Result.Ok(lmd):
+                            lsize = lmd.size as i64
+                        case Result.Err(_):
+                            lsize = -1i64
                     str loc = "non-system directory (not recorded)"
                     if(starts_with(rpath, "/usr/") or starts_with(rpath, "/lib") or starts_with(rpath, "/opt/")):
                         loc = move rpath
@@ -487,9 +667,13 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
                         jw.val_str(lsha)
                     else:
                         jw.val_str(unknown_val())
+                    if(lsize >= 0i64):
+                        jw.key("size_bytes")
+                        jw.val_i64(lsize)
                     jw.key("soname")
                     jw.val_str(sn)
                 case Option.None:
+                    unresolved_n += 1i64
                     jw.key("location")
                     jw.val_str(unknown_val())
                     jw.key("resolved")
@@ -507,6 +691,10 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
             jw.val_str(needed.get(i))
             i += 1usize
         jw.end_array()
+        jw.key("resolved_count")
+        jw.val_i64(resolved_n)
+        jw.key("unresolved_count")
+        jw.val_i64(unresolved_n)
     else:
         jw.key("binary")
         jw.val_str(unknown_val())
@@ -522,23 +710,58 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
     jw.begin_object()
     jw.key("architecture")
     jw.val_str(cpu.arch)
+    if(cpu.features.len() > 0usize):
+        jw.key("features")
+        jw.begin_array()
+        usize fi = 0usize
+        while(fi < cpu.features.len()):
+            jw.val_str(cpu.features.get(fi))
+            fi += 1usize
+        jw.end_array()
+    if(cpu.logical_cores > 0i64):
+        jw.key("logical_cpus")
+        jw.val_i64(cpu.logical_cores)
     jw.key("model")
     jw.val_str(cpu.model)
+    if(cpu.physical_cores > 0i64):
+        jw.key("physical_cores")
+        jw.val_i64(cpu.physical_cores)
     jw.end_object()
+    if(loadavg.len() > 0usize):
+        jw.key("loadavg")
+        jw.val_str(loadavg)
     jw.key("memory")
     jw.begin_object()
+    if(mem.available_bytes >= 0i64):
+        jw.key("available_bytes")
+        jw.val_i64(mem.available_bytes)
+    if(mem.swap_free_bytes >= 0i64):
+        jw.key("swap_free_bytes")
+        jw.val_i64(mem.swap_free_bytes)
+    if(mem.swap_total_bytes >= 0i64):
+        jw.key("swap_total_bytes")
+        jw.val_i64(mem.swap_total_bytes)
     jw.key("total_bytes")
-    if(mem_total > 0i64):
-        jw.val_i64(mem_total)
+    if(mem.total_bytes > 0i64):
+        jw.val_i64(mem.total_bytes)
     else:
         jw.val_str(unknown_val())
     jw.end_object()
     jw.key("os")
     jw.begin_object()
+    if(osi.display_server != unknown_val()):
+        jw.key("display_server")
+        jw.val_str(osi.display_server)
     jw.key("id")
     jw.val_str(osi.id)
     jw.key("kernel")
     jw.val_str(osi.kernel)
+    if(osi.pretty_name != unknown_val()):
+        jw.key("pretty_name")
+        jw.val_str(osi.pretty_name)
+    if(osi.uptime_s >= 0i64):
+        jw.key("uptime_s")
+        jw.val_i64(osi.uptime_s)
     jw.key("version_id")
     jw.val_str(osi.version_id)
     jw.end_object()
@@ -583,3 +806,119 @@ pub fn str compare_libraries(JsonDoc d, usize libs):
                             out.push_str("{status}  {escape_json_str(name)}\n")
         i += 1usize
     return out.to_str()
+
+pub fn str compare_libraries_json(JsonDoc d, usize libs):
+    usize n = d.array_len(libs)
+    JsonWriter jw = JsonWriter.new()
+    if(n == 0usize or n > 128usize):
+        jw.begin_object()
+        jw.key("summary")
+        jw.begin_object()
+        jw.key("total")
+        jw.val_i64(0i64)
+        jw.key("match")
+        jw.val_i64(0i64)
+        jw.key("mismatch")
+        jw.val_i64(0i64)
+        jw.key("missing")
+        jw.val_i64(0i64)
+        jw.key("unverified")
+        jw.val_i64(0i64)
+        jw.end_object()
+        jw.key("libraries")
+        jw.begin_array()
+        jw.end_array()
+        jw.end_object()
+        return jw.finish()
+    LdCache cache = load_ld_cache()
+    i64 c_match = 0i64
+    i64 c_mismatch = 0i64
+    i64 c_missing = 0i64
+    i64 c_unverified = 0i64
+    jw.begin_object()
+    jw.key("libraries")
+    jw.begin_array()
+    usize i = 0usize
+    while(i < n):
+        match(d.array_get(libs,i)):
+            case Option.None:
+                break
+            case Option.Some(row):
+                str name = json_get_str_or(d,row,"soname","")
+                str digest = json_get_str_or(d,row,"sha256","")
+                i64 exp_size = json_get_i64_or(d,row,"size_bytes",-1i64)
+                str exp_loc = json_get_str_or(d,row,"location","")
+                if(not (starts_with(exp_loc, "/usr/") or starts_with(exp_loc, "/lib") or starts_with(exp_loc, "/opt/"))):
+                    exp_loc = unknown_val()
+                str status = "UNVERIFIED"
+                str actual = ""
+                str local_loc = ""
+                i64 local_size = -1i64
+                if(name.len() > 128usize or not starts_with(name,"lib") or contains(name,"/") or contains(name,"..") or not contains(name,".so") or not is_valid_hex_lower(digest,64usize)):
+                    status = "UNVERIFIED"
+                elif(not cache.sonames.contains(name)):
+                    status = "MISSING"
+                else:
+                    match(resolve_library(name,cache)):
+                        case Option.None:
+                            status = "MISSING"
+                        case Option.Some(path):
+                            actual = sha256_file_hex(path)
+                            match(metadata(path)):
+                                case Result.Ok(lmd):
+                                    local_size = lmd.size as i64
+                                case Result.Err(_):
+                                    local_size = -1i64
+                            if(starts_with(path, "/usr/") or starts_with(path, "/lib") or starts_with(path, "/opt/")):
+                                local_loc = move path
+                            else:
+                                local_loc = "non-system directory"
+                            if(actual == digest):
+                                status = "MATCH"
+                            elif(actual.len() == 0usize):
+                                status = "UNVERIFIED"
+                            else:
+                                status = "MISMATCH"
+                if(status == "MATCH"):
+                    c_match += 1i64
+                elif(status == "MISMATCH"):
+                    c_mismatch += 1i64
+                elif(status == "MISSING"):
+                    c_missing += 1i64
+                else:
+                    c_unverified += 1i64
+                jw.begin_object()
+                jw.key("soname")
+                jw.val_str(name)
+                jw.key("status")
+                jw.val_str(status)
+                jw.key("expected_sha256")
+                jw.val_str(digest)
+                jw.key("local_sha256")
+                jw.val_str(actual)
+                jw.key("expected_location")
+                jw.val_str(exp_loc)
+                jw.key("local_location")
+                jw.val_str(local_loc)
+                jw.key("expected_size")
+                jw.val_i64(exp_size)
+                jw.key("local_size")
+                jw.val_i64(local_size)
+                jw.end_object()
+        i += 1usize
+    jw.end_array()
+    jw.key("summary")
+    jw.begin_object()
+    jw.key("total")
+    jw.val_i64(n as i64)
+    jw.key("match")
+    jw.val_i64(c_match)
+    jw.key("mismatch")
+    jw.val_i64(c_mismatch)
+    jw.key("missing")
+    jw.val_i64(c_missing)
+    jw.key("unverified")
+    jw.val_i64(c_unverified)
+    jw.end_object()
+    jw.end_object()
+    return jw.finish()

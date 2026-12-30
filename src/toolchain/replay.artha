@@ -238,6 +238,18 @@ pub fn Result[str, str] inspect_replay_bundle(str bundle_path):
 
 // ---- Inspect AURBUG1 container ----
 
+fn str entry_utf8(BugEntryStore store, str name):
+    usize i = 0usize
+    while(i < store.len()):
+        if(store.name_at(i) == name):
+            match(from_utf8(store.data_at(i))):
+                case Result.Ok(s):
+                    return move s
+                case Result.Err(_):
+                    return ""
+        i += 1usize
+    return ""
+
 pub fn Result[str, str] inspect_aurbug(str path):
     if(not bounded_regular(path,50331648u64)):
         return Result::[str,str].Err("invalid or oversized report")
@@ -253,8 +265,74 @@ pub fn Result[str, str] inspect_aurbug(str path):
             entries = move e
         case Result.Err(err):
             return Result::[str, str].Err(move err)
+    str bsha = sha256_hex_bytes(raw.as_slice())
     StringBuilder sb = StringBuilder.new()
     sb.push_str("bundle format : AURBUG1 ({raw.len} bytes, checksum OK)\n")
+    sb.push_str("bundle sha256 : {bsha}\n")
+    str desc = entry_utf8(entries, "description.txt")
+    if(desc.len() > 0usize):
+        str preview = move desc
+        if(preview.len() > 160usize):
+            preview = substr_bytes(preview, 0usize, 160usize) + "..."
+        sb.push_str("description   : {preview}\n")
+    str report_s = entry_utf8(entries, "report.json")
+    if(report_s.len() > 0usize):
+        match(parse(report_s)):
+            case Result.Ok(rdoc):
+                i64 dropped = json_get_i64_or(rdoc, rdoc.root, "dropped_events", 0i64)
+                i64 refused = json_get_i64_or(rdoc, rdoc.root, "refused_screenshots", 0i64)
+                usize evs = field(rdoc, rdoc.root, "events")
+                usize shots = field(rdoc, rdoc.root, "screenshots")
+                i64 ev_n = rdoc.array_len(evs) as i64
+                i64 shot_n = rdoc.array_len(shots) as i64
+                sb.push_str("events        : {ev_n} (dropped: {dropped})\n")
+                sb.push_str("screenshots   : {shot_n} (refused: {refused})\n")
+                usize es = field(rdoc, rdoc.root, "event_summary")
+                if(es != rdoc.nodes.len):
+                    i64 fails = json_get_i64_or(rdoc, es, "failures", 0i64)
+                    if(fails > 0i64):
+                        sb.push_str("failures      : {fails}\n")
+                usize fus = field(rdoc, rdoc.root, "fusion")
+                if(fus != rdoc.nodes.len):
+                    str gtkv = json_get_str_or(rdoc, fus, "gtk_version", "")
+                    str wkv = json_get_str_or(rdoc, fus, "webkit_version", "")
+                    str bk = json_get_str_or(rdoc, fus, "display_backend", "")
+                    str st_utc = json_get_str_or(rdoc, fus, "started_utc", "")
+                    if(gtkv.len() > 0usize or wkv.len() > 0usize):
+                        sb.push_str("fusion        : GTK {gtkv}, WebKit {wkv}, backend {bk}\n")
+                    if(st_utc.len() > 0usize):
+                        sb.push_str("recorded at   : {st_utc}\n")
+            case Result.Err(_):
+                int _er = 0
+    str env_s = entry_utf8(entries, "environment.json")
+    if(env_s.len() > 0usize):
+        match(parse(env_s)):
+            case Result.Ok(edoc):
+                usize hw = field(edoc, edoc.root, "hardware")
+                usize os = field(edoc, hw, "os")
+                usize cpu = field(edoc, hw, "cpu")
+                str pname = json_get_str_or(edoc, os, "pretty_name", json_get_str_or(edoc, os, "id", ""))
+                str kern = json_get_str_or(edoc, os, "kernel", "")
+                str model = json_get_str_or(edoc, cpu, "model", "")
+                if(pname.len() > 0usize or kern.len() > 0usize):
+                    sb.push_str("os            : {pname} (kernel {kern})\n")
+                if(model.len() > 0usize):
+                    sb.push_str("cpu           : {model}\n")
+            case Result.Err(_):
+                int _ee = 0
+    str res_s = entry_utf8(entries, "resources.json")
+    if(res_s.len() > 0usize):
+        match(parse(res_s)):
+            case Result.Ok(rsdoc):
+                usize sm = field(rsdoc, rsdoc.root, "summary")
+                if(sm != rsdoc.nodes.len):
+                    i64 sc = json_get_i64_or(rsdoc, sm, "sample_count", 0i64)
+                    i64 prss = json_get_i64_or(rsdoc, sm, "peak_rss_kib", 0i64)
+                    i64 cpud = json_get_i64_or(rsdoc, sm, "cpu_ms_delta", 0i64)
+                    str trend = json_get_str_or(rsdoc, sm, "rss_trend", "unknown")
+                    sb.push_str("resources     : {sc} samples, CPU delta {cpud} ms, peak RSS {prss} KiB (trend: {trend})\n")
+            case Result.Err(_):
+                int _ers = 0
     sb.push_str("entries       : {entries.len()}\n")
     usize i = 0usize
     while(i < entries.len()):

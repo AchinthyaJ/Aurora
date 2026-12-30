@@ -106,21 +106,104 @@ int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySe
     return AURORA_REPLAY_OK;
 }
 
+static int read_proc_status_kib(const char *key, long *out_val) {
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[4096];
+    size_t got = 0;
+    while (got + 1 < sizeof(buf)) {
+        ssize_t r = read(fd, buf + got, sizeof(buf) - 1 - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    buf[got] = '\0';
+    size_t klen = strlen(key);
+    char *p = buf;
+    while (*p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+            char *v = p + klen + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            char *end = NULL;
+            long val = strtol(v, &end, 10);
+            if (end != v && val >= 0) {
+                *out_val = val;
+                return 0;
+            }
+            return -1;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+    }
+    return -1;
+}
+
+/* Counts open descriptors without reading symlink targets. */
+static long count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    long count = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        count++;
+    }
+    closedir(d);
+    return count > 0 ? count - 1 : 0; /* exclude the opendir descriptor */
+}
+
 /* Process-only counters. No global process names or window information. */
 void aurora_replay_sample(AuroraReplaySession *s) {
     if (!s || !s->recording || s->samples >= 3600u) return;
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru)) return;
-    long cpu_ms = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000L
-        + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000L;
-    char path[600], sample[160];
+    long user_ms = ru.ru_utime.tv_sec * 1000L + ru.ru_utime.tv_usec / 1000L;
+    long sys_ms = ru.ru_stime.tv_sec * 1000L + ru.ru_stime.tv_usec / 1000L;
+    long cpu_ms = user_ms + sys_ms;
+    long rss_kib = -1, vsize_kib = -1, threads = -1;
+    (void)read_proc_status_kib("VmRSS", &rss_kib);
+    (void)read_proc_status_kib("VmSize", &vsize_kib);
+    (void)read_proc_status_kib("Threads", &threads);
+    long fds = count_open_fds();
+    char path[600], sample[448];
     snprintf(path, sizeof path, "%s/resources.jsonl", s->dir);
-    int n = snprintf(sample, sizeof sample, "{\"t_ms\":%ld,\"cpu_ms\":%ld,\"peak_rss_kib\":%ld}\n",
-                     (long)(now_ms() - s->started_ms), cpu_ms, ru.ru_maxrss);
+    int n = snprintf(sample, sizeof sample,
+                     "{\"t_ms\":%ld,\"cpu_ms\":%ld,\"peak_rss_kib\":%ld,"
+                     "\"user_cpu_ms\":%ld,\"sys_cpu_ms\":%ld,"
+                     "\"minor_faults\":%ld,\"major_faults\":%ld,"
+                     "\"vol_ctx_switches\":%ld,\"invol_ctx_switches\":%ld",
+                     (long)(now_ms() - s->started_ms), cpu_ms, ru.ru_maxrss,
+                     user_ms, sys_ms,
+                     ru.ru_minflt, ru.ru_majflt,
+                     ru.ru_nvcsw, ru.ru_nivcsw);
     if (n <= 0 || (size_t)n >= sizeof sample) return;
+    size_t pos = (size_t)n;
+    if (rss_kib >= 0 && pos < sizeof sample) {
+        int a = snprintf(sample + pos, sizeof sample - pos, ",\"rss_kib\":%ld", rss_kib);
+        if (a > 0 && pos + (size_t)a < sizeof sample) pos += (size_t)a;
+    }
+    if (vsize_kib >= 0 && pos < sizeof sample) {
+        int a = snprintf(sample + pos, sizeof sample - pos, ",\"vsize_kib\":%ld", vsize_kib);
+        if (a > 0 && pos + (size_t)a < sizeof sample) pos += (size_t)a;
+    }
+    if (threads >= 0 && pos < sizeof sample) {
+        int a = snprintf(sample + pos, sizeof sample - pos, ",\"threads\":%ld", threads);
+        if (a > 0 && pos + (size_t)a < sizeof sample) pos += (size_t)a;
+    }
+    if (fds >= 0 && pos < sizeof sample) {
+        int a = snprintf(sample + pos, sizeof sample - pos, ",\"fds\":%ld", fds);
+        if (a > 0 && pos + (size_t)a < sizeof sample) pos += (size_t)a;
+    }
+    if (pos + 2 >= sizeof sample) return;
+    sample[pos++] = '}';
+    sample[pos++] = '\n';
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
-        if (write(fd, sample, (size_t)n) == n) s->samples++;
+        if (write(fd, sample, pos) == (ssize_t)pos) s->samples++;
         close(fd);
     }
 }
@@ -271,6 +354,39 @@ int32_t aurora_replay_write_note(AuroraReplaySession *s, const char *text) {
     ssize_t w = write(fd, clean, o);
     close(fd);
     return w == (ssize_t)o ? AURORA_REPLAY_OK : AURORA_REPLAY_ERR_IO;
+}
+
+/* Writes allowlisted runtime metadata JSON as session_meta.json (0600, owner-only, bounded to 8192 bytes). */
+#define MAX_META_BYTES 8192u
+int32_t aurora_replay_write_meta(AuroraReplaySession *s, const char *json) {
+    if (!s || s->dir[0] == '\0' || !json) return AURORA_REPLAY_ERR_INVALID_ARG;
+    size_t len = strlen(json);
+    if (len == 0 || len > MAX_META_BYTES) return AURORA_REPLAY_ERR_LIMIT;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)json[i];
+        if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f) return AURORA_REPLAY_ERR_INVALID_ARG;
+    }
+    char path[600];
+    snprintf(path, sizeof(path), "%s/session_meta.json", s->dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return AURORA_REPLAY_ERR_IO;
+    size_t off = 0;
+    int ok = 1;
+    while (off < len) {
+        ssize_t w = write(fd, json + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    if (!ok) {
+        unlink(path);
+        return AURORA_REPLAY_ERR_IO;
+    }
+    return AURORA_REPLAY_OK;
 }
 
 /* Thread-safe part of a capture: runs the sanitiser only and touches no session state. The host may run it on a

@@ -1,23 +1,222 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src aurora:; script-src aurora:; img-src aurora:; base-uri 'none'; form-action 'none'">
-<title>Replay Inspector</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src aurora:; script-src aurora:; img-src aurora:; connect-src aurora:; base-uri 'none'; form-action 'none'">
+<title>Aurora Replay Inspector</title>
 <link rel="stylesheet" href="style.css">
 <script defer src="inspect.js"></script>
-<header><strong>Aurora</strong> / Replay Inspector <span>Local report · Untrusted data</span></header>
-<main>
-<h1>Recording summary</h1>
-<p id="description"></p>
-<div class="columns">
-<section><h2>Application events</h2><ol id="events"></ol></section>
-<section><h2>Failures and interruptions</h2><div id="failures"></div>
-<h2>Resource timeline</h2><div id="resources"></div></section>
-</div>
-<section><h2>Dependency comparison</h2><pre id="dependencies"></pre></section>
-<details><summary>Environment and library inventory</summary><pre id="environment"></pre></details>
-<section><h2>Application screenshots</h2><div id="shots"></div></section>
-<section><h2>Reproduction limits</h2>
-<p>This recording describes UI events. It cannot reproduce HTTP requests, user input or external services. Missing samples and omitted screenshots cannot be recovered. Checksums detect corruption and do not identify the reporter.</p>
-<pre id="limits"></pre></section>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">A</span>
+      <div>
+        <strong>Aurora Replay Inspector</strong>
+        <div class="brand-sub" id="bundle-subtitle">Local diagnostic report</div>
+      </div>
+    </div>
+    <div class="topbar-badges">
+      <button type="button" id="open-report-btn" class="btn btn-dark">Open report…</button>
+      <span class="badge badge-teal">Local · Offline</span>
+      <span class="badge badge-muted">Untrusted Data</span>
+    </div>
+  </div>
+</header>
+
+<section id="empty-state" class="empty-state" hidden>
+  <div class="drop-card">
+    <div class="drop-icon">A</div>
+    <h1>Aurora Replay Inspector</h1>
+    <p class="muted">Inspect <code>.aurbug</code> diagnostic bundles completely offline. No source project, compiler, dependencies, or network required.</p>
+    <p class="muted small">Drop a <code>.aurbug</code> file anywhere in this window, or choose one below.</p>
+    <button type="button" id="empty-open-btn" class="btn btn-primary">Open .aurbug report…</button>
+    <p id="empty-error" class="empty-error" hidden></p>
+  </div>
+</section>
+
+<nav class="tabbar" id="tabbar" role="tablist" aria-label="Inspector sections" hidden>
+  <div class="tabbar-inner" id="tabs"></div>
+</nav>
+
+<main class="container" id="main-content" hidden>
+  <div id="alert-banner" class="alert-banner" hidden></div>
+
+  <section class="panel" data-tab="overview" role="tabpanel">
+    <div class="kpi-grid" id="kpi-grid"></div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head"><h2>Reporter description</h2></div>
+        <p id="description" class="description-text"></p>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Failures &amp; interruptions</h2>
+          <button type="button" class="link-btn" id="jump-failures" hidden>View in Events →</button>
+        </div>
+        <div id="failures"></div>
+      </div>
+    </div>
+    <div class="card" id="startup-card" hidden>
+      <div class="card-head">
+        <h2>Fusion startup timeline</h2>
+        <span class="muted small">Monotonic ms from process launch</span>
+      </div>
+      <canvas id="startup-canvas" class="chart-canvas" width="960" height="220"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Quick snapshot</h2></div>
+      <dl class="kv-grid" id="overview-snapshot"></dl>
+    </div>
+  </section>
+
+  <section class="panel" data-tab="events" role="tabpanel" hidden>
+    <div class="card">
+      <div class="toolbar">
+        <input id="event-search" class="input" type="search" placeholder="Search id, kind, status, detail…">
+        <select id="event-kind" class="select" aria-label="Filter by event kind">
+          <option value="ALL">All kinds</option>
+        </select>
+        <button type="button" id="event-sort" class="btn">Oldest first</button>
+      </div>
+      <div class="chips" id="event-chips"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Time</th>
+              <th>Δ prev</th>
+              <th>Status</th>
+              <th>Kind</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody id="events-body"></tbody>
+        </table>
+      </div>
+      <p id="events-empty" class="empty-msg" hidden>No matching events.</p>
+    </div>
+  </section>
+
+  <section class="panel" data-tab="resources" role="tabpanel" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h2>Resource summary</h2>
+        <span class="muted small" id="resource-scope">Fusion host process (excludes WebKit child processes)</span>
+      </div>
+      <div class="kpi-grid kpi-compact" id="resource-kpis"></div>
+    </div>
+    <div id="resource-charts" class="charts-stack"></div>
+    <details class="card">
+      <summary>Raw resource samples (JSON)</summary>
+      <pre id="resources-raw" class="code-box"></pre>
+    </details>
+  </section>
+
+  <section class="panel" data-tab="environment" role="tabpanel" hidden>
+    <div class="grid-2" id="env-cards"></div>
+    <details class="card">
+      <summary>Raw environment.json</summary>
+      <pre id="environment-raw" class="code-box"></pre>
+    </details>
+  </section>
+
+  <section class="panel" data-tab="dependencies" role="tabpanel" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h2>Shared library comparison</h2>
+        <span class="muted small">Exact SONAME lookup in local loader cache</span>
+      </div>
+      <div class="kpi-grid kpi-compact" id="dep-kpis"></div>
+      <div class="toolbar">
+        <input id="dep-search" class="input" type="search" placeholder="Filter by SONAME or location…">
+      </div>
+      <div class="chips" id="dep-chips"></div>
+      <div class="table-wrap" id="dep-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>SONAME</th>
+              <th>Expected SHA-256</th>
+              <th>Local SHA-256</th>
+              <th>Size</th>
+              <th>Local location</th>
+            </tr>
+          </thead>
+          <tbody id="dep-body"></tbody>
+        </table>
+      </div>
+      <pre id="dependencies-fallback" class="code-box" hidden></pre>
+      <p id="dep-empty" class="empty-msg" hidden>No matching libraries.</p>
+    </div>
+    <details class="card">
+      <summary>Raw dependencies.lock</summary>
+      <pre id="dependencies-raw" class="code-box"></pre>
+    </details>
+  </section>
+
+  <section class="panel" data-tab="screenshots" role="tabpanel" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h2>Application screenshots</h2>
+        <span class="muted small" id="shots-meta"></span>
+      </div>
+      <div id="shots-grid" class="shots-grid"></div>
+      <p id="shots-empty" class="empty-msg" hidden>No screenshots shared in this report.</p>
+    </div>
+  </section>
+
+  <section class="panel" data-tab="bundle" role="tabpanel" hidden>
+    <div class="card">
+      <div class="card-head"><h2>Container integrity</h2></div>
+      <dl class="kv-grid" id="bundle-kv"></dl>
+      <p class="muted small">Checksums detect accidental corruption or modification only. They do not authenticate who created this report.</p>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Entry manifest</h2></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Entry</th>
+              <th>Size</th>
+              <th>SHA-256</th>
+            </tr>
+          </thead>
+          <tbody id="manifest-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Privacy, redactions &amp; reproduction limits</h2></div>
+      <dl class="kv-grid" id="redactions-kv"></dl>
+      <div id="excluded-chips" class="chips chips-static"></div>
+      <p class="muted small">This recording describes UI/host diagnostics only. It cannot recover HTTP traffic, user input, external service state, omitted screenshots, or dropped samples.</p>
+      <pre id="limits" class="code-box"></pre>
+    </div>
+    <details class="card">
+      <summary>Raw report.json</summary>
+      <pre id="report-raw" class="code-box"></pre>
+    </details>
+    <details class="card">
+      <summary>Raw redactions.json</summary>
+      <pre id="redactions-raw" class="code-box"></pre>
+    </details>
+  </section>
 </main>
+
+<div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot preview">
+  <div class="lightbox-bar">
+    <span id="lightbox-title" class="mono"></span>
+    <div class="lightbox-actions">
+      <button type="button" id="lb-prev" class="btn btn-dark">← Prev</button>
+      <button type="button" id="lb-next" class="btn btn-dark">Next →</button>
+      <button type="button" id="lb-zoom" class="btn btn-dark">1:1 Zoom</button>
+      <button type="button" id="lb-close" class="btn btn-dark">Close (Esc)</button>
+    </div>
+  </div>
+  <div class="lightbox-stage" id="lb-stage">
+    <img id="lb-img" alt="">
+  </div>
+</div>
