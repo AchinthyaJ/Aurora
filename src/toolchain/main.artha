@@ -24,6 +24,7 @@ import builder
 import discover
 import completions
 import file_assoc
+import reconstruct
 
 fn print_help():
     output("aurora {aurora_version()} — Artha-native web & desktop application toolchain")
@@ -902,6 +903,45 @@ fn int cmd_replay_cli(i32 argc):
             case Result.Err(e):
                 output("error: {e}")
                 return 3
+    if(sub == "plan"):
+        str bpath = ""
+        str project = ""
+        str backend = "auto"
+        i32 i = 3
+        while(i < argc):
+            str a = get_arg(i)
+            if(a == "--project" and i + 1 < argc):
+                i += 1
+                project = get_arg(i)
+            elif(starts_with(a, "--project=")):
+                project = flag_value(a, "--project=")
+            elif(a == "--backend" and i + 1 < argc):
+                i += 1
+                backend = get_arg(i)
+            elif(starts_with(a, "--backend=")):
+                backend = flag_value(a, "--backend=")
+            elif(not starts_with(a, "-")):
+                bpath = move a
+            else:
+                output("error: unexpected plan argument: {a}")
+                return 2
+            i += 1
+        if(bpath.len() == 0usize):
+            output("error: usage: aurora replay plan <bundle|report.aurbug> [--project <dir>] [--backend=auto|bwrap|linux_ns|docker]")
+            return 2
+        str proj_opt = ""
+        match(discover_project(project)):
+            case Result.Ok(p):
+                proj_opt = move p
+            case Result.Err(_):
+                proj_opt = ""
+        match(build_reconstruction_plan_json(bpath, proj_opt, "dev", backend, 0i64, 0i64, 0i64, 0i64, 0i64)):
+            case Result.Ok(js):
+                output(js)
+                return 0
+            case Result.Err(e):
+                output("error: {e}")
+                return 3
     if(sub == "prepare"):
         str bpath = ""
         str project = ""
@@ -926,8 +966,27 @@ fn int cmd_replay_cli(i32 argc):
                 return 2
             i += 1
         if(bpath.len() == 0usize):
-            output("error: usage: aurora replay prepare <bundle> [--project <dir>] [--out <dir>]")
+            output("error: usage: aurora replay prepare <bundle|report.aurbug> [--project <dir>] [--out <dir>]")
             return 2
+        if(ends_with(bpath, ".aurbug")):
+            str proj_opt = ""
+            match(discover_project(project)):
+                case Result.Ok(p):
+                    proj_opt = move p
+                case Result.Err(_):
+                    proj_opt = ""
+            if(out_dir.len() == 0usize):
+                str stem = file_name(bpath)
+                if(ends_with(stem, ".aurbug")):
+                    stem = substr_bytes(stem, 0usize, stem.len() - 7usize)
+                out_dir = "replay-case-{stem}"
+            match(prepare_aurbug_package(bpath, proj_opt, out_dir, aurora_version())):
+                case Result.Ok(p):
+                    output("[aurora:replay] reconstruction package written to {p} (no dependencies downloaded; nothing executed)")
+                    return 0
+                case Result.Err(e):
+                    output("error: {e}")
+                    return 3
         match(discover_project(project)):
             case Result.Ok(p):
                 project = move p
@@ -941,7 +1000,12 @@ fn int cmd_replay_cli(i32 argc):
             out_dir = "replay-case-{stem}"
         match(prepare_package(bpath, project, out_dir, aurora_version())):
             case Result.Ok(p):
-                output("[aurora:replay] reproduction package + reproduce.artha written to {p} (compile locally with arthac; nothing executed)")
+                match(build_reconstruction_plan_json(bpath, project, "dev", "auto", 0i64, 0i64, 0i64, 0i64, 0i64)):
+                    case Result.Ok(plan_js):
+                        write_private_file(join(p, "reconstruction.json"), (plan_js + "\n").as_slice())
+                    case Result.Err(_):
+                        int _np = 0
+                output("[aurora:replay] reproduction package + reconstruction.json + reproduce.artha written to {p} (compile locally with arthac; nothing executed)")
                 return 0
             case Result.Err(e):
                 output("error: {e}")

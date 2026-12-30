@@ -35,7 +35,7 @@ static int mapping(const char *file, const char *value) {
 
 /* The runner enters its own user and empty network namespace. Never fall
  * through to the host's loopback on an unsupported kernel. */
-int32_t replay_isolate(uint64_t memory, int32_t cpus) {
+int32_t replay_isolate_v2(uint64_t memory, int32_t cpus, uint64_t max_pids, uint64_t max_fsize, uint64_t cpu_seconds) {
     char uid[64], gid[64];
     snprintf(uid, sizeof uid, "0 %u 1", getuid());
     snprintf(gid, sizeof gid, "0 %u 1", getgid());
@@ -55,10 +55,36 @@ int32_t replay_isolate(uint64_t memory, int32_t cpus) {
         if (CPU_ISSET(i, &available)) CPU_SET(i, &selected);
     if (cpus && (CPU_COUNT(&selected) != cpus || sched_setaffinity(0, sizeof selected, &selected)
         || sched_getaffinity(0, sizeof available, &available) || !CPU_EQUAL(&selected, &available))) return -1;
-    struct rlimit limit = {memory, memory};
-    if (memory && (setrlimit(RLIMIT_AS, &limit) || getrlimit(RLIMIT_AS, &limit) ||
-                   limit.rlim_cur != memory || limit.rlim_max != memory)) return -1;
+    struct rlimit limit;
+    if (memory) {
+        limit.rlim_cur = memory;
+        limit.rlim_max = memory;
+        if (setrlimit(RLIMIT_AS, &limit) || getrlimit(RLIMIT_AS, &limit) ||
+            limit.rlim_cur != memory || limit.rlim_max != memory) return -1;
+    }
+    if (max_pids) {
+        limit.rlim_cur = max_pids;
+        limit.rlim_max = max_pids;
+        if (setrlimit(RLIMIT_NPROC, &limit) || getrlimit(RLIMIT_NPROC, &limit) ||
+            limit.rlim_cur != max_pids || limit.rlim_max != max_pids) return -1;
+    }
+    if (max_fsize) {
+        limit.rlim_cur = max_fsize;
+        limit.rlim_max = max_fsize;
+        if (setrlimit(RLIMIT_FSIZE, &limit) || getrlimit(RLIMIT_FSIZE, &limit) ||
+            limit.rlim_cur != max_fsize || limit.rlim_max != max_fsize) return -1;
+    }
+    if (cpu_seconds) {
+        limit.rlim_cur = cpu_seconds;
+        limit.rlim_max = cpu_seconds;
+        if (setrlimit(RLIMIT_CPU, &limit) || getrlimit(RLIMIT_CPU, &limit) ||
+            limit.rlim_cur != cpu_seconds || limit.rlim_max != cpu_seconds) return -1;
+    }
     return 0;
+}
+
+int32_t replay_isolate(uint64_t memory, int32_t cpus) {
+    return replay_isolate_v2(memory, cpus, 0, 0, 0);
 }
 
 static int send_bytes(int fd, const void *bytes, size_t len) {

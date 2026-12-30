@@ -491,6 +491,150 @@ pub fn str read_loadavg_str():
             return ""
     return ""
 
+fn bool is_safe_tag(str s, usize max_len):
+    if(s.len() == 0usize or s.len() > max_len):
+        return false
+    Slice[u8] bs = s.as_slice()
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        bool ok = is_ascii_alnum(c) or c == 95u8 or c == 45u8 or c == 46u8 or c == 47u8 or c == 43u8 or c == 58u8
+        if(not ok):
+            return false
+        i += 1usize
+    return true
+
+pub fn str read_cpu_governor():
+    match(read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")):
+        case Result.Ok(raw):
+            str g = trim(raw)
+            if(is_safe_tag(g, 32usize)):
+                return move g
+        case Result.Err(_):
+            return ""
+    return ""
+
+pub fn i64 read_cpu_max_mhz():
+    match(read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")):
+        case Result.Ok(raw):
+            match(to_i64(trim(raw))):
+                case Result.Ok(khz):
+                    if(khz > 0i64):
+                        return khz / 1000i64
+                case Result.Err(_):
+                    return -1i64
+        case Result.Err(_):
+            return -1i64
+    return -1i64
+
+pub fn str read_mem_pressure_avg10():
+    match(read("/proc/pressure/memory")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            if(lines.len() > 0usize):
+                str first = lines.get(0usize)
+                match(find(first, "avg10=")):
+                    case Option.Some(pos):
+                        str rest = substr_bytes(first, pos + 6usize, first.len())
+                        StrList parts = split_ws_list(rest)
+                        if(parts.len() > 0usize and is_safe_tag(parts.get(0usize), 16usize)):
+                            return parts.get(0usize)
+                    case Option.None:
+                        return ""
+        case Result.Err(_):
+            return ""
+    return ""
+
+pub struct GpuInfo:
+    pub str vendor
+    pub str driver
+
+pub fn GpuInfo read_gpu_info():
+    str vendor = unknown_val()
+    str driver = unknown_val()
+    match(read("/sys/class/drm/card0/device/vendor")):
+        case Result.Ok(v):
+            str code = to_ascii_lower(trim(v))
+            if(code == "0x8086"):
+                vendor = "intel"
+            elif(code == "0x1002" or code == "0x1022"):
+                vendor = "amd"
+            elif(code == "0x10de"):
+                vendor = "nvidia"
+            elif(code == "0x1af4"):
+                vendor = "virtio"
+            elif(code.len() > 0usize and is_safe_tag(code, 16usize)):
+                vendor = move code
+        case Result.Err(_):
+            int _nv = 0
+    match(read("/sys/class/drm/card0/device/uevent")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize i = 0usize
+            while(i < lines.len()):
+                str ln = lines.get(i)
+                i += 1usize
+                if(starts_with(ln, "DRIVER=")):
+                    str d = trim(substr_bytes(ln, 7usize, ln.len()))
+                    if(is_safe_tag(d, 32usize)):
+                        driver = move d
+        case Result.Err(_):
+            int _nd = 0
+    return GpuInfo(vendor: move vendor, driver: move driver)
+
+pub fn str read_locale():
+    match(get_env("LC_ALL")):
+        case Option.Some(v):
+            if(is_safe_tag(trim(v), 32usize) and not contains(v, "/")):
+                return trim(v)
+        case Option.None:
+            int _n = 0
+    match(get_env("LANG")):
+        case Option.Some(v):
+            if(is_safe_tag(trim(v), 32usize) and not contains(v, "/")):
+                return trim(v)
+        case Option.None:
+            int _n2 = 0
+    return unknown_val()
+
+pub fn str read_timezone():
+    match(get_env("TZ")):
+        case Option.Some(v):
+            str t = trim(v)
+            if(is_safe_tag(t, 48usize) and not contains(t, "..") and not contains(t, "/home/")):
+                return move t
+        case Option.None:
+            int _n = 0
+    match(read_link("/etc/localtime")):
+        case Result.Ok(target):
+            match(find(target, "/zoneinfo/")):
+                case Option.Some(pos):
+                    str z = substr_bytes(target, pos + 10usize, target.len())
+                    if(is_safe_tag(z, 48usize) and not contains(z, "..")):
+                        return move z
+                case Option.None:
+                    int _nz = 0
+        case Result.Err(_):
+            int _nl = 0
+    return unknown_val()
+
+fn str read_rlimit_soft(str label):
+    match(read("/proc/self/limits")):
+        case Result.Ok(raw):
+            StrList lines = split_lines_list(raw)
+            usize i = 0usize
+            while(i < lines.len()):
+                str ln = lines.get(i)
+                i += 1usize
+                if(starts_with(ln, label)):
+                    str rest = trim(substr_bytes(ln, label.len(), ln.len()))
+                    StrList parts = split_ws_list(rest)
+                    if(parts.len() > 0usize and is_safe_tag(parts.get(0usize), 24usize)):
+                        return parts.get(0usize)
+        case Result.Err(_):
+            return ""
+    return ""
+
 pub fn str git_revision(str project_dir):
     if(not has_executable("git")):
         return unknown_val()
@@ -548,6 +692,15 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
     CpuInfo cpu = read_cpu_info()
     MemInfo mem = read_mem_info()
     str loadavg = read_loadavg_str()
+    str cpu_gov = read_cpu_governor()
+    i64 cpu_mhz = read_cpu_max_mhz()
+    str mem_psi = read_mem_pressure_avg10()
+    GpuInfo gpu = read_gpu_info()
+    str locale = read_locale()
+    str tz = read_timezone()
+    str rlim_nofile = read_rlimit_soft("Max open files")
+    str rlim_as = read_rlimit_soft("Max address space")
+    str rlim_nproc = read_rlimit_soft("Max processes")
     str git_rev = unknown_val()
     if(project_dir.len() > 0usize):
         git_rev = git_revision(project_dir)
@@ -575,12 +728,31 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
         jw.val_str(unknown_val())
     jw.key("git_revision")
     jw.val_str(git_rev)
+    if(locale != unknown_val()):
+        jw.key("locale")
+        jw.val_str(locale)
     jw.key("name")
     jw.val_str(name)
     jw.key("optimization_flag")
     jw.val_str(opt_flag)
     jw.key("profile")
     jw.val_str(profile)
+    if(rlim_nofile.len() > 0usize or rlim_as.len() > 0usize or rlim_nproc.len() > 0usize):
+        jw.key("rlimits")
+        jw.begin_object()
+        if(rlim_as.len() > 0usize):
+            jw.key("address_space")
+            jw.val_str(rlim_as)
+        if(rlim_nofile.len() > 0usize):
+            jw.key("open_files")
+            jw.val_str(rlim_nofile)
+        if(rlim_nproc.len() > 0usize):
+            jw.key("processes")
+            jw.val_str(rlim_nproc)
+        jw.end_object()
+    if(tz != unknown_val()):
+        jw.key("timezone")
+        jw.val_str(tz)
     jw.key("target")
     jw.begin_object()
     jw.key("abi")
@@ -718,15 +890,29 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
             jw.val_str(cpu.features.get(fi))
             fi += 1usize
         jw.end_array()
+    if(cpu_gov.len() > 0usize):
+        jw.key("governor")
+        jw.val_str(cpu_gov)
     if(cpu.logical_cores > 0i64):
         jw.key("logical_cpus")
         jw.val_i64(cpu.logical_cores)
+    if(cpu_mhz > 0i64):
+        jw.key("max_mhz")
+        jw.val_i64(cpu_mhz)
     jw.key("model")
     jw.val_str(cpu.model)
     if(cpu.physical_cores > 0i64):
         jw.key("physical_cores")
         jw.val_i64(cpu.physical_cores)
     jw.end_object()
+    if(gpu.vendor != unknown_val() or gpu.driver != unknown_val()):
+        jw.key("gpu")
+        jw.begin_object()
+        jw.key("driver")
+        jw.val_str(gpu.driver)
+        jw.key("vendor")
+        jw.val_str(gpu.vendor)
+        jw.end_object()
     if(loadavg.len() > 0usize):
         jw.key("loadavg")
         jw.val_str(loadavg)
@@ -735,6 +921,9 @@ pub fn str build_environment_snapshot_json(str project_dir, str app_bin, str pro
     if(mem.available_bytes >= 0i64):
         jw.key("available_bytes")
         jw.val_i64(mem.available_bytes)
+    if(mem_psi.len() > 0usize):
+        jw.key("pressure_some_avg10")
+        jw.val_str(mem_psi)
     if(mem.swap_free_bytes >= 0i64):
         jw.key("swap_free_bytes")
         jw.val_i64(mem.swap_free_bytes)

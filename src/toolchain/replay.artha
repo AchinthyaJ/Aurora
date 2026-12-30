@@ -595,7 +595,7 @@ pub fn Result[bool, str] verify_package(str pkg_dir):
                             case Option.None:
                                 break
                             case Option.Some(nm):
-                                if(nm == "." or nm == ".." or nm == "manifest.json"):
+                                if(nm == "." or nm == ".." or nm == "manifest.json" or nm == "reconstruction.json"):
                                     continue
                                 if(not fkeys.contains(nm)):
                                     extra.push(nm)

@@ -18,6 +18,7 @@ import replay
 import replay_schema
 import envsnap
 import discover
+import reconstruct
 import bugreport (render_bugreport_html)
 
 fn str arg(i32 i):
@@ -287,7 +288,12 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
     i64 max_bytes = 8388608i64
     i64 memory = 0i64
     i64 cpus = 0i64
+    i64 max_pids = 0i64
+    i64 disk_bytes = 0i64
+    i64 cpu_seconds = 0i64
     i64 duration = 600i64
+    str env_mode = ""
+    str backend_req = "auto"
     StrList checks = StrList.new()
     i32 i = 4
     if(recording):
@@ -340,6 +346,22 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
             report = move v
         elif(not recording and key == "--sha256"):
             digest = move v
+        elif(not recording and key == "--environment"):
+            env_mode = move v
+        elif(not recording and key == "--backend"):
+            backend_req = move v
+        elif(not recording and key == "--pid-limit"):
+            max_pids = integer(v)
+            if(max_pids < 1i64 or max_pids > 65536i64):
+                return Result::[int,str].Err("invalid --pid-limit")
+        elif(not recording and key == "--disk-limit"):
+            disk_bytes = try size_with_limit(v, 68719476736i64)
+            if(disk_bytes < 1048576i64):
+                return Result::[int,str].Err("minimum --disk-limit is 1MiB")
+        elif(not recording and key == "--cpu-seconds"):
+            cpu_seconds = integer(v)
+            if(cpu_seconds < 1i64 or cpu_seconds > 3600i64):
+                return Result::[int,str].Err("invalid --cpu-seconds")
         elif(not recording and key == "--cpu-limit"):
             cpus = integer(v)
             if(cpus < 1i64 or cpus > 1024i64):
@@ -357,6 +379,21 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
             checks.push(v)
         else:
             return Result::[int,str].Err("unsupported option: {key}")
+    if(not recording and env_mode != "" and env_mode != "recorded" and env_mode != "host"):
+        return Result::[int,str].Err("--environment must be 'recorded' or 'host'")
+    if(not recording and ends_with(arg(3), ".aurbug")):
+        str proj_opt = ""
+        match(discover_project(project)):
+            case Result.Ok(p):
+                proj_opt = move p
+            case Result.Err(_):
+                proj_opt = ""
+        str plan = try build_reconstruction_plan_json(arg(3), proj_opt, profile, backend_req, memory, cpus, max_pids, disk_bytes, cpu_seconds)
+        str out_json = "{{\"verdict\":\"INCONCLUSIVE\",\"reason\":\"AURBUG1 desktop reports do not contain HTTP exchanges; environment reconstruction plan generated without executing the app\",\"reconstruction\":{plan}}}"
+        output(out_json)
+        if(report.len() > 0usize):
+            try write_private_file(report, out_json.as_slice())
+        return Result::[int,str].Ok(2)
     project = try discover_project(project)
     if(not exists(project) or (profile != "dev" and profile != "release") or duration < 1i64 or duration > 3600i64):
         return Result::[int,str].Err("invalid project, --profile or --max-duration")
@@ -373,6 +410,24 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
             return Result::[int,str].Err("bad bundle")
         case Result.Ok(doc):
             d = move doc
+    str rec_lang = "C.UTF-8"
+    str rec_tz = ""
+    if(env_mode == "recorded"):
+        usize env_n = field(d, d.root, "environment")
+        if(env_n != d.nodes.len):
+            i64 r_cpus = json_get_i64_or(d, field(d, field(d, env_n, "hardware"), "cpu"), "logical_cpus", 0i64)
+            CpuInfo host_cpu = read_cpu_info()
+            if(cpus <= 0i64 and r_cpus > 0i64):
+                if(host_cpu.logical_cores > 0i64 and r_cpus > host_cpu.logical_cores):
+                    cpus = host_cpu.logical_cores
+                else:
+                    cpus = r_cpus
+            str rl = json_get_str_or(d, field(d, env_n, "application"), "locale", "")
+            if(rl.len() > 0usize and rl != "UNKNOWN"):
+                rec_lang = move rl
+            str rtz = json_get_str_or(d, field(d, env_n, "application"), "timezone", "")
+            if(rtz.len() > 0usize and rtz != "UNKNOWN"):
+                rec_tz = move rtz
     str fp = try build_fingerprint(project)
     bool drift = fp != json_get_str_or(d,field(d,d.root,"build"),"fingerprint","")
     if(profile != json_get_str_or(d,field(d,d.root,"config"),"profile","")):
@@ -380,7 +435,7 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
     if(drift and not allow_drift):
         return Result::[int,str].Err("build fingerprint mismatch")
     BuildProjectResult app = try build_project(root,project,profile,false,true,false,"")
-    if(not listen_for_stop() or not enter_isolation(memory as u64,cpus as i32)):
+    if(not listen_for_stop() or not enter_isolation_v2(memory as u64, cpus as i32, max_pids as u64, disk_bytes as u64, cpu_seconds as u64)):
         return Result::[int,str].Err("network isolation or requested limits unavailable. Refusing execution.")
     str storage = ""
     match(create_temp_dir("/tmp","aurora-replay-")):
@@ -392,7 +447,9 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
     cmd.cwd(project)
     cmd.env_clear()
     cmd.env("PATH","/usr/bin:/bin")
-    cmd.env("LANG","C.UTF-8")
+    cmd.env("LANG", rec_lang)
+    if(rec_tz.len() > 0usize):
+        cmd.env("TZ", rec_tz)
     cmd.env("HOME",storage)
     cmd.env("TMPDIR",storage)
     cmd.env("XDG_CONFIG_HOME",join(storage,"config"))

@@ -14,6 +14,7 @@ import util
 import replay_schema
 import pngsafe
 import bugreport
+import reconstruct
 
 fn Result[Vec[u8],str] load_binary(str path, u64 limit):
     if(not bounded_regular(path,limit)):
@@ -67,6 +68,12 @@ pub fn Result[str,str] build_inspector_payload(BugEntryStore store, str source_p
     usize loaded_libs = field(deps,deps.root,"loaded_libraries")
     str comp = compare_libraries(deps,loaded_libs)
     str comp_detail = compare_libraries_json(deps,loaded_libs)
+    str recon_json = "{{}}"
+    match(build_reconstruction_plan_json(source_path, "", "UNKNOWN", "auto", 0i64, 0i64, 0i64, 0i64, 0i64)):
+        case Result.Ok(rj):
+            recon_json = move rj
+        case Result.Err(_):
+            recon_json = "{{}}"
     str resources = try entry(store,"resources.json","{{}}")
     JsonDoc samples = try document(resources)
     str report = try entry(store,"report.json","{{}}")
@@ -97,7 +104,7 @@ pub fn Result[str,str] build_inspector_payload(BugEntryStore store, str source_p
     str bname = file_name(source_path)
     str bundle_json = "{{\"file_name\":{escape_json_str(bname)},\"bytes\":{raw_bytes.length},\"sha256\":{escape_json_str(bsha)},\"entries\":[" + manifest_rows.join(",") + "]}}"
     str imgs_json = images.join(",")
-    return Result::[str,str].Ok("{{\"bundle\":{bundle_json},\"note\":{escape_json_str(note)},\"events\":{events},\"environment\":{env},\"dependencies\":{lock},\"resources\":{resources},\"report\":{report},\"redactions\":{redactions},\"comparison\":{escape_json_str(comp)},\"comparison_detail\":{comp_detail},\"limits\":{escape_json_str(limits)},\"images\":[{imgs_json}]}}")
+    return Result::[str,str].Ok("{{\"bundle\":{bundle_json},\"note\":{escape_json_str(note)},\"events\":{events},\"environment\":{env},\"dependencies\":{lock},\"resources\":{resources},\"report\":{report},\"redactions\":{redactions},\"comparison\":{escape_json_str(comp)},\"comparison_detail\":{comp_detail},\"reconstruction\":{recon_json},\"limits\":{escape_json_str(limits)},\"images\":[{imgs_json}]}}")
 
 pub fn Result[int,str] decode_aurbug_to_dir(str path, str out_dir):
     Vec[u8] raw = try load_binary(path,50331772u64)

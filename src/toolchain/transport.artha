@@ -12,12 +12,13 @@ extern "C":
     fn i32 replay_response(i32 upstream, i32 client, i32 head, *mut u8 media, usize cap, *mut u8 body, usize capacity, *mut u64 length)
     fn i32 replay_forward(i32 client, i32 upstream, *mut u8 path, usize cap, *mut i32 partial, *mut u8 query, *mut u8 body, usize capacity, *mut u64 length, *mut i32 json)
     fn i32 replay_isolate(u64 memory, i32 cpus)
+    fn i32 replay_isolate_v2(u64 memory, i32 cpus, u64 max_pids, u64 max_fsize, u64 cpu_seconds)
     fn i32 replay_signals()
     fn i32 replay_stopped()
 
-pub fn bool enter_isolation(u64 memory, i32 cpus):
+pub fn bool enter_isolation_v2(u64 memory, i32 cpus, u64 max_pids, u64 max_fsize, u64 cpu_seconds):
     unsafe:
-        if(replay_isolate(memory, cpus) != 0):
+        if(replay_isolate_v2(memory, cpus, max_pids, max_fsize, cpu_seconds) != 0):
             return false
     match(TcpStream.connect_timeout("192.0.2.1", 80u16, 250)):
         case Result.Ok(_):
@@ -25,6 +26,9 @@ pub fn bool enter_isolation(u64 memory, i32 cpus):
         case Result.Err(_):
             return true
     return false
+
+pub fn bool enter_isolation(u64 memory, i32 cpus):
+    return enter_isolation_v2(memory, cpus, 0u64, 0u64, 0u64)
 
 pub fn bool listen_for_stop():
     unsafe:

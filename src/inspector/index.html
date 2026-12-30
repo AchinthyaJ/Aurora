@@ -157,6 +157,54 @@
     </details>
   </section>
 
+  <section class="panel" data-tab="reconstruct" role="tabpanel" hidden>
+    <div class="card">
+      <div class="card-head">
+        <h2>Environment comparison &amp; rebuild plan</h2>
+        <span class="muted small">Nothing runs or downloads automatically when you open a report</span>
+      </div>
+      <div class="chips chips-static" id="recon-backends"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Setting</th>
+              <th>In report</th>
+              <th>This computer</th>
+              <th>Status</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody id="recon-compare-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>Library rebuild check</h2>
+        <span class="muted small" id="recon-approval-note"></span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Result</th>
+              <th>Library</th>
+              <th>Found locally</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody id="recon-deps-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Limits &amp; next steps</h2></div>
+      <div id="recon-limits"></div>
+      <pre id="recon-commands" class="code-box"></pre>
+    </div>
+  </section>
+
   <section class="panel" data-tab="screenshots" role="tabpanel" hidden>
     <div class="card">
       <div class="card-head">

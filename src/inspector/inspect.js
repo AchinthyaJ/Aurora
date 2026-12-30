@@ -23,6 +23,14 @@
     MISMATCH: 'Different',
     MISSING: 'Not installed',
     UNVERIFIED: 'Could not check',
+    EXACT_MATCH: 'Exact match',
+    COMPATIBLE_SUBSTITUTE: 'Different ABI nearby',
+    VERSION_MISMATCH: 'Version mismatch',
+    Matched: 'Matched',
+    Approximated: 'Approximated',
+    Mismatched: 'Mismatched',
+    Unavailable: 'Unavailable',
+    Unverified: 'Unverified',
   };
   const KIND_LABEL = {
     recording: 'Recording',
@@ -84,9 +92,9 @@
     return map[ct] || 'PNG image';
   }
   function statusPillClass(st) {
-    if (st === 'FAILED' || st === 'CRASHED' || st === 'MISSING' || st === 'MISMATCH') return 'pill pill-err';
-    if (st === 'INTERRUPTED' || st === 'TIMED_OUT' || st === 'UNVERIFIED') return 'pill pill-warn';
-    if (st === 'COMPLETED' || st === 'MATCH') return 'pill pill-ok';
+    if (st === 'FAILED' || st === 'CRASHED' || st === 'MISSING' || st === 'MISMATCH' || st === 'VERSION_MISMATCH' || st === 'Mismatched') return 'pill pill-err';
+    if (st === 'INTERRUPTED' || st === 'TIMED_OUT' || st === 'UNVERIFIED' || st === 'COMPATIBLE_SUBSTITUTE' || st === 'Approximated' || st === 'Unverified' || st === 'Unavailable') return 'pill pill-warn';
+    if (st === 'COMPLETED' || st === 'MATCH' || st === 'EXACT_MATCH' || st === 'Matched') return 'pill pill-ok';
     if (st === 'STARTED') return 'pill pill-info';
     return 'pill pill-muted';
   }
@@ -198,7 +206,8 @@
 
     for (const id of ['tabs', 'kpi-grid', 'failures', 'overview-snapshot', 'event-chips',
       'events-body', 'resource-kpis', 'resource-charts', 'env-cards', 'dep-kpis', 'dep-chips',
-      'dep-body', 'shots-grid', 'bundle-kv', 'manifest-body', 'redactions-kv', 'excluded-chips']) {
+      'dep-body', 'shots-grid', 'bundle-kv', 'manifest-body', 'redactions-kv', 'excluded-chips',
+      'recon-backends', 'recon-compare-body', 'recon-deps-body', 'recon-limits']) {
       clear(id);
     }
     const kindSel = byId('event-kind');
@@ -258,6 +267,7 @@
       { id: 'resources', label: 'Performance', count: samples.length },
       { id: 'environment', label: 'Device & App' },
       { id: 'dependencies', label: 'Libraries', count: compDetail ? compDetail.summary.total : 0, alert: compDetail ? (compDetail.summary.mismatch + compDetail.summary.missing > 0) : false },
+      { id: 'reconstruct', label: 'Reconstruct' },
       { id: 'screenshots', label: 'Screenshots', count: images.length },
       { id: 'bundle', label: 'Details & Privacy' },
     ];
@@ -750,6 +760,78 @@
       fb.textContent = safeStr(data.comparison, 16000) || 'No library list was saved in this report.';
       fb.hidden = false;
     }
+
+    // Reconstruct tab
+    const recon = data.reconstruction && typeof data.reconstruction === 'object' ? data.reconstruction : null;
+    if (recon && recon.backends) {
+      const bkEl = byId('recon-backends');
+      const bkNames = [
+        ['linux_ns', 'Linux sandbox'],
+        ['bwrap', 'bubblewrap'],
+        ['docker', 'Docker'],
+        ['systemd_run', 'systemd limits'],
+        ['cgroup_v2', 'cgroup v2'],
+        ['vm_backend', 'VM (full OS)'],
+      ];
+      for (const [k, label] of bkNames) {
+        const info = recon.backends[k];
+        if (!info) continue;
+        const ok = info.available === true;
+        bkEl.append(el('span', 'pill ' + (ok ? 'pill-ok' : 'pill-muted'), label + ': ' + (ok ? 'available' : (info.status || 'unavailable'))));
+      }
+    }
+    const cmpBody = byId('recon-compare-body');
+    const fieldLabel = {
+      build_fingerprint: 'App build',
+      architecture: 'Chip type',
+      os_id: 'Operating system',
+      kernel: 'Kernel',
+      cpu_model: 'Processor',
+      logical_cpus: 'CPU threads',
+      memory_total_bytes: 'Memory',
+      cpu_governor: 'Power mode',
+      locale: 'Language (locale)',
+      timezone: 'Time zone',
+      display_server: 'Display system',
+    };
+    for (const row of (recon && Array.isArray(recon.comparisons) ? recon.comparisons : [])) {
+      const tr = el('tr');
+      tr.append(el('td', '', fieldLabel[row.field] || row.field));
+      tr.append(el('td', 'mono', safeStr(row.recorded, 80)));
+      tr.append(el('td', 'mono', safeStr(row.current, 80)));
+      const stTd = el('td');
+      stTd.append(el('span', statusPillClass(row.status), friendlyStatus(row.status)));
+      tr.append(stTd);
+      tr.append(el('td', 'muted small', safeStr(row.note, 200)));
+      cmpBody.append(tr);
+    }
+    const rDeps = recon && recon.dependencies && Array.isArray(recon.dependencies.items) ? recon.dependencies.items : [];
+    byId('recon-approval-note').textContent = (recon && recon.approval_required)
+      ? 'Approval required before installing any missing or different libraries (nothing was downloaded).'
+      : 'No downloads needed.';
+    const rdBody = byId('recon-deps-body');
+    for (const row of rDeps) {
+      const tr = el('tr');
+      const stTd = el('td');
+      stTd.append(el('span', statusPillClass(row.status), friendlyStatus(row.status)));
+      tr.append(stTd);
+      tr.append(el('td', 'mono', safeStr(row.soname, 128)));
+      tr.append(el('td', 'mono muted', row.local_location || '—'));
+      tr.append(el('td', 'muted small', safeStr(row.note, 200)));
+      rdBody.append(tr);
+    }
+    const rlEl = byId('recon-limits');
+    for (const lim of (recon && Array.isArray(recon.limitations) ? recon.limitations : ['No reconstruction plan saved.'])) {
+      rlEl.append(el('div', 'muted small', '• ' + safeStr(lim, 240)));
+    }
+    const fname = safeStr(bundle.file_name, 128) || 'report.aurbug';
+    byId('recon-commands').textContent =
+      '# Prepare an offline reconstruction package (never downloads automatically)\n' +
+      'aurora replay prepare "' + fname + '"\n\n' +
+      '# View the reconstruction plan as JSON\n' +
+      'aurora replay plan "' + fname + '"\n\n' +
+      '# Run reproduction with recorded limits (requires an .aurora HTTP fixture)\n' +
+      'aurora replay run "' + fname + '" --environment=recorded';
 
     // Screenshots tab
     const shotsGrid = byId('shots-grid');
