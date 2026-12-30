@@ -1,0 +1,292 @@
+// Comprehensive pure-Artha unit tests for aurora.security, aurora.data, aurora.assets,
+// aurora.ui, and aurora.web (router + query + response).
+
+import aurora.security (ByteBuf, str_eq, str_eq_ci, has_crlf_or_nul, is_valid_header_name, is_valid_header_value, is_valid_utf8, raw_is_valid_utf8, is_safe_url, is_safe_redirect_target, checked_add_u64, checked_mul_u64)
+import aurora.data (JsonWriter)
+import aurora.assets (ASSET_PATH_FILE, ASSET_PATH_DIR, ASSET_PATH_ROOT, ASSET_PATH_FORBIDDEN, validate_static_path, mime_for_path, etag_matches, AssetStat, build_etag)
+import aurora.ui (HtmlState, write_escaped_html, write_escaped_js_string, is_safe_css_value, ui_doc_begin, ui_doc_end, ui_heading, ui_link, ui_input, ui_button, ui_table_open, ui_table_head_open, ui_th, ui_table_head_close, ui_tr_open, ui_td, ui_tr_close, ui_table_close, ui_list_open, ui_list_item, ui_list_close)
+import aurora.web (METHOD_GET, METHOD_HEAD, METHOD_POST, METHOD_DELETE, WebRouter, RouteMatch, WebResponse, resp_add_header_str, resp_redirect_str, query_get)
+
+fn int fail(str msg):
+    output("FAIL: {msg}")
+    return 1
+
+fn int test_security():
+    if(not str_eq_ci("Host", "host")):
+        return fail("str_eq_ci")
+    if(not has_crlf_or_nul("a\r\nb")):
+        return fail("has_crlf_or_nul CRLF")
+    if(has_crlf_or_nul("normal-value")):
+        return fail("has_crlf_or_nul clean")
+    if(not is_valid_header_name("X-Custom-1")):
+        return fail("valid header name")
+    if(is_valid_header_name("Bad:Name")):
+        return fail("invalid header name colon")
+    if(is_valid_header_value("ok\r\nInjected: 1")):
+        return fail("header value CRLF injection")
+
+    if(not is_valid_utf8("hello")):
+        return fail("valid ascii utf8")
+    u8[2] overlong = [192u8, 175u8]
+    unsafe:
+        if(raw_is_valid_utf8(overlong.as_ptr(), 2usize)):
+            return fail("overlong utf8")
+    u8[3] surrogate = [237u8, 160u8, 128u8]
+    unsafe:
+        if(raw_is_valid_utf8(surrogate.as_ptr(), 3usize)):
+            return fail("surrogate utf8")
+    u8[3] valid_euro = [226u8, 130u8, 172u8]
+    unsafe:
+        if(not raw_is_valid_utf8(valid_euro.as_ptr(), 3usize)):
+            return fail("valid euro utf8")
+    u8[2] trunc = [195u8, 32u8]
+    unsafe:
+        if(raw_is_valid_utf8(trunc.as_ptr(), 2usize)):
+            return fail("truncated utf8")
+
+    if(not is_safe_url("https://example.com/a")):
+        return fail("safe https url")
+    if(not is_safe_url("/relative/path")):
+        return fail("safe relative url")
+    if(is_safe_url("javascript:alert(1)")):
+        return fail("block javascript url")
+    if(is_safe_url("JaVa\tScRiPt:alert(1)")):
+        return fail("block obfuscated javascript url")
+    if(is_safe_url("data:text/html,<script>")):
+        return fail("block data url")
+    if(is_safe_url("//evil.example/")):
+        return fail("block protocol-relative url")
+
+    if(not is_safe_redirect_target("/dashboard")):
+        return fail("safe redirect")
+    if(is_safe_redirect_target("https://evil.example")):
+        return fail("block external redirect")
+    if(is_safe_redirect_target("//evil.example")):
+        return fail("block // redirect")
+
+    match(checked_add_u64(18446744073709551615u64, 1u64)):
+        case Option.Some(_):
+            return fail("checked_add overflow")
+        case Option.None:
+            int _ok0 = 0
+    match(checked_mul_u64(9223372036854775808u64, 4u64)):
+        case Option.Some(_):
+            return fail("checked_mul overflow")
+        case Option.None:
+            int _ok1 = 0
+    return 0
+
+fn int test_json():
+    JsonWriter jw = JsonWriter.new()
+    ByteBuf out = ByteBuf.new()
+    jw.obj_begin(out)
+    jw.key(out, "msg")
+    jw.write_str(out, "a\"b\\c\n<d>")
+    jw.key(out, "n")
+    jw.write_i64(out, -42i64)
+    jw.key(out, "ok")
+    jw.write_bool(out, true)
+    jw.key(out, "nil")
+    jw.write_null(out)
+    jw.key(out, "arr")
+    jw.arr_begin(out)
+    jw.write_u64(out, 1u64)
+    jw.write_u64(out, 2u64)
+    jw.arr_end(out)
+    jw.obj_end(out)
+    if(not jw.finish_ok(out)):
+        return fail("json finish_ok")
+    if(not out.eq_str("\x7b\"msg\":\"a\\\"b\\\\c\\n<d>\",\"n\":-42,\"ok\":true,\"nil\":null,\"arr\":[1,2]\x7d")):
+        return fail("json output mismatch")
+
+    jw.reset()
+    out.clear()
+    jw.write_str_html_safe(out, "</script>&")
+    if(not out.eq_str("\"\\u003c/script\\u003e\\u0026\"")):
+        return fail("json html-safe escape")
+
+    jw.reset()
+    out.clear()
+    u8[1] bad = [255u8]
+    jw.write_slice(out, bad.as_slice())
+    if(not jw.has_error()):
+        return fail("json invalid utf8 not rejected")
+
+    jw.reset()
+    out.clear()
+    int d = 0
+    while(d < 70):
+        jw.arr_begin(out)
+        d += 1
+    if(not jw.has_error()):
+        return fail("json depth cap not enforced")
+    return 0
+
+fn int test_assets():
+    ByteBuf rel = ByteBuf.new()
+    if(validate_static_path("/", false, rel) != ASSET_PATH_ROOT):
+        return fail("static root")
+    if(validate_static_path("/css/app.css", false, rel) != ASSET_PATH_FILE):
+        return fail("static file")
+    if(not rel.eq_str("css/app.css")):
+        return fail("static rel path")
+    if(validate_static_path("/docs/", false, rel) != ASSET_PATH_DIR):
+        return fail("static dir")
+    if(validate_static_path("/../etc/passwd", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("traversal ..")
+    if(validate_static_path("/%2e%2e/secret", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("traversal %2e%2e")
+    if(validate_static_path("/%252e%252e/secret", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("traversal double encode")
+    if(validate_static_path("/a%2fb", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("encoded slash")
+    if(validate_static_path("/.env", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("dotfile blocked")
+    if(validate_static_path("/a%00b", false, rel) != ASSET_PATH_FORBIDDEN):
+        return fail("encoded NUL")
+
+    if(not str_eq(mime_for_path("index.html"), "text/html; charset=utf-8")):
+        return fail("mime html")
+    if(not str_eq(mime_for_path("font.woff2"), "font/woff2")):
+        return fail("mime woff2")
+    if(not str_eq(mime_for_path("unknown.xyz"), "application/octet-stream")):
+        return fail("mime fallback")
+
+    AssetStat st = AssetStat(size: 123u64, mtime_sec: 10i64, mtime_nsec: 20i64, inode: 1u64, dev: 1u64)
+    ByteBuf etag = ByteBuf.new()
+    build_etag(st, etag)
+    if(not etag_matches("\"123-10-20\"", etag)):
+        return fail("etag exact")
+    if(not etag_matches("W/\"123-10-20\"", etag)):
+        return fail("etag weak")
+    if(not etag_matches("*", etag)):
+        return fail("etag star")
+    if(etag_matches("\"other\"", etag)):
+        return fail("etag mismatch")
+    return 0
+
+fn int test_ui():
+    ByteBuf out = ByteBuf.new()
+    write_escaped_html(out, "<script>\"&'</script>")
+    if(not out.eq_str("&lt;script&gt;&quot;&amp;&#x27;&lt;/script&gt;")):
+        return fail("html escape")
+    out.clear()
+    write_escaped_js_string(out, "</script>\n\"")
+    if(not out.eq_str("\\u003c\\/script\\u003e\\n\\\"")):
+        return fail("js string escape")
+    if(is_safe_css_value("url(javascript:alert(1))")):
+        return fail("unsafe css url()")
+    if(not is_safe_css_value("#2563eb")):
+        return fail("safe css color")
+
+    HtmlState hs = HtmlState.new()
+    ByteBuf html = ByteBuf.new()
+    ui_doc_begin(hs, html, "en", "Test <App>", "/styles.css")
+    ui_heading(hs, html, 1, "title", "Hello & Welcome")
+    ui_link(hs, html, "javascript:alert(1)", "btn", "Bad")
+    if(not hs.has_error):
+        return fail("ui_link did not flag unsafe javascript URL")
+
+    HtmlState hs2 = HtmlState.new()
+    ByteBuf html2 = ByteBuf.new()
+    ui_link(hs2, html2, "/safe", "btn", "Home")
+    if(not hs2.ok(html2)):
+        return fail("ui_link safe failed")
+    ui_input(hs2, html2, "email", "email", "email-id", "Email", "you@example.com", true)
+    ui_button(hs2, html2, "submit", "primary", "Save")
+    ui_list_open(hs2, html2, false, "list")
+    ui_list_item(html2, "Item <1>")
+    ui_list_close(html2, false)
+    ui_table_open(hs2, html2, "Stats", "tbl")
+    ui_table_head_open(html2)
+    ui_th(html2, "Name")
+    ui_table_head_close(html2)
+    ui_tr_open(html2)
+    ui_td(html2, "Aurora")
+    ui_tr_close(html2)
+    ui_table_close(html2)
+    ui_doc_end(html2)
+    if(not hs2.ok(html2)):
+        return fail("ui components error")
+    return 0
+
+fn int test_router_and_response():
+    WebRouter r = WebRouter.new()
+    match(r.add_route(METHOD_GET, "/", 1)):
+        case Result.Err(_):
+            return fail("add /")
+        case Result.Ok(_):
+            int _a = 0
+    match(r.add_route(METHOD_GET, "/users/:id", 2)):
+        case Result.Err(_):
+            return fail("add /users/:id")
+        case Result.Ok(_):
+            int _b = 0
+    match(r.add_route(METHOD_GET, "/users/me", 3)):
+        case Result.Err(_):
+            return fail("add /users/me")
+        case Result.Ok(_):
+            int _c = 0
+    match(r.add_route(METHOD_POST, "/users/:id", 4)):
+        case Result.Err(_):
+            return fail("add POST /users/:id")
+        case Result.Ok(_):
+            int _d = 0
+    match(r.add_route(METHOD_GET, "/users/:other_name", 99)):
+        case Result.Ok(_):
+            return fail("duplicate param route not rejected")
+        case Result.Err(_):
+            int _e = 0
+
+    RouteMatch m1 = r.match_path(METHOD_GET, "/users/me")
+    if(m1.status != 200 or m1.route_id != 3):
+        return fail("static precedence")
+
+    RouteMatch m2 = r.match_path(METHOD_GET, "/users/42")
+    if(m2.status != 200 or m2.route_id != 2 or m2.param_count != 1):
+        return fail("param route match")
+    ByteBuf sample = ByteBuf.new()
+    sample.push_str("/users/42")
+    if(not sample.eq_sub_str(m2.param_spans[0].off as usize, m2.param_spans[0].len as usize, "42")):
+        return fail("param value mismatch")
+
+    RouteMatch m3 = r.match_path(METHOD_HEAD, "/users/me")
+    if(m3.status != 200 or m3.route_id != 3):
+        return fail("HEAD fallback")
+
+    RouteMatch m4 = r.match_path(METHOD_DELETE, "/users/42")
+    if(m4.status != 405 or m4.allow_mask == 0u8):
+        return fail("405 check")
+
+    RouteMatch m5 = r.match_path(METHOD_GET, "/nope")
+    if(m5.status != 404):
+        return fail("404 check")
+
+    ByteBuf qv = ByteBuf.new()
+    if(not query_get("a=1&name=Alice%20Smith&b=2", "name", qv)):
+        return fail("query_get found")
+    if(not qv.eq_str("Alice Smith")):
+        return fail("query_get decoded")
+
+    WebResponse res = WebResponse.new()
+    ByteBuf hdrs = ByteBuf.new()
+    ByteBuf body = ByteBuf.new()
+    if(resp_add_header_str(hdrs, "X-Test", "bad\r\nSet-Cookie: evil=1")):
+        return fail("response header injection allowed")
+    if(resp_redirect_str(res, hdrs, body, 302, "https://evil.example/")):
+        return fail("open redirect allowed")
+    return 0
+
+fn int main():
+    if(test_security() != 0):
+        return 1
+    if(test_json() != 0):
+        return 1
+    if(test_assets() != 0):
+        return 1
+    if(test_ui() != 0):
+        return 1
+    if(test_router_and_response() != 0):
+        return 1
+    output("[ok] all aurora pure-artha unit tests passed")
+    return 0

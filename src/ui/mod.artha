@@ -1,0 +1,456 @@
+// aurora.ui — Context-aware HTML escaping, streaming HtmlWriter, and Pure Artha UI components.
+// Zero mandatory JS, zero virtual DOM, zero dependency on ArthaGFX.
+// Streams directly into a caller-owned ByteBuf with zero intermediate string copies.
+
+import aurora.security (ByteBuf, raw_is_safe_url, raw_is_ascii_ident_or_dash, str_eq_ci)
+
+pub enum UiError:
+    None
+    InvalidName
+    UnsafeUrl
+    UnsafeScriptPayload
+
+pub fn write_escaped_html_raw(inout ByteBuf out, *const u8 p, usize len):
+    if(len == 0usize or p.is_null()):
+        return
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(p.add(i))
+            if(c == 38u8):
+                out.push_str("&amp;")
+            elif(c == 60u8):
+                out.push_str("&lt;")
+            elif(c == 62u8):
+                out.push_str("&gt;")
+            elif(c == 34u8):
+                out.push_str("&quot;")
+            elif(c == 39u8):
+                out.push_str("&#x27;")
+            else:
+                out.push(c)
+            i += 1usize
+
+pub fn write_escaped_html(inout ByteBuf out, str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        write_escaped_html_raw(out, bs.as_ptr(), bs.length)
+
+pub fn write_escaped_attr_raw(inout ByteBuf out, *const u8 p, usize len):
+    if(len == 0usize or p.is_null()):
+        return
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(p.add(i))
+            if(c == 38u8):
+                out.push_str("&amp;")
+            elif(c == 60u8):
+                out.push_str("&lt;")
+            elif(c == 62u8):
+                out.push_str("&gt;")
+            elif(c == 34u8):
+                out.push_str("&quot;")
+            elif(c == 39u8):
+                out.push_str("&#x27;")
+            elif(c == 10u8):
+                out.push_str("&#10;")
+            elif(c == 13u8):
+                out.push_str("&#13;")
+            elif(c == 9u8):
+                out.push_str("&#9;")
+            else:
+                out.push(c)
+            i += 1usize
+
+pub fn write_escaped_attr(inout ByteBuf out, str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        write_escaped_attr_raw(out, bs.as_ptr(), bs.length)
+
+pub fn write_escaped_js_string(inout ByteBuf out, str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length == 0usize):
+        return
+    unsafe:
+        *const u8 p = bs.as_ptr()
+        usize i = 0usize
+        while(i < bs.length):
+            u8 c = *(p.add(i))
+            if(c == 92u8):
+                out.push_str("\\\\")
+            elif(c == 34u8):
+                out.push_str("\\\"")
+            elif(c == 39u8):
+                out.push_str("\\u0027")
+            elif(c == 60u8):
+                out.push_str("\\u003c")
+            elif(c == 62u8):
+                out.push_str("\\u003e")
+            elif(c == 38u8):
+                out.push_str("\\u0026")
+            elif(c == 47u8):
+                out.push_str("\\/")
+            elif(c == 10u8):
+                out.push_str("\\n")
+            elif(c == 13u8):
+                out.push_str("\\r")
+            elif(c == 9u8):
+                out.push_str("\\t")
+            elif(c < 32u8):
+                out.push_str("\\u00")
+                out.push_hex_lower(c)
+            else:
+                out.push(c)
+            i += 1usize
+
+pub fn bool is_safe_css_value(str s):
+    Slice[u8] bs = s.as_slice()
+    if(bs.length > 256usize):
+        return false
+    usize i = 0usize
+    while(i < bs.length):
+        u8 c = bs[i]
+        if(c < 32u8 or c == 127u8 or c == 59u8 or c == 123u8 or c == 125u8 or c == 60u8 or c == 62u8 or c == 92u8 or c == 40u8 or c == 41u8):
+            return false
+        i += 1usize
+    return true
+
+pub fn write_script_json_safe(inout ByteBuf out, ByteBuf json_buf):
+    usize n = json_buf.len
+    usize i = 0usize
+    while(i < n):
+        u8 c = json_buf.byte_at(i)
+        if(c == 60u8):
+            out.push_str("\\u003c")
+        elif(c == 62u8):
+            out.push_str("\\u003e")
+        elif(c == 38u8):
+            out.push_str("\\u0026")
+        else:
+            out.push(c)
+        i += 1usize
+
+// Tracks escaping/safety errors while streaming directly into an owned ByteBuf.
+pub struct HtmlState:
+    pub bool has_error
+    pub UiError error
+
+impl HtmlState:
+    pub fn HtmlState new():
+        return HtmlState(has_error: false, error: UiError.None)
+
+    pub fn reset(inout self):
+        self.has_error = false
+        self.error = UiError.None
+
+    pub fn fail(inout self, UiError e):
+        if(not self.has_error):
+            self.has_error = true
+            self.error = e
+
+    pub fn bool ok(self, ByteBuf out):
+        return (not self.has_error) and (not out.oom)
+
+pub fn html_text_str(inout ByteBuf out, str s):
+    write_escaped_html(out, s)
+
+pub fn html_text_buf(inout ByteBuf out, ByteBuf b):
+    write_escaped_html_raw(out, b.as_ptr(), b.len)
+
+pub fn html_text_i64(inout ByteBuf out, i64 v):
+    out.push_i64_dec(v)
+
+// EXPLICIT TRUST BOUNDARY: caller asserts content is static or already sanitized HTML.
+pub fn html_raw_trusted_str(inout ByteBuf out, str s):
+    out.push_str(s)
+
+pub fn html_attr_str(inout HtmlState st, inout ByteBuf out, str name, str val):
+    Slice[u8] ns = name.as_slice()
+    unsafe:
+        if(not raw_is_ascii_ident_or_dash(ns.as_ptr(), ns.length)):
+            st.fail(UiError.InvalidName)
+            return
+    out.push(32u8)
+    out.push_slice(ns)
+    out.push_str("=\"")
+    write_escaped_attr(out, val)
+    out.push(34u8)
+
+pub fn html_attr_url_str(inout HtmlState st, inout ByteBuf out, str name, str url):
+    Slice[u8] ns = name.as_slice()
+    Slice[u8] us = url.as_slice()
+    unsafe:
+        if(not raw_is_ascii_ident_or_dash(ns.as_ptr(), ns.length)):
+            st.fail(UiError.InvalidName)
+            return
+        if(not raw_is_safe_url(us.as_ptr(), us.length)):
+            st.fail(UiError.UnsafeUrl)
+            out.push(32u8)
+            out.push_slice(ns)
+            out.push_str("=\"#\"")
+            return
+    out.push(32u8)
+    out.push_slice(ns)
+    out.push_str("=\"")
+    write_escaped_attr(out, url)
+    out.push(34u8)
+
+pub fn html_attr_url_buf(inout HtmlState st, inout ByteBuf out, str name, ByteBuf url):
+    Slice[u8] ns = name.as_slice()
+    unsafe:
+        if(not raw_is_ascii_ident_or_dash(ns.as_ptr(), ns.length)):
+            st.fail(UiError.InvalidName)
+            return
+    if(not raw_is_safe_url(url.as_ptr(), url.len)):
+        st.fail(UiError.UnsafeUrl)
+        out.push(32u8)
+        out.push_slice(ns)
+        out.push_str("=\"#\"")
+        return
+    out.push(32u8)
+    out.push_slice(ns)
+    out.push_str("=\"")
+    write_escaped_attr_raw(out, url.as_ptr(), url.len)
+    out.push(34u8)
+
+pub fn html_bool_attr(inout HtmlState st, inout ByteBuf out, str name, bool enabled):
+    if(not enabled):
+        return
+    Slice[u8] ns = name.as_slice()
+    unsafe:
+        if(not raw_is_ascii_ident_or_dash(ns.as_ptr(), ns.length)):
+            st.fail(UiError.InvalidName)
+            return
+    out.push(32u8)
+    out.push_slice(ns)
+
+pub fn html_script_json(inout ByteBuf out, ByteBuf json_buf):
+    out.push_str("<script type=\"application/json\">")
+    write_script_json_safe(out, json_buf)
+    out.push_str("</script>")
+
+// --- Pure Artha UI Components (Model C: Semantic, accessible HTML, zero mandatory JS) ---
+
+fn bool str_nonempty(str s):
+    return s.as_slice().length > 0usize
+
+pub fn ui_doc_begin(inout HtmlState st, inout ByteBuf out, str lang, str title, str stylesheet_href):
+    html_raw_trusted_str(out, "<!DOCTYPE html><html")
+    html_attr_str(st, out, "lang", lang)
+    html_raw_trusted_str(out, "><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>")
+    html_text_str(out, title)
+    html_raw_trusted_str(out, "</title>")
+    if(str_nonempty(stylesheet_href)):
+        html_raw_trusted_str(out, "<link rel=\"stylesheet\"")
+        html_attr_url_str(st, out, "href", stylesheet_href)
+        html_raw_trusted_str(out, ">")
+    html_raw_trusted_str(out, "</head><body>")
+
+pub fn ui_doc_end(inout ByteBuf out):
+    html_raw_trusted_str(out, "</body></html>")
+
+pub fn ui_heading(inout HtmlState st, inout ByteBuf out, int level, str cls, str content):
+    int lv = level
+    if(lv < 1):
+        lv = 1
+    if(lv > 6):
+        lv = 6
+    html_raw_trusted_str(out, "<h")
+    html_text_i64(out, lv as i64)
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    html_text_str(out, content)
+    html_raw_trusted_str(out, "</h")
+    html_text_i64(out, lv as i64)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_paragraph(inout HtmlState st, inout ByteBuf out, str cls, str content):
+    html_raw_trusted_str(out, "<p")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    html_text_str(out, content)
+    html_raw_trusted_str(out, "</p>")
+
+pub fn ui_div_open(inout HtmlState st, inout ByteBuf out, str cls):
+    html_raw_trusted_str(out, "<div")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_div_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</div>")
+
+pub fn ui_section_open(inout HtmlState st, inout ByteBuf out, str cls, str aria_label):
+    html_raw_trusted_str(out, "<section")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    if(str_nonempty(aria_label)):
+        html_attr_str(st, out, "aria-label", aria_label)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_section_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</section>")
+
+pub fn ui_main_open(inout HtmlState st, inout ByteBuf out, str cls):
+    html_raw_trusted_str(out, "<main")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_main_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</main>")
+
+pub fn ui_nav_open(inout HtmlState st, inout ByteBuf out, str cls, str aria_label):
+    html_raw_trusted_str(out, "<nav")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    if(str_nonempty(aria_label)):
+        html_attr_str(st, out, "aria-label", aria_label)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_nav_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</nav>")
+
+pub fn ui_card_open(inout HtmlState st, inout ByteBuf out, str title):
+    html_raw_trusted_str(out, "<article class=\"aurora-card\">")
+    if(str_nonempty(title)):
+        ui_heading(st, out, 2, "aurora-card-title", title)
+
+pub fn ui_card_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</article>")
+
+pub fn ui_link(inout HtmlState st, inout ByteBuf out, str href, str cls, str label):
+    html_raw_trusted_str(out, "<a")
+    html_attr_url_str(st, out, "href", href)
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    html_text_str(out, label)
+    html_raw_trusted_str(out, "</a>")
+
+pub fn ui_image(inout HtmlState st, inout ByteBuf out, str src, str alt, str cls):
+    html_raw_trusted_str(out, "<img")
+    html_attr_url_str(st, out, "src", src)
+    html_attr_str(st, out, "alt", alt)
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, " loading=\"lazy\">")
+
+pub fn ui_button(inout HtmlState st, inout ByteBuf out, str btn_type, str cls, str label):
+    html_raw_trusted_str(out, "<button")
+    if(str_eq_ci(btn_type, "submit") or str_eq_ci(btn_type, "reset")):
+        html_attr_str(st, out, "type", btn_type)
+    else:
+        html_attr_str(st, out, "type", "button")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    html_text_str(out, label)
+    html_raw_trusted_str(out, "</button>")
+
+pub fn ui_form_open(inout HtmlState st, inout ByteBuf out, str action, str method, str cls):
+    html_raw_trusted_str(out, "<form")
+    html_attr_url_str(st, out, "action", action)
+    if(str_eq_ci(method, "post")):
+        html_attr_str(st, out, "method", "post")
+    else:
+        html_attr_str(st, out, "method", "get")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_form_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</form>")
+
+pub fn ui_input(inout HtmlState st, inout ByteBuf out, str input_type, str name, str id, str label, str placeholder, bool required):
+    html_raw_trusted_str(out, "<div class=\"aurora-field\">")
+    if(str_nonempty(label)):
+        html_raw_trusted_str(out, "<label")
+        html_attr_str(st, out, "for", id)
+        html_raw_trusted_str(out, ">")
+        html_text_str(out, label)
+        html_raw_trusted_str(out, "</label>")
+    html_raw_trusted_str(out, "<input")
+    html_attr_str(st, out, "type", input_type)
+    html_attr_str(st, out, "name", name)
+    html_attr_str(st, out, "id", id)
+    if(str_nonempty(placeholder)):
+        html_attr_str(st, out, "placeholder", placeholder)
+    html_bool_attr(st, out, "required", required)
+    html_raw_trusted_str(out, "></div>")
+
+pub fn ui_list_open(inout HtmlState st, inout ByteBuf out, bool ordered, str cls):
+    if(ordered):
+        html_raw_trusted_str(out, "<ol")
+    else:
+        html_raw_trusted_str(out, "<ul")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+
+pub fn ui_list_item(inout ByteBuf out, str content):
+    html_raw_trusted_str(out, "<li>")
+    html_text_str(out, content)
+    html_raw_trusted_str(out, "</li>")
+
+pub fn ui_list_close(inout ByteBuf out, bool ordered):
+    if(ordered):
+        html_raw_trusted_str(out, "</ol>")
+    else:
+        html_raw_trusted_str(out, "</ul>")
+
+pub fn ui_table_open(inout HtmlState st, inout ByteBuf out, str caption, str cls):
+    html_raw_trusted_str(out, "<table")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    if(str_nonempty(caption)):
+        html_raw_trusted_str(out, "<caption>")
+        html_text_str(out, caption)
+        html_raw_trusted_str(out, "</caption>")
+
+pub fn ui_table_head_open(inout ByteBuf out):
+    html_raw_trusted_str(out, "<thead><tr>")
+
+pub fn ui_th(inout ByteBuf out, str label):
+    html_raw_trusted_str(out, "<th scope=\"col\">")
+    html_text_str(out, label)
+    html_raw_trusted_str(out, "</th>")
+
+pub fn ui_table_head_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</tr></thead><tbody>")
+
+pub fn ui_tr_open(inout ByteBuf out):
+    html_raw_trusted_str(out, "<tr>")
+
+pub fn ui_td(inout ByteBuf out, str content):
+    html_raw_trusted_str(out, "<td>")
+    html_text_str(out, content)
+    html_raw_trusted_str(out, "</td>")
+
+pub fn ui_td_buf(inout ByteBuf out, ByteBuf content):
+    html_raw_trusted_str(out, "<td>")
+    html_text_buf(out, content)
+    html_raw_trusted_str(out, "</td>")
+
+pub fn ui_tr_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</tr>")
+
+pub fn ui_table_close(inout ByteBuf out):
+    html_raw_trusted_str(out, "</tbody></table>")
+
+pub fn ui_badge(inout HtmlState st, inout ByteBuf out, str cls, str label):
+    html_raw_trusted_str(out, "<span")
+    if(str_nonempty(cls)):
+        html_attr_str(st, out, "class", cls)
+    html_raw_trusted_str(out, ">")
+    html_text_str(out, label)
+    html_raw_trusted_str(out, "</span>")
+
+pub fn ui_footer(inout ByteBuf out, str text):
+    html_raw_trusted_str(out, "<footer class=\"aurora-footer\"><p>")
+    html_text_str(out, text)
+    html_raw_trusted_str(out, "</p></footer>")

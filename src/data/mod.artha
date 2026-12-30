@@ -1,0 +1,242 @@
+// aurora.data — Streaming RFC 8259 JSON writer over checked ByteBuf.
+// NOTE: Database drivers (libsqlite3 / libpq) are explicitly DEFERRED per ADR-008
+// until the HTTP foundation is verified. No placeholder DB code lives here.
+
+import aurora.security (ByteBuf, raw_is_valid_utf8)
+
+pub const int MAX_JSON_DEPTH = 64
+
+pub enum JsonError:
+    InvalidUtf8
+    NestingTooDeep
+    InvalidState
+    OutOfMemory
+
+pub struct JsonWriter:
+    u8[64] kinds
+    bool[64] has_elem
+    int depth
+    bool expect_value
+    bool failed
+    JsonError err
+
+impl JsonWriter:
+    pub fn JsonWriter new():
+        return JsonWriter(
+            kinds: [0u8; 64],
+            has_elem: [false; 64],
+            depth: 0,
+            expect_value: true,
+            failed: false,
+            err: JsonError.InvalidState
+        )
+
+    pub fn reset(inout self):
+        self.depth = 0
+        self.expect_value = true
+        self.failed = false
+
+    pub fn bool has_error(self):
+        return self.failed
+
+    pub fn JsonError last_error(self):
+        return self.err
+
+    fn set_err(inout self, JsonError e):
+        if(not self.failed):
+            self.failed = true
+            self.err = e
+
+    fn begin_value(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        if(self.depth == 0):
+            if(not self.expect_value):
+                self.set_err(JsonError.InvalidState)
+                return
+            self.expect_value = false
+            return
+        int top = self.depth - 1
+        if(self.kinds[top] == 1u8):
+            if(self.has_elem[top]):
+                out.push(44u8)
+            self.has_elem[top] = true
+        elif(self.kinds[top] == 2u8):
+            if(not self.expect_value):
+                self.set_err(JsonError.InvalidState)
+                return
+            self.expect_value = false
+
+    pub fn obj_begin(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        if(self.depth >= MAX_JSON_DEPTH):
+            self.set_err(JsonError.NestingTooDeep)
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        out.push(123u8)
+        self.kinds[self.depth] = 2u8
+        self.has_elem[self.depth] = false
+        self.depth += 1
+        self.expect_value = false
+
+    pub fn obj_end(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        if(self.depth == 0 or self.kinds[self.depth - 1] != 2u8 or self.expect_value):
+            self.set_err(JsonError.InvalidState)
+            return
+        self.depth -= 1
+        out.push(125u8)
+
+    pub fn arr_begin(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        if(self.depth >= MAX_JSON_DEPTH):
+            self.set_err(JsonError.NestingTooDeep)
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        out.push(91u8)
+        self.kinds[self.depth] = 1u8
+        self.has_elem[self.depth] = false
+        self.depth += 1
+        self.expect_value = false
+
+    pub fn arr_end(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        if(self.depth == 0 or self.kinds[self.depth - 1] != 1u8):
+            self.set_err(JsonError.InvalidState)
+            return
+        self.depth -= 1
+        out.push(93u8)
+
+    fn write_escaped_raw(inout self, inout ByteBuf out, *const u8 p, usize len, bool html_safe):
+        if(not raw_is_valid_utf8(p, len)):
+            self.set_err(JsonError.InvalidUtf8)
+            return
+        out.push(34u8)
+        if(len > 0usize and not p.is_null()):
+            unsafe:
+                usize i = 0usize
+                while(i < len):
+                    u8 c = *(p.add(i))
+                    if(c == 34u8):
+                        out.push_str("\\\"")
+                    elif(c == 92u8):
+                        out.push_str("\\\\")
+                    elif(c == 8u8):
+                        out.push_str("\\b")
+                    elif(c == 12u8):
+                        out.push_str("\\f")
+                    elif(c == 10u8):
+                        out.push_str("\\n")
+                    elif(c == 13u8):
+                        out.push_str("\\r")
+                    elif(c == 9u8):
+                        out.push_str("\\t")
+                    elif(c < 32u8):
+                        out.push_str("\\u00")
+                        out.push_hex_lower(c)
+                    elif(html_safe and (c == 60u8 or c == 62u8 or c == 38u8)):
+                        out.push_str("\\u00")
+                        out.push_hex_lower(c)
+                    else:
+                        out.push(c)
+                    i += 1usize
+        out.push(34u8)
+
+    pub fn key(inout self, inout ByteBuf out, str k):
+        if(self.failed):
+            return
+        if(self.depth == 0 or self.kinds[self.depth - 1] != 2u8 or self.expect_value):
+            self.set_err(JsonError.InvalidState)
+            return
+        int top = self.depth - 1
+        if(self.has_elem[top]):
+            out.push(44u8)
+        self.has_elem[top] = true
+        Slice[u8] ks = k.as_slice()
+        unsafe:
+            self.write_escaped_raw(out, ks.as_ptr(), ks.length, false)
+        out.push(58u8)
+        self.expect_value = true
+
+    pub fn write_str(inout self, inout ByteBuf out, str s):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            self.write_escaped_raw(out, bs.as_ptr(), bs.length, false)
+
+    pub fn write_buf(inout self, inout ByteBuf out, ByteBuf b):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        self.write_escaped_raw(out, b.as_ptr(), b.len, false)
+
+    pub fn write_slice(inout self, inout ByteBuf out, Slice[u8] s):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        unsafe:
+            self.write_escaped_raw(out, s.as_ptr(), s.length, false)
+
+    pub fn write_str_html_safe(inout self, inout ByteBuf out, str s):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            self.write_escaped_raw(out, bs.as_ptr(), bs.length, true)
+
+    pub fn write_i64(inout self, inout ByteBuf out, i64 v):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        out.push_i64_dec(v)
+
+    pub fn write_u64(inout self, inout ByteBuf out, u64 v):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        out.push_u64_dec(v)
+
+    pub fn write_bool(inout self, inout ByteBuf out, bool v):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        if(v):
+            out.push_str("true")
+        else:
+            out.push_str("false")
+
+    pub fn write_null(inout self, inout ByteBuf out):
+        if(self.failed):
+            return
+        self.begin_value(out)
+        if(self.failed):
+            return
+        out.push_str("null")
+
+    pub fn bool finish_ok(self, ByteBuf out):
+        return (not self.failed) and (not out.oom) and self.depth == 0 and (not self.expect_value)

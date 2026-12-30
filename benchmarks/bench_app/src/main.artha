@@ -1,0 +1,160 @@
+// Realistic end-to-end Aurora benchmark application (W1-W5, W7-W9).
+// Enforces identical security headers, path confinement, JSON escaping, and HTML escaping.
+
+import aurora.security (ByteBuf)
+import aurora.data (JsonWriter)
+import aurora.ui (HtmlState, ui_doc_begin, ui_doc_end, ui_heading, ui_badge, ui_table_open, ui_table_head_open, ui_th, ui_table_head_close, ui_tr_open, ui_td, ui_td_buf, ui_tr_close, ui_table_close)
+import aurora.web (METHOD_GET, WebConfig, WebRouter, WebServer, WebResponse, web_config_default, apply_env_overrides, resp_text, resp_html, resp_json, resp_json_error)
+
+const int ROUTE_HEALTH = 1
+const int ROUTE_PLAINTEXT = 2
+const int ROUTE_JSON = 3
+const int ROUTE_USER_POST = 4
+const int ROUTE_SSR = 5
+
+fn add_bench_routes(inout WebRouter r):
+    r.add_route(METHOD_GET, "/health", ROUTE_HEALTH)
+    r.add_route(METHOD_GET, "/plaintext", ROUTE_PLAINTEXT)
+    r.add_route(METHOD_GET, "/json", ROUTE_JSON)
+    r.add_route(METHOD_GET, "/users/:id/posts/:post_id", ROUTE_USER_POST)
+    r.add_route(METHOD_GET, "/ssr", ROUTE_SSR)
+    // Register 50 realistic routes so W4 measures non-trivial router dispatch.
+    r.add_route(METHOD_GET, "/api/v1/items/00", 100)
+    r.add_route(METHOD_GET, "/api/v1/items/01", 101)
+    r.add_route(METHOD_GET, "/api/v1/items/02", 102)
+    r.add_route(METHOD_GET, "/api/v1/items/03", 103)
+    r.add_route(METHOD_GET, "/api/v1/items/04", 104)
+    r.add_route(METHOD_GET, "/api/v1/items/05", 105)
+    r.add_route(METHOD_GET, "/api/v1/items/06", 106)
+    r.add_route(METHOD_GET, "/api/v1/items/07", 107)
+    r.add_route(METHOD_GET, "/api/v1/items/08", 108)
+    r.add_route(METHOD_GET, "/api/v1/items/09", 109)
+    r.add_route(METHOD_GET, "/api/v1/items/10", 110)
+    r.add_route(METHOD_GET, "/api/v1/items/11", 111)
+    r.add_route(METHOD_GET, "/api/v1/items/12", 112)
+    r.add_route(METHOD_GET, "/api/v1/items/13", 113)
+    r.add_route(METHOD_GET, "/api/v1/items/14", 114)
+    r.add_route(METHOD_GET, "/api/v1/items/15", 115)
+    r.add_route(METHOD_GET, "/api/v1/items/16", 116)
+    r.add_route(METHOD_GET, "/api/v1/items/17", 117)
+    r.add_route(METHOD_GET, "/api/v1/items/18", 118)
+    r.add_route(METHOD_GET, "/api/v1/items/19", 119)
+    r.add_route(METHOD_GET, "/api/v1/orders/00", 120)
+    r.add_route(METHOD_GET, "/api/v1/orders/01", 121)
+    r.add_route(METHOD_GET, "/api/v1/orders/02", 122)
+    r.add_route(METHOD_GET, "/api/v1/orders/03", 123)
+    r.add_route(METHOD_GET, "/api/v1/orders/04", 124)
+    r.add_route(METHOD_GET, "/api/v1/orders/05", 125)
+    r.add_route(METHOD_GET, "/api/v1/orders/06", 126)
+    r.add_route(METHOD_GET, "/api/v1/orders/07", 127)
+    r.add_route(METHOD_GET, "/api/v1/orders/08", 128)
+    r.add_route(METHOD_GET, "/api/v1/orders/09", 129)
+    r.add_route(METHOD_GET, "/api/v1/orders/10", 130)
+    r.add_route(METHOD_GET, "/api/v1/orders/11", 131)
+    r.add_route(METHOD_GET, "/api/v1/orders/12", 132)
+    r.add_route(METHOD_GET, "/api/v1/orders/13", 133)
+    r.add_route(METHOD_GET, "/api/v1/orders/14", 134)
+    r.add_route(METHOD_GET, "/api/v1/orders/15", 135)
+    r.add_route(METHOD_GET, "/api/v1/orders/16", 136)
+    r.add_route(METHOD_GET, "/api/v1/orders/17", 137)
+    r.add_route(METHOD_GET, "/api/v1/orders/18", 138)
+    r.add_route(METHOD_GET, "/api/v1/orders/19", 139)
+    r.add_route(METHOD_GET, "/api/v1/metrics/a", 140)
+    r.add_route(METHOD_GET, "/api/v1/metrics/b", 141)
+    r.add_route(METHOD_GET, "/api/v1/metrics/c", 142)
+    r.add_route(METHOD_GET, "/api/v1/metrics/d", 143)
+    r.add_route(METHOD_GET, "/api/v1/metrics/e", 144)
+
+fn render_ssr_50(inout HtmlState st, inout ByteBuf out):
+    ui_doc_begin(st, out, "en", "Aurora SSR Benchmark", "")
+    ui_heading(st, out, 1, "title", "Items Report")
+    ui_badge(st, out, "badge", "50 rows escaped")
+    ui_table_open(st, out, "Bench Items", "tbl")
+    ui_table_head_open(out)
+    ui_th(out, "ID")
+    ui_th(out, "Name")
+    ui_th(out, "Status")
+    ui_table_head_close(out)
+    int i = 0
+    ByteBuf num = ByteBuf.new()
+    while(i < 50):
+        num.clear()
+        num.push_i64_dec(i as i64)
+        ui_tr_open(out)
+        ui_td_buf(out, num)
+        ui_td(out, "Widget <A&B> \"quoted\"")
+        if((i & 1) == 0):
+            ui_td(out, "active")
+        else:
+            ui_td(out, "pending")
+        ui_tr_close(out)
+        i += 1
+    ui_table_close(out)
+    ui_doc_end(out)
+
+fn int main():
+    WebConfig cfg = web_config_default("public")
+    cfg.dev_mode = false
+    apply_env_overrides(cfg)
+    WebRouter router = WebRouter.new()
+    add_bench_routes(router)
+
+    match(WebServer.create(move cfg)):
+        case Result.Err(_):
+            return 1
+        case Result.Ok(srv_val):
+            WebServer srv = move srv_val
+            WebResponse res = WebResponse.new()
+            ByteBuf hdrs = ByteBuf.new()
+            ByteBuf body = ByteBuf.new()
+            ByteBuf p0 = ByteBuf.new()
+            ByteBuf p1 = ByteBuf.new()
+            JsonWriter jw = JsonWriter.new()
+            HtmlState st = HtmlState.new()
+            loop:
+                int slot = srv.next_request(router)
+                if(slot < 0):
+                    return 0
+                int rid = srv.current_route_id()
+                if(rid == ROUTE_HEALTH):
+                    resp_text(res, hdrs, body, 200, "ok")
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_PLAINTEXT):
+                    resp_text(res, hdrs, body, 200, "Hello, World!")
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_JSON):
+                    body.clear()
+                    jw.reset()
+                    jw.obj_begin(body)
+                    jw.key(body, "message")
+                    jw.write_str(body, "Hello, World!")
+                    jw.key(body, "framework")
+                    jw.write_str(body, "aurora")
+                    jw.key(body, "code")
+                    jw.write_i64(body, 200i64)
+                    jw.obj_end(body)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_USER_POST):
+                    srv.current_req_param(slot, 0, p0)
+                    srv.current_req_param(slot, 1, p1)
+                    body.clear()
+                    jw.reset()
+                    jw.obj_begin(body)
+                    jw.key(body, "user_id")
+                    jw.write_buf(body, p0)
+                    jw.key(body, "post_id")
+                    jw.write_buf(body, p1)
+                    jw.obj_end(body)
+                    resp_json(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                elif(rid == ROUTE_SSR):
+                    st.reset()
+                    body.clear()
+                    render_ssr_50(st, body)
+                    resp_html(res, hdrs, 200)
+                    srv.send_response(slot, res, hdrs, body)
+                else:
+                    resp_json_error(res, hdrs, body, 404, "not found")
+                    srv.send_response(slot, res, hdrs, body)
+    return 0

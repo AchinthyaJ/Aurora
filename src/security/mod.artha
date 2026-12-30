@@ -1,0 +1,484 @@
+// aurora.security — Checked ByteBuf (flat OOM-safe buffer), security validators, and safe headers.
+// All unsafe raw-pointer helpers are strictly bounds-checked with isize::MAX overflow guards.
+
+import artha.core.option
+
+extern "C":
+    fn *mut u8 realloc(*mut u8 ptr, usize size)
+    fn free(*mut u8 ptr)
+    fn u64 aurora_copy_bytes(*mut u8 dst, *const u8 src, u64 n)
+
+pub fn *mut u8 mem_realloc(*mut u8 ptr, usize size):
+    unsafe:
+        return realloc(ptr, size)
+
+pub fn mem_free(*mut u8 ptr):
+    if(not ptr.is_null()):
+        unsafe:
+            free(ptr)
+
+pub const usize MAX_ALLOC_BYTES = 2147483647usize
+
+pub fn u8 ascii_lower(u8 c):
+    if(c >= 65u8 and c <= 90u8):
+        return c + 32u8
+    return c
+
+// Flat checked dynamic byte buffer (safe under arthac MVS without nested inout projections).
+pub struct ByteBuf:
+    pub *mut u8 ptr
+    pub usize len
+    usize cap
+    pub bool oom
+
+impl ByteBuf:
+    pub fn ByteBuf new():
+        return ByteBuf(ptr: 0 as *mut u8, len: 0usize, cap: 0usize, oom: false)
+
+    pub fn ByteBuf with_capacity(usize cap):
+        if(cap == 0usize):
+            return ByteBuf.new()
+        if(cap > MAX_ALLOC_BYTES):
+            return ByteBuf(ptr: 0 as *mut u8, len: 0usize, cap: 0usize, oom: true)
+        unsafe:
+            *mut u8 raw = realloc(0 as *mut u8, cap)
+            if(raw.is_null()):
+                return ByteBuf(ptr: 0 as *mut u8, len: 0usize, cap: 0usize, oom: true)
+            return ByteBuf(ptr: raw, len: 0usize, cap: cap, oom: false)
+
+    pub fn clear(inout self):
+        self.len = 0usize
+        self.oom = false
+
+    pub fn usize length(self):
+        return self.len
+
+    pub fn bool is_empty(self):
+        return self.len == 0usize
+
+    pub fn *const u8 as_ptr(self):
+        return self.ptr as *const u8
+
+    pub fn u8 byte_at(self, usize idx):
+        if(idx >= self.len or self.ptr.is_null()):
+            return 0u8
+        unsafe:
+            return *(self.ptr.add(idx))
+
+    pub fn bool reserve_extra(inout self, usize extra):
+        if(self.oom):
+            return false
+        if(extra == 0usize):
+            return true
+        if(self.len > MAX_ALLOC_BYTES - extra):
+            self.oom = true
+            return false
+        usize needed = self.len + extra
+        if(needed <= self.cap):
+            return true
+        usize new_cap = 64usize
+        if(self.cap > 0usize):
+            if(self.cap > MAX_ALLOC_BYTES / 2usize):
+                new_cap = MAX_ALLOC_BYTES
+            else:
+                new_cap = self.cap * 2usize
+        if(new_cap < needed):
+            new_cap = needed
+        unsafe:
+            *mut u8 raw = realloc(self.ptr, new_cap)
+            if(raw.is_null()):
+                self.oom = true
+                return false
+            self.ptr = raw
+            self.cap = new_cap
+        return true
+
+    pub fn push(inout self, u8 b):
+        if(not self.reserve_extra(1usize)):
+            return
+        unsafe:
+            *(self.ptr.add(self.len)) = b
+        self.len += 1usize
+
+    pub fn push_raw(inout self, *const u8 src, usize n):
+        if(n == 0usize or src.is_null()):
+            return
+        if(not self.reserve_extra(n)):
+            return
+        unsafe:
+            aurora_copy_bytes(self.ptr.add(self.len), src, n as u64)
+        self.len += n
+
+    pub fn push_slice(inout self, Slice[u8] s):
+        if(s.length == 0usize):
+            return
+        unsafe:
+            self.push_raw(s.as_ptr(), s.length)
+
+    pub fn push_str(inout self, str s):
+        Slice[u8] bs = s.as_slice()
+        self.push_slice(bs)
+
+    pub fn push_buf(inout self, ByteBuf other):
+        if(other.len == 0usize):
+            return
+        self.push_raw(other.ptr as *const u8, other.len)
+
+    pub fn push_sub(inout self, ByteBuf other, usize off, usize n):
+        if(off > other.len or n > other.len - off or n == 0usize):
+            return
+        unsafe:
+            self.push_raw((other.ptr as *const u8).add(off), n)
+
+    pub fn push_u64_dec(inout self, u64 val):
+        if(val == 0u64):
+            self.push(48u8)
+            return
+        u8[24] tmp = [0u8; 24]
+        int pos = 23
+        u64 v = val
+        while(v > 0u64):
+            tmp[pos] = ((v % 10u64) + 48u64) as u8
+            v = v / 10u64
+            pos -= 1
+        int start = pos + 1
+        usize count = (24 - start) as usize
+        unsafe:
+            self.push_raw(tmp.as_ptr().add(start as usize), count)
+
+    pub fn push_i64_dec(inout self, i64 val):
+        if(val >= 0i64):
+            self.push_u64_dec(val as u64)
+            return
+        self.push(45u8)
+        u64 mag = 0u64.wrapping_sub(val as u64)
+        self.push_u64_dec(mag)
+
+    pub fn push_hex_lower(inout self, u8 b):
+        u8 hi = (b >> 4u8) & 15u8
+        u8 lo = b & 15u8
+        if(hi < 10u8):
+            self.push(48u8 + hi)
+        else:
+            self.push(87u8 + hi)
+        if(lo < 10u8):
+            self.push(48u8 + lo)
+        else:
+            self.push(87u8 + lo)
+
+    pub fn bool eq_str(self, str s):
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            return raw_eq(self.ptr as *const u8, self.len, bs.as_ptr(), bs.length)
+
+    pub fn bool eq_str_ci(self, str s):
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            return raw_eq_ci(self.ptr as *const u8, self.len, bs.as_ptr(), bs.length)
+
+    pub fn bool eq_buf(self, ByteBuf other):
+        return raw_eq(self.ptr as *const u8, self.len, other.ptr as *const u8, other.len)
+
+    pub fn bool eq_sub_str(self, usize off, usize n, str s):
+        if(off > self.len or n > self.len - off):
+            return false
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            return raw_eq((self.ptr as *const u8).add(off), n, bs.as_ptr(), bs.length)
+
+    pub fn bool eq_sub_str_ci(self, usize off, usize n, str s):
+        if(off > self.len or n > self.len - off):
+            return false
+        Slice[u8] bs = s.as_slice()
+        unsafe:
+            return raw_eq_ci((self.ptr as *const u8).add(off), n, bs.as_ptr(), bs.length)
+
+    pub fn bool eq_sub_buf(self, usize off, usize n, ByteBuf other, usize boff, usize bn):
+        if(off > self.len or n > self.len - off):
+            return false
+        if(boff > other.len or bn > other.len - boff):
+            return false
+        unsafe:
+            return raw_eq((self.ptr as *const u8).add(off), n, (other.ptr as *const u8).add(boff), bn)
+
+    fn drop(inout self):
+        if(not self.ptr.is_null()):
+            unsafe:
+                free(self.ptr)
+            self.ptr = 0 as *mut u8
+
+pub fn bool raw_eq(*const u8 a, usize alen, *const u8 b, usize blen):
+    if(alen != blen):
+        return false
+    if(alen == 0usize):
+        return true
+    if(a.is_null() or b.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < alen):
+            if(*(a.add(i)) != *(b.add(i))):
+                return false
+            i += 1usize
+    return true
+
+pub fn bool raw_eq_ci(*const u8 a, usize alen, *const u8 b, usize blen):
+    if(alen != blen):
+        return false
+    if(alen == 0usize):
+        return true
+    if(a.is_null() or b.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < alen):
+            if(ascii_lower(*(a.add(i))) != ascii_lower(*(b.add(i)))):
+                return false
+            i += 1usize
+    return true
+
+pub fn bool str_eq_ci(str a, str b):
+    Slice[u8] sa = a.as_slice()
+    Slice[u8] sb = b.as_slice()
+    unsafe:
+        return raw_eq_ci(sa.as_ptr(), sa.length, sb.as_ptr(), sb.length)
+
+pub fn bool str_eq(str a, str b):
+    Slice[u8] sa = a.as_slice()
+    Slice[u8] sb = b.as_slice()
+    unsafe:
+        return raw_eq(sa.as_ptr(), sa.length, sb.as_ptr(), sb.length)
+
+pub fn Option[u64] checked_add_u64(u64 a, u64 b):
+    if(a > 18446744073709551615u64 - b):
+        return Option::[u64].None
+    return Option::[u64].Some(a + b)
+
+pub fn Option[u64] checked_mul_u64(u64 a, u64 b):
+    if(a == 0u64 or b == 0u64):
+        return Option::[u64].Some(0u64)
+    if(a > 18446744073709551615u64 / b):
+        return Option::[u64].None
+    return Option::[u64].Some(a * b)
+
+pub fn bool raw_has_crlf_or_nul(*const u8 p, usize len):
+    if(len == 0usize or p.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(p.add(i))
+            if(c == 0u8 or c == 10u8 or c == 13u8):
+                return true
+            i += 1usize
+    return false
+
+pub fn bool has_crlf_or_nul(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_has_crlf_or_nul(bs.as_ptr(), bs.length)
+
+fn bool is_tchar(u8 c):
+    if((c >= 48u8 and c <= 57u8) or (c >= 65u8 and c <= 90u8) or (c >= 97u8 and c <= 122u8)):
+        return true
+    if(c == 33u8 or c == 35u8 or c == 36u8 or c == 37u8 or c == 38u8 or c == 39u8 or c == 42u8):
+        return true
+    if(c == 43u8 or c == 45u8 or c == 46u8 or c == 94u8 or c == 95u8 or c == 96u8 or c == 124u8 or c == 126u8):
+        return true
+    return false
+
+pub fn bool raw_is_valid_header_name(*const u8 p, usize len):
+    if(len == 0usize or len > 128usize or p.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            if(not is_tchar(*(p.add(i)))):
+                return false
+            i += 1usize
+    return true
+
+pub fn bool is_valid_header_name(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_is_valid_header_name(bs.as_ptr(), bs.length)
+
+pub fn bool raw_is_valid_header_value(*const u8 p, usize len):
+    if(len > 8192usize):
+        return false
+    if(len == 0usize):
+        return true
+    if(p.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(p.add(i))
+            if((c < 32u8 and c != 9u8) or c == 127u8):
+                return false
+            i += 1usize
+    return true
+
+pub fn bool is_valid_header_value(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_is_valid_header_value(bs.as_ptr(), bs.length)
+
+pub fn bool raw_is_valid_utf8(*const u8 p, usize len):
+    if(len == 0usize):
+        return true
+    if(p.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 b0 = *(p.add(i))
+            if(b0 <= 127u8):
+                i += 1usize
+            elif(b0 >= 194u8 and b0 <= 223u8):
+                if(i + 1usize >= len):
+                    return false
+                u8 b1 = *(p.add(i + 1usize))
+                if(b1 < 128u8 or b1 > 191u8):
+                    return false
+                i += 2usize
+            elif(b0 >= 224u8 and b0 <= 239u8):
+                if(i + 2usize >= len):
+                    return false
+                u8 b1 = *(p.add(i + 1usize))
+                u8 b2 = *(p.add(i + 2usize))
+                if(b2 < 128u8 or b2 > 191u8):
+                    return false
+                if(b0 == 224u8):
+                    if(b1 < 160u8 or b1 > 191u8):
+                        return false
+                elif(b0 == 237u8):
+                    if(b1 < 128u8 or b1 > 159u8):
+                        return false
+                else:
+                    if(b1 < 128u8 or b1 > 191u8):
+                        return false
+                i += 3usize
+            elif(b0 >= 240u8 and b0 <= 244u8):
+                if(i + 3usize >= len):
+                    return false
+                u8 b1 = *(p.add(i + 1usize))
+                u8 b2 = *(p.add(i + 2usize))
+                u8 b3 = *(p.add(i + 3usize))
+                if(b2 < 128u8 or b2 > 191u8 or b3 < 128u8 or b3 > 191u8):
+                    return false
+                if(b0 == 240u8):
+                    if(b1 < 144u8 or b1 > 191u8):
+                        return false
+                elif(b0 == 244u8):
+                    if(b1 < 128u8 or b1 > 143u8):
+                        return false
+                else:
+                    if(b1 < 128u8 or b1 > 191u8):
+                        return false
+                i += 4usize
+            else:
+                return false
+    return true
+
+pub fn bool is_valid_utf8(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_is_valid_utf8(bs.as_ptr(), bs.length)
+
+pub fn bool raw_is_safe_url(*const u8 p, usize len):
+    if(len == 0usize):
+        return true
+    if(p.is_null()):
+        return false
+    unsafe:
+        usize start = 0usize
+        while(start < len and *(p.add(start)) <= 32u8):
+            start += 1usize
+        usize end = len
+        while(end > start and *(p.add(end - 1usize)) <= 32u8):
+            end -= 1usize
+        if(start >= end):
+            return true
+        usize i = start
+        while(i < end):
+            u8 c = *(p.add(i))
+            if(c < 32u8 or c == 127u8):
+                return false
+            i += 1usize
+        u8 first = *(p.add(start))
+        if(first == 35u8 or first == 63u8):
+            return true
+        if(first == 47u8):
+            if(start + 1usize < end and (*(p.add(start + 1usize)) == 47u8 or *(p.add(start + 1usize)) == 92u8)):
+                return false
+            return true
+        if(first == 46u8):
+            return true
+        usize j = start
+        bool has_colon = false
+        while(j < end):
+            u8 c = *(p.add(j))
+            if(c == 47u8 or c == 63u8 or c == 35u8):
+                return true
+            if(c == 58u8):
+                has_colon = true
+                break
+            j += 1usize
+        if(not has_colon):
+            return true
+        usize slen = end - start
+        if(slen >= 7usize):
+            if(ascii_lower(*(p.add(start))) == 104u8 and ascii_lower(*(p.add(start + 1usize))) == 116u8 and ascii_lower(*(p.add(start + 2usize))) == 116u8 and ascii_lower(*(p.add(start + 3usize))) == 112u8 and *(p.add(start + 4usize)) == 58u8 and *(p.add(start + 5usize)) == 47u8 and *(p.add(start + 6usize)) == 47u8):
+                return true
+        if(slen >= 8usize):
+            if(ascii_lower(*(p.add(start))) == 104u8 and ascii_lower(*(p.add(start + 1usize))) == 116u8 and ascii_lower(*(p.add(start + 2usize))) == 116u8 and ascii_lower(*(p.add(start + 3usize))) == 112u8 and ascii_lower(*(p.add(start + 4usize))) == 115u8 and *(p.add(start + 5usize)) == 58u8 and *(p.add(start + 6usize)) == 47u8 and *(p.add(start + 7usize)) == 47u8):
+                return true
+        if(slen >= 7usize):
+            if(ascii_lower(*(p.add(start))) == 109u8 and ascii_lower(*(p.add(start + 1usize))) == 97u8 and ascii_lower(*(p.add(start + 2usize))) == 105u8 and ascii_lower(*(p.add(start + 3usize))) == 108u8 and ascii_lower(*(p.add(start + 4usize))) == 116u8 and ascii_lower(*(p.add(start + 5usize))) == 111u8 and *(p.add(start + 6usize)) == 58u8):
+                return true
+    return false
+
+pub fn bool is_safe_url(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_is_safe_url(bs.as_ptr(), bs.length)
+
+pub fn bool raw_is_safe_redirect_target(*const u8 p, usize len):
+    if(len == 0usize or len > 2048usize or p.is_null()):
+        return false
+    unsafe:
+        if(*p != 47u8):
+            return false
+        if(len >= 2usize and (*(p.add(1usize)) == 47u8 or *(p.add(1usize)) == 92u8)):
+            return false
+    return raw_is_valid_header_value(p, len)
+
+pub fn bool is_safe_redirect_target(str s):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_is_safe_redirect_target(bs.as_ptr(), bs.length)
+
+pub fn bool raw_is_ascii_ident_or_dash(*const u8 p, usize len):
+    if(len == 0usize or len > 64usize or p.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(p.add(i))
+            bool ok = (c >= 97u8 and c <= 122u8) or (c >= 65u8 and c <= 90u8) or (c >= 48u8 and c <= 57u8) or c == 45u8 or c == 95u8
+            if(not ok):
+                return false
+            i += 1usize
+    return true
+
+pub fn append_security_headers_html(inout ByteBuf out):
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n")
+    out.push_str("X-Frame-Options: DENY\r\n")
+    out.push_str("Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n")
+
+pub fn append_security_headers_api(inout ByteBuf out):
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    out.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n")
+    out.push_str("X-Frame-Options: DENY\r\n")

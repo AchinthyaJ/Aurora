@@ -1,0 +1,14 @@
+@layout("layout.aurora.html")
+@param(str title)
+@param(str user_name)
+@param(bool show_badge)
+@param(str docs_url)
+
+<section class="hero">
+  @if(show_badge):
+    <span class="badge">Model B &middot; Full-Stack</span>
+  @end
+  <h1>{{ title }}</h1>
+  <p class="lead">Welcome, <strong>{{ user_name }}</strong>. This HTML was compiled at build time to typed Artha code with automatic context-aware escaping.</p>
+  <p><a class="cta" href="{{ docs_url }}">Inspect JSON endpoint</a></p>
+</section>

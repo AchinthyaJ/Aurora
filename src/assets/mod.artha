@@ -1,0 +1,272 @@
+// aurora.assets — Static file serving, MIME detection, ETag/304 caching, and
+// confined openat/O_NOFOLLOW/fstat path-traversal defense.
+
+import aurora.security (ByteBuf, raw_eq_ci)
+
+#[repr(C)]
+pub struct AssetStat:
+    pub u64 size
+    pub i64 mtime_sec
+    pub i64 mtime_nsec
+    pub u64 inode
+    pub u64 dev
+
+extern "C":
+    fn i32 aurora_open_dir(*const u8 path)
+    fn i32 aurora_open_confined(i32 root_fd, *const u8 rel_path, u64 rel_len, i32 allow_dotfiles, *mut AssetStat out_stat)
+    fn i32 aurora_stat_is_dir_confined(i32 root_fd, *const u8 rel_path, u64 rel_len, i32 allow_dotfiles)
+    fn i32 aurora_close(i32 fd)
+
+pub const int ASSET_PATH_ROOT = 0
+pub const int ASSET_PATH_FILE = 1
+pub const int ASSET_PATH_DIR = 2
+pub const int ASSET_PATH_INVALID = -1
+pub const int ASSET_PATH_FORBIDDEN = -2
+
+pub const int OPEN_INVALID_PATH = -1001
+pub const int OPEN_FORBIDDEN = -1002
+pub const int OPEN_NOT_FOUND = -1003
+pub const int OPEN_NOT_FILE = -1004
+pub const int OPEN_IO_ERROR = -1005
+
+fn int hex_digit(u8 c):
+    if(c >= 48u8 and c <= 57u8):
+        return (c - 48u8) as int
+    if(c >= 65u8 and c <= 70u8):
+        return (c - 55u8) as int
+    if(c >= 97u8 and c <= 102u8):
+        return (c - 87u8) as int
+    return -1
+
+pub fn bool raw_percent_decode_strict(*const u8 raw, usize len, inout ByteBuf out):
+    out.clear()
+    if(len == 0usize):
+        return true
+    if(raw.is_null()):
+        return false
+    unsafe:
+        usize i = 0usize
+        while(i < len):
+            u8 c = *(raw.add(i))
+            if(c == 37u8):
+                if(i + 2usize >= len):
+                    return false
+                int hi = hex_digit(*(raw.add(i + 1usize)))
+                int lo = hex_digit(*(raw.add(i + 2usize)))
+                if(hi < 0 or lo < 0):
+                    return false
+                u8 decoded = ((hi << 4) | lo) as u8
+                // Reject NUL, backslash, double-encoded '%', control chars, and encoded '/'.
+                if(decoded == 0u8 or decoded == 92u8 or decoded == 37u8 or decoded < 32u8 or decoded == 127u8 or decoded == 47u8):
+                    return false
+                out.push(decoded)
+                i += 3usize
+            else:
+                if(c == 0u8 or c == 92u8 or c < 32u8 or c == 127u8):
+                    return false
+                out.push(c)
+                i += 1usize
+    return not out.oom
+
+pub fn bool percent_decode_strict(str s, inout ByteBuf out):
+    Slice[u8] bs = s.as_slice()
+    unsafe:
+        return raw_percent_decode_strict(bs.as_ptr(), bs.length, out)
+
+pub fn int raw_validate_static_path(*const u8 req_ptr, usize req_len, bool allow_dotfiles, inout ByteBuf out_rel):
+    out_rel.clear()
+    if(req_len == 0usize or req_len > 4096usize or req_ptr.is_null()):
+        return ASSET_PATH_INVALID
+    unsafe:
+        if(*req_ptr != 47u8):
+            return ASSET_PATH_INVALID
+    ByteBuf decoded = ByteBuf.new()
+    if(not raw_percent_decode_strict(req_ptr, req_len, decoded)):
+        return ASSET_PATH_FORBIDDEN
+    usize dlen = decoded.len
+    if(dlen == 0usize or decoded.byte_at(0usize) != 47u8):
+        return ASSET_PATH_INVALID
+    if(dlen == 1usize):
+        return ASSET_PATH_ROOT
+
+    bool trailing_slash = decoded.byte_at(dlen - 1usize) == 47u8
+    usize end_limit = dlen
+    if(trailing_slash):
+        end_limit = dlen - 1usize
+
+    usize i = 1usize
+    while(i < end_limit):
+        usize seg_start = i
+        while(i < end_limit and decoded.byte_at(i) != 47u8):
+            i += 1usize
+        usize seg_len = i - seg_start
+        if(seg_len == 0usize):
+            return ASSET_PATH_INVALID
+        if(seg_len == 1usize and decoded.byte_at(seg_start) == 46u8):
+            return ASSET_PATH_FORBIDDEN
+        if(seg_len == 2usize and decoded.byte_at(seg_start) == 46u8 and decoded.byte_at(seg_start + 1usize) == 46u8):
+            return ASSET_PATH_FORBIDDEN
+        if(not allow_dotfiles and decoded.byte_at(seg_start) == 46u8):
+            return ASSET_PATH_FORBIDDEN
+        if(out_rel.len > 0usize):
+            out_rel.push(47u8)
+        out_rel.push_sub(decoded, seg_start, seg_len)
+        if(i < end_limit):
+            i += 1usize
+
+    if(out_rel.len == 0usize):
+        return ASSET_PATH_ROOT
+    if(trailing_slash):
+        return ASSET_PATH_DIR
+    return ASSET_PATH_FILE
+
+pub fn int validate_static_path(str req_path, bool allow_dotfiles, inout ByteBuf out_rel):
+    Slice[u8] bs = req_path.as_slice()
+    unsafe:
+        return raw_validate_static_path(bs.as_ptr(), bs.length, allow_dotfiles, out_rel)
+
+fn bool ext_is(ByteBuf path, usize dot, usize elen, str lit):
+    return path.eq_sub_str_ci(dot, elen, lit)
+
+pub fn str mime_for_buf(ByteBuf path):
+    usize len = path.len
+    usize i = len
+    usize dot = len
+    while(i > 0usize):
+        i -= 1usize
+        u8 c = path.byte_at(i)
+        if(c == 47u8):
+            break
+        if(c == 46u8):
+            dot = i + 1usize
+            break
+    if(dot >= len):
+        return "application/octet-stream"
+    usize elen = len - dot
+    if(ext_is(path, dot, elen, "html") or ext_is(path, dot, elen, "htm")):
+        return "text/html; charset=utf-8"
+    if(ext_is(path, dot, elen, "css")):
+        return "text/css; charset=utf-8"
+    if(ext_is(path, dot, elen, "js") or ext_is(path, dot, elen, "mjs")):
+        return "text/javascript; charset=utf-8"
+    if(ext_is(path, dot, elen, "json")):
+        return "application/json; charset=utf-8"
+    if(ext_is(path, dot, elen, "svg")):
+        return "image/svg+xml"
+    if(ext_is(path, dot, elen, "png")):
+        return "image/png"
+    if(ext_is(path, dot, elen, "jpg") or ext_is(path, dot, elen, "jpeg")):
+        return "image/jpeg"
+    if(ext_is(path, dot, elen, "gif")):
+        return "image/gif"
+    if(ext_is(path, dot, elen, "webp")):
+        return "image/webp"
+    if(ext_is(path, dot, elen, "avif")):
+        return "image/avif"
+    if(ext_is(path, dot, elen, "ico")):
+        return "image/x-icon"
+    if(ext_is(path, dot, elen, "woff2")):
+        return "font/woff2"
+    if(ext_is(path, dot, elen, "woff")):
+        return "font/woff"
+    if(ext_is(path, dot, elen, "ttf")):
+        return "font/ttf"
+    if(ext_is(path, dot, elen, "txt")):
+        return "text/plain; charset=utf-8"
+    if(ext_is(path, dot, elen, "xml")):
+        return "application/xml; charset=utf-8"
+    if(ext_is(path, dot, elen, "wasm")):
+        return "application/wasm"
+    if(ext_is(path, dot, elen, "map")):
+        return "application/json; charset=utf-8"
+    if(ext_is(path, dot, elen, "pdf")):
+        return "application/pdf"
+    return "application/octet-stream"
+
+pub fn str mime_for_path(str path):
+    ByteBuf b = ByteBuf.new()
+    b.push_str(path)
+    return mime_for_buf(b)
+
+pub fn str cache_control_for_mime(str mime, bool dev_mode):
+    if(dev_mode):
+        return "no-cache"
+    Slice[u8] ms = mime.as_slice()
+    str html_p = "text/html"
+    Slice[u8] hp = html_p.as_slice()
+    if(ms.length >= hp.length):
+        unsafe:
+            if(raw_eq_ci(ms.as_ptr(), hp.length, hp.as_ptr(), hp.length)):
+                return "no-cache"
+    return "public, max-age=3600"
+
+pub fn build_etag(AssetStat st, inout ByteBuf out):
+    out.clear()
+    out.push(34u8)
+    out.push_u64_dec(st.size)
+    out.push(45u8)
+    out.push_i64_dec(st.mtime_sec)
+    out.push(45u8)
+    out.push_i64_dec(st.mtime_nsec)
+    out.push(34u8)
+
+pub fn bool etag_matches_buf(ByteBuf if_none_match, ByteBuf etag):
+    usize hlen = if_none_match.len
+    usize elen = etag.len
+    if(hlen == 0usize or elen == 0usize):
+        return false
+    usize start = 0usize
+    usize end = hlen
+    while(start < end and (if_none_match.byte_at(start) == 32u8 or if_none_match.byte_at(start) == 9u8)):
+        start += 1usize
+    while(end > start and (if_none_match.byte_at(end - 1usize) == 32u8 or if_none_match.byte_at(end - 1usize) == 9u8)):
+        end -= 1usize
+    if(end - start == 1usize and if_none_match.byte_at(start) == 42u8):
+        return true
+    usize i = start
+    while(i < end):
+        while(i < end and (if_none_match.byte_at(i) == 32u8 or if_none_match.byte_at(i) == 9u8)):
+            i += 1usize
+        usize tok_start = i
+        while(i < end and if_none_match.byte_at(i) != 44u8):
+            i += 1usize
+        usize tok_end = i
+        while(tok_end > tok_start and (if_none_match.byte_at(tok_end - 1usize) == 32u8 or if_none_match.byte_at(tok_end - 1usize) == 9u8)):
+            tok_end -= 1usize
+        if(tok_end - tok_start >= 2usize and if_none_match.byte_at(tok_start) == 87u8 and if_none_match.byte_at(tok_start + 1usize) == 47u8):
+            tok_start += 2usize
+        if(if_none_match.eq_sub_buf(tok_start, tok_end - tok_start, etag, 0usize, elen)):
+            return true
+        if(i < end and if_none_match.byte_at(i) == 44u8):
+            i += 1usize
+    return false
+
+pub fn bool etag_matches(str if_none_match, ByteBuf etag):
+    ByteBuf b = ByteBuf.new()
+    b.push_str(if_none_match)
+    return etag_matches_buf(b, etag)
+
+pub fn int open_static_asset(int root_fd, ByteBuf req_path, bool allow_dotfiles, inout ByteBuf out_rel, inout AssetStat out_stat):
+    int allow_flag = 0
+    if(allow_dotfiles):
+        allow_flag = 1
+    int kind = raw_validate_static_path(req_path.as_ptr(), req_path.len, allow_dotfiles, out_rel)
+    if(kind == ASSET_PATH_INVALID):
+        return OPEN_INVALID_PATH
+    if(kind == ASSET_PATH_FORBIDDEN):
+        return OPEN_FORBIDDEN
+    if(kind == ASSET_PATH_ROOT):
+        out_rel.clear()
+        out_rel.push_str("index.html")
+        unsafe:
+            return aurora_open_confined(root_fd, out_rel.as_ptr(), out_rel.len as u64, allow_flag, addr_of_mut(out_stat))
+    if(kind == ASSET_PATH_DIR):
+        out_rel.push_str("/index.html")
+        unsafe:
+            return aurora_open_confined(root_fd, out_rel.as_ptr(), out_rel.len as u64, allow_flag, addr_of_mut(out_stat))
+
+    unsafe:
+        int is_dir = aurora_stat_is_dir_confined(root_fd, out_rel.as_ptr(), out_rel.len as u64, allow_flag)
+        if(is_dir == 1):
+            out_rel.push_str("/index.html")
+        return aurora_open_confined(root_fd, out_rel.as_ptr(), out_rel.len as u64, allow_flag, addr_of_mut(out_stat))
