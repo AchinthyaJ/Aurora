@@ -1,6 +1,6 @@
 # Aurora Contracts — Compile-Time Full-Stack Type Correctness (`CONTRACTS.md`)
 
-**Status:** `PARTIAL` (explicit public contract checker, template-variable/field/prop validator with Levenshtein diagnostics, route-parameter checker, and deterministic generators for JSON Schema 2020-12, OpenAPI 3.1.0, TypeScript `.d.ts` + typed `fetch` client, and Artha `JsonWriter`/validator stubs implemented in [src/cli/contracts.py](../src/cli/contracts.py); native compiler-emitted schema reflection awaits upstream `arthac` proposal `C-18` — see [COMPILER.md](COMPILER.md)).
+**Status:** `PARTIAL` (explicit public contract checker, template-variable/field/prop validator with Levenshtein diagnostics, route-parameter checker, and deterministic generators for JSON Schema 2020-12, OpenAPI 3.1.0, TypeScript `.d.ts` + typed `fetch` client, and Artha `JsonWriter`/validator stubs implemented in [src/toolchain/contracts.artha](../src/toolchain/contracts.artha); native compiler-emitted schema reflection awaits upstream `arthac` proposal `C-18` — see [COMPILER.md](COMPILER.md)).
 **ADR:** `ADR-014` (`RATIFIED` 2026-12-28, see [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Philosophy

@@ -1,5 +1,25 @@
 # Compiler Integration & `arthac` Audit (`COMPILER.md`)
 
+## Native CLI audit of 2026-12-30
+
+The Linux build uses `arthac 0.3.0 (llvm-23.1.5-c-api)`, torsu `a149cf55ce89f437c4c2a532fdd4cec048901a17`. The earlier 0.2.0 audit below describes a previous checkout. Aurora leaves the compiler untouched.
+
+The CLI and Replay helpers exercise `artha.fs`, `path`, `string`, `alloc.vec`, `json`, `toml`, `process`, `net`, `time`, `crypto` and `compress` through compiled integration tests. The driver caches codegen units by default. `ARTHA_CACHE_DIR` selects the compiler cache. Aurora's AOT asset cache has a separate project-local directory. `--emit-obj` requires external linking. The Makefile builds the matching stdlib C shims into an archive and uses Clang to link with libllhttp. No compiler-specific Aurora extension is needed.
+
+### Reproduced compiler limitation
+
+The following isolated input produced exit 139 from `arthac /tmp/large.artha --verify-ir --opt=dev --emit-obj -o /tmp/large.o` on this host. This is a failing compiler reproducer.
+
+```artha
+fn int main():
+    u8[65536] body = [0u8; 65536]
+    return body[0usize] as int
+```
+
+Aurora uses checked `Vec[u8].try_reserve` storage for opt-in capture. A general compiler improvement would lower large repeated initializers with bounded stack usage or diagnose the size without crashing. The precise compiler failure site remains unverified.
+
+## Earlier compiler audit
+
 **Status:** Re-audited `2026-12-27` against `../torsu` branch `foundation/v0.3`, commit **`e3297665ec7951b42582a6f85c7161fbb7311246`** (`arthac 0.2.0`, LLVM `23.1.5` C API, `x86_64-unknown-linux-gnu`). Working tree clean. All **67** workspace tests pass (`0` failed, `0` ignored), including Phase A, Phase D, and Phase G suites. **No changes were made to `arthac`.**
 
 ## 1. Compiler Revisions Observed

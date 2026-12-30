@@ -1,7 +1,13 @@
 # Aurora Architecture (`ARCHITECTURE.md`)
 
+## Native build and execution path
+
+On Linux, Make bootstraps [main.artha](../src/toolchain/main.artha) and two Replay helpers. [builder.artha](../src/toolchain/builder.artha) resolves the checkout from the CLI executable, validates TOML, stages generated Artha, invokes the cached compiler and links the required C adapters. The compiler, generator and CLI stay on the build host. The web binary serves external files or a linked immutable asset table. The standalone Fusion launcher uses local assets, capability checks and `aurora://app`. GTK and WebKit belong exclusively to the desktop build.
+
+The [Inspector](../src/toolchain/inspector.artha) builds its trusted Fusion shell locally. The HTTP runner replays validated data against developer-selected local source. See [native migration](NATIVE_MIGRATION.md) for the remaining reference components and platform limits.
+
 **Status:** `PARTIAL` (M1 HTTP/routing/assets/UI/security/JSON core `IMPLEMENTED`; flagship layers specified in [AOT.md](AOT.md), [CONTRACTS.md](CONTRACTS.md), [SHIELD.md](SHIELD.md), [LIVE.md](LIVE.md), and [FUSION.md](FUSION.md)).
-**Scope:** Unified architecture covering Models A (Static), B (Full-Stack), C (Pure Artha), and optional Fusion desktop (`ADR-017` `UNRESOLVED`).
+**Scope:** Unified architecture covering Models A (Static), B (Full-Stack), C (Pure Artha), and optional Fusion desktop under the ratified `ADR-017`.
 
 ## 1. High-Level Overview
 
@@ -26,7 +32,7 @@ flowchart TD
         HTTP["HTTP Parser (ADR-001: C library via extern C vs pure Artha)"]
         TLS["TLS Library / Proxy (never custom crypto)"]
         DB["DB Engine C Clients (libsqlite3 / libpq — DEFERRED past M1)"]
-        ARTHA["arthac 0.2.0 + artha.core / artha.net / artha.fs / artha.bytes"]
+        ARTHA["arthac 0.3.0 + artha.core / artha.net / artha.fs / artha.bytes"]
     end
 
     Browser <--> Proxy

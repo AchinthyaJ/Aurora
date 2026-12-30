@@ -1,6 +1,8 @@
 # Aurora AOT — Ahead-of-Time Application Optimization (`AOT.md`)
 
-**Status:** `PARTIAL` (build-time route-conflict check, `.aurora.html` template compilation, STATIC/DYNAMIC/INTERACTIVE classifier, deterministic build cache, asset minification, optional `.rodata` asset embedding, and optimization report implemented in [src/cli/aot.py](../src/cli/aot.py); full `arthac` compile-time `comptime` and dead-code elimination of arbitrary Artha functions remain `PROPOSED` / upstream-blocked — see [COMPILER.md](COMPILER.md)).
+The native web server reads embedded entries through the same path validator as external assets and streams the selected bytes without a temporary file. Use `--embed-assets` with AOT and a populated public directory. The integration suite exercises GET, HEAD, conditional requests and traversal rejection after copying only the binary. Fusion continues to ship its asset directory. Only explicitly published static pages are emitted, with dynamic layouts and private references rejected.
+
+**Status:** `PARTIAL` (build-time route-conflict check, `.aurora.html` template compilation, STATIC/DYNAMIC/INTERACTIVE classifier, deterministic build cache, asset minification, optional `.rodata` asset embedding, and optimization report implemented in [src/toolchain/aot.artha](../src/toolchain/aot.artha); full `arthac` compile-time `comptime` and dead-code elimination of arbitrary Artha functions remain `PROPOSED` / upstream-blocked — see [COMPILER.md](COMPILER.md)).
 **ADR:** `ADR-013` (`RATIFIED` 2026-12-28, see [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Goals

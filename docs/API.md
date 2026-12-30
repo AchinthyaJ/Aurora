@@ -1,5 +1,21 @@
 # Public API Specification (`API.md`)
 
+## Native CLI on Linux
+
+Run `make bootstrap` and use `build/aurora --help`. The working examples under [examples](../examples) demonstrate the current server API. The 0.2.0 sketches below are historical. Current code uses selective imports and checked `try` propagation with 0.3.0.
+
+| Operation | Command |
+|---|---|
+| Scaffold and watch | `aurora new my-app --template=fullstack` then `aurora dev my-app --port=8080` |
+| Build and run | `aurora build my-app --web --profile=release` or `aurora run my-app --port=8080` |
+| Package | `aurora package my-app --out delivery` with optional `--desktop` |
+| Generate | `aurora contracts generate examples/showcase --out generated` and `aurora live generate examples/showcase --out live_gen.artha` |
+| Optimize | `aurora aot my-app --out analysis` or `aurora build my-app --embed-assets --aot-report report.json` |
+| Diagnose | `aurora audit my-app --json`, `aurora doctor --toolchain`, `aurora doctor --app my-app --json` |
+| Record and reproduce | See [Replay](REPLAY.md) for command lines, trust boundaries and verdicts. |
+
+A successful command exits 0. Build or validation failures usually exit 1 and usage errors exit 2. Replay uses 1 for divergence, 2 for inconclusive results and 3 for rejected inputs or unavailable isolation. `doctor --launch 2` explicitly runs a trusted executable for an observation window. Process survival alone cannot establish readiness.
+
 **Status:** `PARTIAL` (M1 `aurora.web`, `aurora.assets`, `aurora.ui`, `aurora.security`, `aurora.data` JSON `IMPLEMENTED`; flagship CLI commands `aurora contracts`, `aurora audit`, `aurora build --web|--desktop|--embed-assets|--aot-report` documented in [AOT.md](AOT.md), [CONTRACTS.md](CONTRACTS.md), [SHIELD.md](SHIELD.md), [LIVE.md](LIVE.md), and [FUSION.md](FUSION.md)).
 **Syntax honesty note:** Sketches marked **`arthac 0.2.0`-compatible shape** follow verified Artha v0.2 syntax (`:` indentation, type-first declarations, explicit `match`, no `FnPtr`/`Map`/`interface`/`try`, no stored `Slice[T]` inside structs). Sketches marked **`Future API pseudocode`** show the ergonomics Aurora aims for once `arthac` ships C-02/C-04/C-06/C-07 from [COMPILER.md](COMPILER.md).
 

@@ -1,5 +1,11 @@
 # Security Architecture & Threat Model (`SECURITY.md`)
 
+## Native tooling trust boundaries
+
+Build only trusted local projects and use a trusted compiler, dependency search path and Aurora checkout. The installed symlink and optional `AURORA_HOME` select executable build logic. Web `run` and `dev` clear the environment, forward permitted names and set server controls on initial launch and reload. A manifest audit cannot prove runtime sandbox enforcement. Explicitly activate the Linux Shield adapter where required.
+
+Treat imported reports, including HTML, screenshots and manifests, as untrusted. The Fusion Inspector renders escaped text and validated PNGs using installed files. The local reproduction harness contains a digest and allowlisted options. Never compile a harness received from someone else. Checksums alone cannot authenticate source. Namespace isolation blocks external networking for the replayed web app. Its local filesystem remains accessible according to the user's permissions, so use disposable application data. See [Replay](REPLAY.md) for capture policy and limitations.
+
 **Status:** `PARTIAL` (M1 HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers `IMPLEMENTED`; Linux OS isolation adapter in [native/aurora_shield.c](../native/aurora_shield.c) and manifest-aware `aurora audit` in [SHIELD.md](SHIELD.md); auth/sessions/CSRF middleware `DEFERRED` post-M1).
 
 ## 1. Threat Model

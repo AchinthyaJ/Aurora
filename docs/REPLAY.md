@@ -1,6 +1,61 @@
 # Aurora Replay — Record, Ship and Reproduce Bugs (`REPLAY.md`)
 
-**Status:** `RATIFIED` as [ADR-018](DECISIONS.md) (2026-12-29, owner amendments applied). Implementation status per component is in §9.
+## Current Linux workflow
+
+HTTP sessions and desktop reports have different purposes. An `.aurora` file contains structured HTTP exchanges. A `.aurbug` file contains Fusion diagnostics and optional images. Screenshots and IPC events cannot recover the HTTP traffic needed for automatic reproduction.
+
+### HTTP failure reproduction
+
+Start a trusted local application with `aurora run my-app --port=8080`. In a second terminal, start recording and exercise the failing route through port 9090. Stop the recorder with Ctrl+C before preparing the case.
+
+```bash
+aurora replay record --project my-app --app build/dev/my-app \
+  --listen 127.0.0.1:9090 --upstream 127.0.0.1:8080 --out incident.aurora
+aurora replay inspect incident.aurora
+aurora replay prepare incident.aurora --project my-app --out local-case
+aurora replay verify local-case
+arthac local-case/reproduce.artha --verify-ir -o local-reproduction
+./local-reproduction "$PWD/build/aurora" my-app local-case/bundle.aurora
+```
+
+Run these examples from the checkout. Preparation needs a new output directory. It verifies the project fingerprint, compares library digests when available and writes the local source, fixture, environment, reports and manifest. Compile only the harness you generated locally. A valid checksum cannot establish who created a file. The program takes an absolute trusted CLI path, trusted project directory and pinned fixture. It requests one CPU, a 512 MiB address-space limit and 60 seconds. Linux isolation and limits are checked before application launch. The trusted project builds outside the namespace. Filesystem access is still possible, so use a disposable copy with test data.
+
+```bash
+aurora replay run incident.aurora --project my-app --expect reproduce \
+  --cpu-limit 1 --memory-limit 512MiB --max-duration 60 --report-dir outcome
+aurora test --from-replay incident.aurora --project my-app --out tests/regression
+# After editing the application, check the intended status for request zero.
+aurora replay run incident.aurora --project my-app --allow-build-drift \
+  --expect fixed --assert 0=200
+```
+
+`--expect reproduce` needs a matching recorded 5xx and complete exchanges. A successful compilation or a matching 200 alone is inconclusive. `--expect fixed` needs at least one explicit sequence/status assertion. Unasserted requests must still match. A changed source fingerprint or profile is refused by default. An explicit drift override records the difference and can verify a fix. It cannot prove the original build reproduced. Results exit 0 for an established match, 1 for divergence, 2 for inconclusive and 3 for refusal. Generated regression files use `.artha` and a companion pinned fixture. `--report FILE` writes JSON and `--report-dir NEW` writes both JSON and HTML.
+
+### Recording limits and redaction
+
+The native proxy handles one HTTP exchange per downstream connection. It uses Aurora's llhttp parser for requests and llhttp for responses. It keeps up to 200 records and 8 MiB by default. The reader accepts validated AURREPL1 versions 1 and 2. By default it omits body data and redacts query values. Use `--query-allow page,sort` for simple public values or `--record-bodies` for opted-in JSON up to 64 KiB. Sensitive Contracts fields, Shield fields and recognized secret names are redacted recursively. Long or encoded path segments and ambiguous query encodings are conservatively redacted or omitted. The native header policy retains JSON request media type and the response media type, with other potentially meaningful headers making the exchange incomplete. Cookie and authorization values are never retained. Free text and ordinary URL segments can still identify people. Review all content before sharing.
+
+### Fusion review and Inspector
+
+Enable `[replay] enabled = true` in the project manifest and rebuild with `--desktop`. Recording starts through the application shortcut or an authorized `replay.toggle` control. F10 captures the visible application WebView only. The capture helper validates the PNG and masks configured rectangles before storage. Stop to review the event count and sanitized previews. Add a note if desired. Screenshot inclusion starts unchecked. Canceling or closing the app leaves local session data without automatically exporting it. The native build refuses automatic sending.
+
+```bash
+aurora replay inspect-bug report.aurbug
+aurora replay zip report.aurbug --out report.zip
+aurora replay unzip report.zip --out restored.aurbug
+```
+
+The ZIP must contain exactly `report.aurbug`. Use fresh output paths. For an interactive review, `aurora replay open report.aurbug` **opens a desktop window**. The Inspector uses installed Fusion assets, displays text and revalidated images, and ignores imported HTML. Resource graphs show cumulative process CPU time and peak RSS samples, excluding separate WebKit processes. Library comparisons resolve local sonames and compare file digests. Missing metadata stays unverified. The Inspector needs the local desktop build dependencies.
+
+### Status and earlier reference
+
+The Linux migration is `PARTIAL`. See [the verification report](NATIVE_MIGRATION.md) for remaining differences. ADR-018 and ADR-020 were ratified. ADR-019 remains `PROPOSED`. The current user requirement disables automatic uploads on the native path. No governance decision was changed.
+
+---
+
+## Historical design and Python reference
+
+The numbered sections below preserve format details, owner decisions and previous reference results. The native workflow above supersedes the older command, supervision, export and status descriptions.
 
 ## 1. Problem
 
@@ -170,7 +225,7 @@ All host-specific calls used by Phase 2 go through `src/cli/hostplat.py`. Today 
 
 Platform work is owned by another contributor. `hostplat.py` is a seam only: it does not change native code, platform adapters, or their documents.
 
-## 13. Phase 3 — End-user bug reports (ADR-020, PROPOSED)
+## 13. Phase 3 — End-user bug reports (ADR-020, ratified 2026-12-29)
 
 Verified by `tests/unit/test_bugreport.py` (53 tests, `make test-bugreport`). Phase 1 (24) and Phase 2 (42) tests still pass.
 
@@ -243,16 +298,7 @@ screenshot_shortcut = "F10"
 capabilities = ["window.minimize", "window.close", "replay.toggle"]   # add replay.toggle for the button
 ```
 
-Sharing is set by the developer:
-
-```toml
-[replay]
-enabled = true
-auto_send = true                                  # default false: the user shares the saved file
-report_url = "https://reports.example.com/upload" # https only, no credentials; required with auto_send
-```
-
-With `auto_send` off (the default), the report is saved and the user sends it. With it on, the report is zipped (one `report.aurbug` inside) and POSTed to `report_url` by `src/cli/replay_send.py`. Redirects are refused, TLS is verified, the bundle must pass its checksum, and the request carries only a fixed User-Agent. Auto-send does not run when the window is closed; the report is kept and the user is told. `auto_upload = true` is still refused.
+The legacy reference included an HTTPS sender. The native Linux path permits local saving and manual sharing only.
 
 ```js
 // in the app's settings page, a button that starts or stops recording

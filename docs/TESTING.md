@@ -1,5 +1,19 @@
 # Testing & Verification Strategy (`TESTING.md`)
 
+## Linux verification commands
+
+```bash
+make bootstrap check-deps
+make test
+make PROFILE=release test-integration
+make fuzz-http
+bash tests/integration/no_python.sh
+```
+
+`make test` includes Python reference tests, native differential and adversarial cases, dev/o3/ASan builds, the real loopback recorder, a generated 500 reproduction, and release Showcase. HTTP tests require loopback. Replay needs unprivileged user and network namespaces and refuses to run without them. The clean-root script uses Bubblewrap, Bash, GNU tools and the host library layout documented in [NATIVE_MIGRATION.md](NATIVE_MIGRATION.md). It builds a new checkout view without the Python CLI or interpreter.
+
+Tests run without opening GUI windows. `python3 benchmarks/toolchain.py` also defaults to headless. Its optional `--desktop` flag explicitly opens six temporary windows. The separate live pointer scripts are manual checks.
+
 **Status:** `PARTIAL` (M1 native ASan/UBSan, unit `dev`/`o3`/`san`, and end-to-end integration suites `IMPLEMENTED` and passing; Shield/Fusion native tests & flagship tooling tests added; 30-min soak & independent human security review remain required before production-ready status).
 
 ## 1. Testing Pyramid

@@ -27,31 +27,36 @@ Aurora builds complete applications with [Artha](../torsu), a statically typed l
 - **Grow when you need to.** Add an Artha backend for routes, templates and JSON when the project needs it.
 - **Write the whole UI in Artha** if you prefer. Aurora emits plain HTML and CSS, and only adds a small script where a page must respond to input.
 - **Ship to the web or the desktop** from the same project. The desktop build uses the system web view, with no open network ports.
-- **Secure by default.** Request size and time limits, escaped output, path-traversal checks, and an optional permission manifest that sandboxes the server on Linux.
+- **Secure by default.** Request size and time limits, escaped output, path-traversal checks, and Linux Shield controls for applications that activate them.
 
 ## Quick start
 
-```bash
-# serve a static site with live development
-python3 src/cli/aurora.py dev examples/static-site
-
-# build and run the Fugo desktop example (Linux)
-python3 src/cli/aurora.py build examples/fugo-desktop --desktop
-build/dev/fugo-desktop-desktop
-```
-
-Create a new project:
+On x86-64 Linux, install Make, Clang, a linker, binutils, pkg-config, libllhttp 9.3.x, OpenSSL and zlib development files. Use [arthac 0.3.0](docs/COMPILER.md) with its matching standard library in `../torsu/stdlib`. Set `ARTHAC` and `ARTHA_STDLIB` to absolute paths for other layouts. GTK 3 and WebKitGTK 4.1 are optional desktop dependencies.
 
 ```bash
-python3 src/cli/aurora.py new my-app --template=fullstack
+make bootstrap check-deps
+make install PREFIX="$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+aurora new my-app --template=fullstack
+aurora dev my-app
 ```
 
-**You need:** Python 3 and the `arthac` 0.2.0 compiler. Desktop builds on Linux also need GTK 3 and WebKitGTK 4.1. Windows desktop builds need the WebView2 runtime; see [Windows](docs/WINDOWS.md).
+Open `http://127.0.0.1:8080/` and stop the server with Ctrl+C. The installed command links to this checkout. Keep it and its build directory available. You can also run `build/aurora` directly.
+
+```bash
+aurora contracts check examples/showcase
+aurora build examples/showcase --web --profile=release
+aurora package my-app --out delivery
+aurora build examples/fugo-desktop --desktop
+```
+
+Linux builds, launches and packages use the native Artha CLI. Python remains in the optional test and benchmark tools and the separate [Windows workflow](docs/WINDOWS.md). See the [migration report](docs/NATIVE_MIGRATION.md) for measured results, test coverage and release blockers.
 
 ## What you can build
 
 | Project | What it is | Start with |
 |---|---|---|
+| **Showcase** | Multi-page website with SSR, forms, APIs, Contracts, Shield and Live | [`examples/showcase`](examples/showcase) |
 | **Static site** | HTML, CSS, JavaScript and images, served as they are | [`examples/static-site`](examples/static-site) |
 | **Full-stack app** | An Artha backend with routes, server-rendered templates and JSON, plus your front end | [`examples/fullstack-app`](examples/fullstack-app) |
 | **Pure Artha UI** | Interfaces written in Artha that compile to HTML and CSS | [`examples/artha-ui-app`](examples/artha-ui-app) |
@@ -63,7 +68,7 @@ python3 src/cli/aurora.py new my-app --template=fullstack
 
 **Contracts.** Define your data types once. Aurora generates the JSON Schema, OpenAPI 3.1 document, TypeScript client and Artha validators, and checks templates and routes against them.
 
-**Shield.** Declare what your app may do in `aurora.toml`: file access, network and resource limits. On Linux, Aurora enforces these with Landlock, seccomp and resource limits. `aurora audit` reports what is and isn't enforced.
+**Shield.** Declare what your app may do in `aurora.toml`: file access, network and resource limits. The Showcase app explicitly enables Linux confinement. Use `aurora audit` for static policy checks and verify enforcement in your application.
 
 **Live.** Interactive pages with explicit state and a runtime under 4 KiB. Actions are checked against CSRF tokens and sequence numbers.
 
@@ -114,7 +119,7 @@ Replay lets a person report a bug with a recording of what they did, not just a 
 enabled = true
 ```
 
-Apps can offer a recording button through the `replay.toggle` capability. Developers can also let reports be sent automatically to an HTTPS endpoint they run (`auto_send`). That is opt-in, and users are told when a report is sent.
+Apps can offer a recording button through the `replay.toggle` capability. Review the summary and masked screenshots before saving. The native toolchain rejects `auto_send = true`. Use `aurora replay inspect-bug report.aurbug` for a text summary or `aurora replay open report.aurbug` to open the Fusion Inspector. HTTP reproduction uses a separate `.aurora` fixture.
 
 Full design and limits: [docs/REPLAY.md](docs/REPLAY.md).
 

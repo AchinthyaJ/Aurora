@@ -1,0 +1,411 @@
+{
+  "platform": "Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44",
+  "python": "3.14.10",
+  "compiler": "arthac 0.3.0 (llvm-23.1.5-c-api)",
+  "cli_bytes": 6414456,
+  "reference": {
+    "help": [
+      {
+        "ms": 84.89,
+        "peak_kib": 29640,
+        "cpu_pct": 90.5,
+        "exit": 0
+      },
+      {
+        "ms": 72.53,
+        "peak_kib": 29640,
+        "cpu_pct": 98.6,
+        "exit": 0
+      },
+      {
+        "ms": 70.21,
+        "peak_kib": 29640,
+        "cpu_pct": 99.1,
+        "exit": 0
+      }
+    ],
+    "aot": [
+      {
+        "ms": 100.36,
+        "peak_kib": 30212,
+        "cpu_pct": 97.7,
+        "exit": 0
+      },
+      {
+        "ms": 97.31,
+        "peak_kib": 30248,
+        "cpu_pct": 99.3,
+        "exit": 0
+      },
+      {
+        "ms": 99.5,
+        "peak_kib": 30120,
+        "cpu_pct": 99.2,
+        "exit": 0
+      }
+    ],
+    "contracts": [
+      {
+        "ms": 89.62,
+        "peak_kib": 29640,
+        "cpu_pct": 98.9,
+        "exit": 0
+      },
+      {
+        "ms": 87.21,
+        "peak_kib": 29640,
+        "cpu_pct": 99.0,
+        "exit": 0
+      },
+      {
+        "ms": 83.25,
+        "peak_kib": 29640,
+        "cpu_pct": 99.2,
+        "exit": 0
+      }
+    ],
+    "inspect": [
+      {
+        "ms": 106.24,
+        "peak_kib": 32820,
+        "cpu_pct": 99.2,
+        "exit": 0
+      },
+      {
+        "ms": 105.99,
+        "peak_kib": 32944,
+        "cpu_pct": 99.2,
+        "exit": 0
+      },
+      {
+        "ms": 108.52,
+        "peak_kib": 32660,
+        "cpu_pct": 99.2,
+        "exit": 0
+      }
+    ],
+    "export": [
+      {
+        "ms": 52.93,
+        "peak_kib": 29640,
+        "cpu_pct": 86.2,
+        "exit": 0
+      },
+      {
+        "ms": 46.39,
+        "peak_kib": 29640,
+        "cpu_pct": 98.8,
+        "exit": 0
+      },
+      {
+        "ms": 43.77,
+        "peak_kib": 29640,
+        "cpu_pct": 99.0,
+        "exit": 0
+      }
+    ],
+    "zip": [
+      {
+        "ms": 90.91,
+        "peak_kib": 29640,
+        "cpu_pct": 98.6,
+        "exit": 0
+      },
+      {
+        "ms": 79.65,
+        "peak_kib": 29640,
+        "cpu_pct": 99.1,
+        "exit": 0
+      },
+      {
+        "ms": 84.51,
+        "peak_kib": 29640,
+        "cpu_pct": 99.1,
+        "exit": 0
+      }
+    ],
+    "archive_bytes": 1517,
+    "cold": {
+      "ms": 991.56,
+      "peak_kib": 161896,
+      "cpu_pct": 98.1,
+      "exit": 0
+    },
+    "cached": {
+      "ms": 149.62,
+      "peak_kib": 60908,
+      "cpu_pct": 91.7,
+      "exit": 0
+    },
+    "incremental": {
+      "ms": 975.84,
+      "peak_kib": 161872,
+      "cpu_pct": 98.3,
+      "exit": 0
+    },
+    "web_bytes": 1010016,
+    "desktop_build": {
+      "ms": 1875.29,
+      "peak_kib": 159088,
+      "cpu_pct": 93.4,
+      "exit": 0
+    },
+    "launcher_bytes": 204632,
+    "desktop": [
+      {
+        "ms": 2265.49,
+        "peak_kib": 210732,
+        "cpu_pct": 15.4,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 61.97,
+          "webview_init_ms": 183.32,
+          "load_started_ms": 431.98,
+          "load_committed_ms": 435.9,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 575.58,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      },
+      {
+        "ms": 2380.28,
+        "peak_kib": 202936,
+        "cpu_pct": 20.3,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 104.09,
+          "webview_init_ms": 280.23,
+          "load_started_ms": 600.84,
+          "load_committed_ms": 604.14,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 739.09,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      },
+      {
+        "ms": 2300.18,
+        "peak_kib": 202828,
+        "cpu_pct": 17.2,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 70.95,
+          "webview_init_ms": 214.67,
+          "load_started_ms": 532.78,
+          "load_committed_ms": 535.48,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 670.1,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      }
+    ]
+  },
+  "native": {
+    "help": [
+      {
+        "ms": 1.46,
+        "peak_kib": 29640,
+        "cpu_pct": 85.0,
+        "exit": 0
+      },
+      {
+        "ms": 1.09,
+        "peak_kib": 29640,
+        "cpu_pct": 86.0,
+        "exit": 0
+      },
+      {
+        "ms": 1.03,
+        "peak_kib": 29640,
+        "cpu_pct": 86.4,
+        "exit": 0
+      }
+    ],
+    "aot": [
+      {
+        "ms": 6.12,
+        "peak_kib": 29640,
+        "cpu_pct": 94.4,
+        "exit": 0
+      },
+      {
+        "ms": 6.48,
+        "peak_kib": 29640,
+        "cpu_pct": 96.2,
+        "exit": 0
+      },
+      {
+        "ms": 6.73,
+        "peak_kib": 29640,
+        "cpu_pct": 96.7,
+        "exit": 0
+      }
+    ],
+    "contracts": [
+      {
+        "ms": 5.8,
+        "peak_kib": 29640,
+        "cpu_pct": 96.1,
+        "exit": 0
+      },
+      {
+        "ms": 6.2,
+        "peak_kib": 29640,
+        "cpu_pct": 94.8,
+        "exit": 0
+      },
+      {
+        "ms": 6.27,
+        "peak_kib": 29640,
+        "cpu_pct": 94.8,
+        "exit": 0
+      }
+    ],
+    "inspect": [
+      {
+        "ms": 2.81,
+        "peak_kib": 29640,
+        "cpu_pct": 90.9,
+        "exit": 0
+      },
+      {
+        "ms": 2.46,
+        "peak_kib": 29640,
+        "cpu_pct": 91.2,
+        "exit": 0
+      },
+      {
+        "ms": 2.52,
+        "peak_kib": 29640,
+        "cpu_pct": 91.5,
+        "exit": 0
+      }
+    ],
+    "export": [
+      {
+        "ms": 56.35,
+        "peak_kib": 29640,
+        "cpu_pct": 100.6,
+        "exit": 0
+      },
+      {
+        "ms": 57.52,
+        "peak_kib": 29640,
+        "cpu_pct": 100.3,
+        "exit": 0
+      },
+      {
+        "ms": 58.56,
+        "peak_kib": 29640,
+        "cpu_pct": 100.9,
+        "exit": 0
+      }
+    ],
+    "zip": [
+      {
+        "ms": 3.28,
+        "peak_kib": 29640,
+        "cpu_pct": 91.7,
+        "exit": 0
+      },
+      {
+        "ms": 2.73,
+        "peak_kib": 29640,
+        "cpu_pct": 91.8,
+        "exit": 0
+      },
+      {
+        "ms": 2.66,
+        "peak_kib": 29640,
+        "cpu_pct": 92.1,
+        "exit": 0
+      }
+    ],
+    "archive_bytes": 2029,
+    "cold": {
+      "ms": 926.24,
+      "peak_kib": 161784,
+      "cpu_pct": 94.4,
+      "exit": 0
+    },
+    "cached": {
+      "ms": 74.62,
+      "peak_kib": 61052,
+      "cpu_pct": 63.5,
+      "exit": 0
+    },
+    "incremental": {
+      "ms": 906.87,
+      "peak_kib": 160740,
+      "cpu_pct": 96.8,
+      "exit": 0
+    },
+    "web_bytes": 1010016,
+    "desktop_build": {
+      "ms": 1072.87,
+      "peak_kib": 152044,
+      "cpu_pct": 93.3,
+      "exit": 0
+    },
+    "launcher_bytes": 204184,
+    "desktop": [
+      {
+        "ms": 2242.78,
+        "peak_kib": 209692,
+        "cpu_pct": 16.7,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 66.83,
+          "webview_init_ms": 163.79,
+          "load_started_ms": 391.61,
+          "load_committed_ms": 395.34,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 552.08,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      },
+      {
+        "ms": 2321.13,
+        "peak_kib": 208408,
+        "cpu_pct": 20.5,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 75.18,
+          "webview_init_ms": 214.59,
+          "load_started_ms": 503.43,
+          "load_committed_ms": 506.94,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 738.4,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      },
+      {
+        "ms": 2473.41,
+        "peak_kib": 211196,
+        "cpu_pct": 24.7,
+        "exit": 0,
+        "window": {
+          "event": "aurora_fusion_perf",
+          "gtk_init_ms": 105.61,
+          "webview_init_ms": 328.63,
+          "load_started_ms": 689.51,
+          "load_committed_ms": 692.74,
+          "load_finished_ms": -1.0,
+          "app_ready_ms": 817.48,
+          "borderless_active": 1,
+          "decoration_fallback": 0
+        }
+      }
+    ]
+  },
+  "desktop_note": "Earlier live sample before final review-dialog and embedded-asset changes. Desktop build timings and sizes are from the later headless run."
+}

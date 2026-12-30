@@ -58,6 +58,11 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def cpu_ticks(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().split()
+    return int(fields[13]) + int(fields[14])
+
+
 def read_rss_kb(pid: int) -> int:
     try:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -235,6 +240,8 @@ def measure_aurora_cold_start(bin_path: Path, trials: int = 20) -> list[float]:
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             while True:
+                if proc.poll() is not None or time.perf_counter() - t0 > 10:
+                    raise RuntimeError("benchmark server failed to start")
                 try:
                     code, _ = parse_resp(http_get_once(port, "/health"))
                     if code == 200:
@@ -268,6 +275,9 @@ def main() -> int:
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.05)
     idle_rss_kb = read_rss_kb(proc.pid)
+    ticks = cpu_ticks(proc.pid)
+    time.sleep(1)
+    idle_cpu = 100 * (cpu_ticks(proc.pid) - ticks) / os.sysconf("SC_CLK_TCK")
     aurora_results: list[dict[str, object]] = []
     try:
         for path, c, r in (
@@ -280,7 +290,14 @@ def main() -> int:
             ("/large_1m.bin", 4, 50),
         ):
             print(f"[bench] aurora {path} (c={c}, r={r})...", flush=True)
-            aurora_results.append(bench_workload(port, path, c, r))
+            before = time.perf_counter()
+            ticks = cpu_ticks(proc.pid)
+            result = bench_workload(port, path, c, r)
+            result["cpu_percent"] = round(100 * (cpu_ticks(proc.pid) - ticks) / os.sysconf("SC_CLK_TCK") /
+                                          (time.perf_counter() - before), 1)
+            aurora_results.append(result)
+        peak_kib = int(next(x.split()[1] for x in Path(f"/proc/{proc.pid}/status").read_text().splitlines()
+                            if x.startswith("VmHWM:")))
         post_rss_kb = read_rss_kb(proc.pid)
     finally:
         proc.send_signal(signal.SIGTERM)
@@ -321,6 +338,8 @@ def main() -> int:
         "aurora_cold_start_median_ms": round(statistics.median(cold_ms), 2),
         "aurora_cold_start_min_ms": round(min(cold_ms), 2),
         "aurora_cold_start_max_ms": round(max(cold_ms), 2),
+        "aurora_idle_cpu_percent": idle_cpu,
+        "aurora_peak_rss_kib": peak_kib,
         "aurora_idle_rss_kb": idle_rss_kb,
         "aurora_post_load_rss_kb": post_rss_kb,
         "aurora": aurora_results,

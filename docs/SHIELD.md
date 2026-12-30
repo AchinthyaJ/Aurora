@@ -1,6 +1,6 @@
 # Aurora Shield — Security Contracts & Runtime Enforcement (`SHIELD.md`)
 
-**Status:** `PARTIAL` (HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers are `IMPLEMENTED`; Linux OS-level isolation adapter — Landlock FS/network probe, seccomp `execve` block, `rlimit`, env scrub — implemented and ASan/UBSan tested in [native/aurora_shield.c](../native/aurora_shield.c); upgraded manifest-aware `aurora audit` implemented in [src/cli/aurora.py](../src/cli/aurora.py); Artha `WebServer` wiring of `aurora_shield_*` awaits `arthac` rebuild access).
+**Status:** `PARTIAL` (HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers are `IMPLEMENTED`; Linux OS-level isolation adapter — Landlock FS/network probe, seccomp `execve` block, `rlimit`, env scrub — implemented and ASan/UBSan tested in [native/aurora_shield.c](../native/aurora_shield.c); upgraded manifest-aware `aurora audit` implemented in [src/toolchain/shield.artha](../src/toolchain/shield.artha); Showcase activates Shield explicitly and other applications must do so as needed).
 **ADR:** `ADR-015` (`RATIFIED` 2026-12-28, see [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Three-Layer Enforcement Model

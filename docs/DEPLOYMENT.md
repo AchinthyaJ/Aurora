@@ -1,6 +1,16 @@
 # Packaging & Deployment Architecture (`DEPLOYMENT.md`)
 
-**Status:** `PARTIAL` (external `public/` default `IMPLEMENTED`; deterministic C `.rodata` `--embed-assets` generator added via [AOT.md](AOT.md); Linux `--desktop` WebKit2GTK 4.1 target `PROPOSED` under `ADR-017` in [FUSION.md](FUSION.md)).
+## Tested Linux package procedure
+
+```bash
+aurora package examples/fullstack-app --out delivery
+cd delivery
+AURORA_HOST=127.0.0.1 AURORA_PORT=8080 ./fullstack-app
+```
+
+Use a new destination. Keep the binary and public directory together and set the working directory to the package root. Send SIGTERM to drain. The release test used loopback. Public HTTPS termination, supervision, backups and a sustained production soak remain operator responsibilities. A desktop package contains the launcher and its named asset directory, plus native helpers when Replay is enabled. System runtime libraries are external.
+
+**Status:** `PARTIAL` (external `public/` default `IMPLEMENTED`; deterministic C `.rodata` `--embed-assets` generator added via [AOT.md](AOT.md); Linux `--desktop` WebKit2GTK 4.1 target `PARTIAL` under `ADR-017` in [FUSION.md](FUSION.md)).
 
 ## 1. Deployment Artifacts
 

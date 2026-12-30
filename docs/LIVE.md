@@ -1,6 +1,6 @@
 # Aurora Live — Interactive Applications Without Developer-Written JavaScript (`LIVE.md`)
 
-**Status:** `PARTIAL` (minimal progressive-enhancement runtime [src/live/aurora-live.js](../src/live/aurora-live.js) and typed action/state validator + Artha dispatch codegen [src/cli/live.py](../src/cli/live.py) implemented and unit-tested; full end-to-end compiled Artha Live server demo awaits `arthac` access in build environment).
+**Status:** `PARTIAL` (minimal progressive-enhancement runtime [src/live/aurora-live.js](../src/live/aurora-live.js) and typed action/state validator + Artha dispatch codegen [src/toolchain/live.artha](../src/toolchain/live.artha) implemented and unit-tested; the release Showcase tests validate Live requests and isolation).
 **ADR:** `ADR-016` (`RATIFIED` 2026-12-28, see [DECISIONS.md](DECISIONS.md)).
 
 ## 1. Design Principles
@@ -35,7 +35,7 @@ fn dispatch_live(int action_id, LiveContext ctx, inout HtmlState st, inout ByteB
 
 ## 3. Explicit State Ownership Model
 
-Every piece of Live state MUST declare its ownership scope. Global mutable variables are **forbidden** as private per-user state (checked by `src/cli/live.py` and `aurora audit`):
+Every piece of Live state MUST declare its ownership scope. Global mutable variables are **forbidden** as private per-user state (checked by `src/toolchain/live.artha` and `aurora audit`):
 
 | Scope | Lifetime | Visibility | Typical Use |
 |---|---|---|---|

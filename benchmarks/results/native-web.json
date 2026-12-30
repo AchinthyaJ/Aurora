@@ -1,0 +1,167 @@
+{
+    "timestamp": "2026-12-30T08:59:53Z",
+    "platform": "Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44",
+    "cpu_count": 12,
+    "aurora_bin_bytes": 132168,
+    "aurora_cold_start_median_ms": 1.65,
+    "aurora_cold_start_min_ms": 1.48,
+    "aurora_cold_start_max_ms": 2.04,
+    "aurora_idle_cpu_percent": 0.0,
+    "aurora_peak_rss_kib": 2568,
+    "aurora_idle_rss_kb": 2400,
+    "aurora_post_load_rss_kb": 2568,
+    "aurora": [
+        {
+            "path": "/plaintext",
+            "concurrency": 16,
+            "requests": 8000,
+            "errors": 0,
+            "body_bytes": 13,
+            "rps": 57474.8,
+            "p50_us": 225.1,
+            "p95_us": 593.2,
+            "p99_us": 853.3,
+            "cpu_percent": 63.1
+        },
+        {
+            "path": "/json",
+            "concurrency": 16,
+            "requests": 8000,
+            "errors": 0,
+            "body_bytes": 59,
+            "rps": 56111.1,
+            "p50_us": 234.8,
+            "p95_us": 614.6,
+            "p99_us": 842.5,
+            "cpu_percent": 68.4
+        },
+        {
+            "path": "/users/42/posts/99",
+            "concurrency": 16,
+            "requests": 8000,
+            "errors": 0,
+            "body_bytes": 31,
+            "rps": 54146.5,
+            "p50_us": 236.1,
+            "p95_us": 643.9,
+            "p99_us": 911.0,
+            "cpu_percent": 66.1
+        },
+        {
+            "path": "/ssr",
+            "concurrency": 16,
+            "requests": 4800,
+            "errors": 0,
+            "body_bytes": 4702,
+            "rps": 40925.8,
+            "p50_us": 390.6,
+            "p95_us": 488.9,
+            "p99_us": 581.6,
+            "cpu_percent": 90.5
+        },
+        {
+            "path": "/small_1k.css",
+            "concurrency": 16,
+            "requests": 6400,
+            "errors": 0,
+            "body_bytes": 1024,
+            "rps": 43352.4,
+            "p50_us": 318.1,
+            "p95_us": 734.6,
+            "p99_us": 1008.2,
+            "cpu_percent": 85.5
+        },
+        {
+            "path": "/medium_64k.js",
+            "concurrency": 16,
+            "requests": 3200,
+            "errors": 0,
+            "body_bytes": 65536,
+            "rps": 24919.7,
+            "p50_us": 537.4,
+            "p95_us": 1244.0,
+            "p99_us": 1657.9,
+            "cpu_percent": 65.8
+        },
+        {
+            "path": "/large_1m.bin",
+            "concurrency": 4,
+            "requests": 200,
+            "errors": 0,
+            "body_bytes": 1048576,
+            "rps": 887.9,
+            "p50_us": 4230.6,
+            "p95_us": 6764.6,
+            "p99_us": 7996.9,
+            "cpu_percent": 5.5
+        }
+    ],
+    "python_stdlib_threading": [
+        {
+            "path": "/plaintext",
+            "concurrency": 16,
+            "requests": 3200,
+            "errors": 0,
+            "body_bytes": 13,
+            "rps": 7776.2,
+            "p50_us": 1817.8,
+            "p95_us": 3740.5,
+            "p99_us": 4945.8
+        },
+        {
+            "path": "/json",
+            "concurrency": 16,
+            "requests": 3200,
+            "errors": 0,
+            "body_bytes": 59,
+            "rps": 5932.6,
+            "p50_us": 2357.4,
+            "p95_us": 4977.3,
+            "p99_us": 6628.7
+        },
+        {
+            "path": "/users/42/posts/99",
+            "concurrency": 16,
+            "requests": 3200,
+            "errors": 0,
+            "body_bytes": 31,
+            "rps": 7190.2,
+            "p50_us": 1964.7,
+            "p95_us": 4142.2,
+            "p99_us": 5911.6
+        },
+        {
+            "path": "/ssr",
+            "concurrency": 16,
+            "requests": 2400,
+            "errors": 0,
+            "body_bytes": 4702,
+            "rps": 5666.9,
+            "p50_us": 2458.4,
+            "p95_us": 5631.8,
+            "p99_us": 7394.0
+        },
+        {
+            "path": "/small_1k.css",
+            "concurrency": 16,
+            "requests": 2400,
+            "errors": 0,
+            "body_bytes": 1024,
+            "rps": 5690.0,
+            "p50_us": 2555.5,
+            "p95_us": 5101.2,
+            "p99_us": 6433.3
+        },
+        {
+            "path": "/medium_64k.js",
+            "concurrency": 16,
+            "requests": 1600,
+            "errors": 0,
+            "body_bytes": 65536,
+            "rps": 4500.2,
+            "p50_us": 3216.4,
+            "p95_us": 6122.6,
+            "p99_us": 8756.1
+        }
+    ]
+}
