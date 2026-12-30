@@ -297,29 +297,11 @@ pub fn Result[str, str] inspect_aurbug(str path):
                     str gtkv = json_get_str_or(rdoc, fus, "gtk_version", "")
                     str wkv = json_get_str_or(rdoc, fus, "webkit_version", "")
                     str bk = json_get_str_or(rdoc, fus, "display_backend", "")
-                    str st_utc = json_get_str_or(rdoc, fus, "started_utc", "")
                     if(gtkv.len() > 0usize or wkv.len() > 0usize):
                         sb.push_str("fusion        : GTK {gtkv}, WebKit {wkv}, backend {bk}\n")
-                    if(st_utc.len() > 0usize):
-                        sb.push_str("recorded at   : {st_utc}\n")
             case Result.Err(_):
                 int _er = 0
-    str env_s = entry_utf8(entries, "environment.json")
-    if(env_s.len() > 0usize):
-        match(parse(env_s)):
-            case Result.Ok(edoc):
-                usize hw = field(edoc, edoc.root, "hardware")
-                usize os = field(edoc, hw, "os")
-                usize cpu = field(edoc, hw, "cpu")
-                str pname = json_get_str_or(edoc, os, "pretty_name", json_get_str_or(edoc, os, "id", ""))
-                str kern = json_get_str_or(edoc, os, "kernel", "")
-                str model = json_get_str_or(edoc, cpu, "model", "")
-                if(pname.len() > 0usize or kern.len() > 0usize):
-                    sb.push_str("os            : {pname} (kernel {kern})\n")
-                if(model.len() > 0usize):
-                    sb.push_str("cpu           : {model}\n")
-            case Result.Err(_):
-                int _ee = 0
+    sb.push_str("privacy       : immutable-strict-v1 (prohibited fields stripped if legacy)\n")
     str res_s = entry_utf8(entries, "resources.json")
     if(res_s.len() > 0usize):
         match(parse(res_s)):

@@ -6,7 +6,25 @@ Build only trusted local projects and use a trusted compiler, dependency search 
 
 Treat imported reports, including HTML, screenshots and manifests, as untrusted. The standalone Fusion Inspector (`aurora-inspector`) renders escaped text and validated PNGs using installed files, with process-isolated decoding and zero TCP ports. Environment reconstruction never downloads dependencies from report URLs, never executes report commands, and never modifies the host installation. The local reproduction harness contains a digest and allowlisted options. Never compile a harness received from someone else. Checksums alone cannot authenticate source. Namespace isolation blocks external networking and verifies `RLIMIT_AS`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`, `RLIMIT_CPU`, and `sched_setaffinity` before running the replayed web app. Its local filesystem remains accessible according to the user's permissions, so use disposable application data. See [Replay](REPLAY.md) for capture policy and limitations.
 
-**Status:** `PARTIAL` (M1 HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers `IMPLEMENTED`; Linux OS isolation adapter in [native/aurora_shield.c](../native/aurora_shield.c) and manifest-aware `aurora audit` in [SHIELD.md](SHIELD.md); auth/sessions/CSRF middleware `DEFERRED` post-M1).
+**Status:** `PARTIAL` (M1 HTTP parser limits, `openat`/`O_NOFOLLOW` confinement, context-aware escaping, and default headers `IMPLEMENTED`; Linux OS isolation adapter in [native/aurora_shield.c](../native/aurora_shield.c) and manifest-aware `aurora audit` in [SHIELD.md](SHIELD.md); immutable Replay privacy policy `immutable-strict-v1` in [PRIVACY.md](PRIVACY.md) `IMPLEMENTED`; auth/sessions/CSRF middleware `DEFERRED` post-M1).
+
+> **Independent review required:** Aurora does not claim absolute security or immunity from all vulnerabilities. Independent human security review is required before claiming production-grade security for Replay or Inspector.
+
+## Replay Threat Model & Security Regression Policy
+
+| Threat | Defense | Verification |
+|---|---|---|
+| Prohibited hardware/OS/clock/path leakage | Collectors removed from `envsnap.artha` & `aurora_fusion.c`; centralized allowlist in `privacy_policy.artha` | Adversarial export & legacy-strip suite |
+| Config / CLI / IPC privacy bypass | `main.artha` refuses bypass flags (exit `2`); `manifest.artha` refuses bypass keys & `auto_send`/`auto_upload`; `aurora_replay_send_run()` unconditionally refuses | Flag & manifest refusal checks |
+| PNG ancillary metadata / masking failure | `replay_capture.artha` always re-encodes via `mask_png()` and re-decodes to prove blank masked pixels | `tEXt` refusal + `pHYs` strip test |
+| Malformed / tampered / symlinked `.aurbug` | Constant-time SHA-256 trailer, `JsonOptions.strict()` (duplicate-key rejection), allowed entry names, `O_NOFOLLOW`, bounded sizes | `test_replay.py`, `test_replay_ui.c` (ASan/UBSan), adversarial script |
+| HTML/XSS injection in offline report/Inspector | Strict CSP (`default-src 'none'; ... frame-ancestors 'none'`), HTML escaping, `textContent`-only DOM rendering, zero external resources | Export HTML escape test + `aurora-inspector --decode` |
+| Unauthorized report transmission | No outbound sockets in Inspector; `aurora_replay_send_run()` hardcoded `AURORA_REPLAY_ERR_REFUSED` | Native ASan/UBSan send-refusal test |
+| Temporary storage persistence | `0700`/`0600` private dirs/files, cancel-export deletion, exit cleanup, `SIGTERM`/`SIGINT` cleanup in Inspector | `test_replay_ui.c` + code audit |
+
+### Vulnerability Reporting
+
+Report suspected security or privacy regressions privately to the repository maintainers with reproduction steps and affected component/version rather than posting unredacted reports publicly. Include only synthetic test data.
 
 ## 1. Threat Model
 

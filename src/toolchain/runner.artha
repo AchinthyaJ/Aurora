@@ -413,21 +413,9 @@ pub fn Result[int,str] run_or_record(str root, bool recording):
     str rec_lang = "C.UTF-8"
     str rec_tz = ""
     if(env_mode == "recorded"):
-        usize env_n = field(d, d.root, "environment")
-        if(env_n != d.nodes.len):
-            i64 r_cpus = json_get_i64_or(d, field(d, field(d, env_n, "hardware"), "cpu"), "logical_cpus", 0i64)
-            CpuInfo host_cpu = read_cpu_info()
-            if(cpus <= 0i64 and r_cpus > 0i64):
-                if(host_cpu.logical_cores > 0i64 and r_cpus > host_cpu.logical_cores):
-                    cpus = host_cpu.logical_cores
-                else:
-                    cpus = r_cpus
-            str rl = json_get_str_or(d, field(d, env_n, "application"), "locale", "")
-            if(rl.len() > 0usize and rl != "UNKNOWN"):
-                rec_lang = move rl
-            str rtz = json_get_str_or(d, field(d, env_n, "application"), "timezone", "")
-            if(rtz.len() > 0usize and rtz != "UNKNOWN"):
-                rec_tz = move rtz
+        // Privacy policy (immutable-strict-v1): hardware, locale, and timezone are never read from untrusted reports.
+        // Apply only explicit developer-supplied CLI resource limits.
+        int _policy_ok = 0
     str fp = try build_fingerprint(project)
     bool drift = fp != json_get_str_or(d,field(d,d.root,"build"),"fingerprint","")
     if(profile != json_get_str_or(d,field(d,d.root,"config"),"profile","")):

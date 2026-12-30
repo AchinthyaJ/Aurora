@@ -106,14 +106,12 @@ fn int main():
         case Result.Ok(_):
             int _ok = 0
     Vec[u8] out = Vec::[u8].new()
-    if(rects.len > 0usize):
-        match(mask_png(input.as_slice(), rects)):
-            case Result.Ok(m):
-                out = move m
-            case Result.Err(_):
-                return 2
-    else:
-        out = move input
+    // Always re-encode through mask_png so ALL ancillary PNG metadata chunks are stripped (fail closed).
+    match(mask_png(input.as_slice(), rects)):
+        case Result.Ok(m):
+            out = move m
+        case Result.Err(_):
+            return 2
     match(validate_png(out.as_slice())):
         case Result.Err(_):
             return 2

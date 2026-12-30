@@ -1,5 +1,7 @@
 # Aurora Replay — Record, Ship and Reproduce Bugs (`REPLAY.md`)
 
+> **Mandatory Privacy Policy (`immutable-strict-v1`):** See [PRIVACY.md](PRIVACY.md) and [src/toolchain/privacy_policy.artha](../src/toolchain/privacy_policy.artha). Replay removes collectors for CPU model/features, kernel version, total RAM/swap, GPU IDs, uptime, loadavg, locale, timezone, host filesystem paths, DOM IDs, and absolute wall-clock timestamps. Automatic report transmission (`auto_send` / `auto_upload`) and privacy-bypass flags/config keys are unconditionally refused. Legacy bundles containing prohibited fields are stripped on open and never re-exported.
+
 ## Current Linux workflow
 
 HTTP sessions and desktop reports have different purposes. An `.aurora` file contains structured HTTP exchanges. A `.aurbug` file contains Fusion diagnostics and optional images. Screenshots and IPC events cannot recover the HTTP traffic needed for automatic reproduction.

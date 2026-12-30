@@ -443,24 +443,10 @@ typedef struct {
     double replay_last_resize_ms;
     gint replay_last_w;
     gint replay_last_h;
-    char replay_started_utc[32];
     char replay_dest_path[PATH_MAX];
 } FusionRuntime;
 
-/* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
-
-static void replay_format_utc(char *buf, size_t cap) {
-    if (!buf || cap < 21) return;
-    time_t now = time(NULL);
-    struct tm utc;
-    if (!gmtime_r(&now, &utc)) {
-        buf[0] = '\0';
-        return;
-    }
-    snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-             utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-             utc.tm_hour, utc.tm_min, utc.tm_sec);
-}
+/* ---- Replay: application-window shortcuts, indicator and capture (ADR-020, immutable-strict-v1) ---- */
 
 static const char *replay_display_backend(FusionRuntime *rt) {
     GdkDisplay *disp = rt->window ? gtk_widget_get_display(GTK_WIDGET(rt->window)) : NULL;
@@ -491,28 +477,9 @@ static void replay_write_session_meta(FusionRuntime *rt, const char *stop_reason
         GdkScreen *screen = gtk_widget_get_screen(GTK_WIDGET(rt->window));
         if (screen) composited = gdk_screen_is_composited(screen);
     }
-    gint mon_w = 0, mon_h = 0, mon_scale = 0;
-    GdkDisplay *disp = rt->window ? gtk_widget_get_display(GTK_WIDGET(rt->window)) : NULL;
-    if (disp) {
-        GdkMonitor *mon = gdk_display_get_primary_monitor(disp);
-        if (!mon && gdk_display_get_n_monitors(disp) > 0) {
-            mon = gdk_display_get_monitor(disp, 0);
-        }
-        if (mon) {
-            GdkRectangle geom;
-            gdk_monitor_get_geometry(mon, &geom);
-            mon_w = geom.width;
-            mon_h = geom.height;
-            mon_scale = gdk_monitor_get_scale_factor(mon);
-        }
-    }
     double base = rt->t_start_ms;
     double dur_s = rt->replay.started_ms > 0.0 ? (aurora_fusion_monotonic_ms() - rt->replay.started_ms) / 1000.0 : 0.0;
     if (dur_s < 0.0) dur_s = 0.0;
-    char stopped_utc[32] = "";
-    if (stop_reason && stop_reason[0] != '\0') {
-        replay_format_utc(stopped_utc, sizeof(stopped_utc));
-    }
     char safe_reason[96];
     size_t ro = 0;
     for (size_t i = 0; stop_reason && stop_reason[i] && ro + 1 < sizeof(safe_reason); i++) {
@@ -523,26 +490,25 @@ static void replay_write_session_meta(FusionRuntime *rt, const char *stop_reason
     char json[1536];
     int n = snprintf(
         json, sizeof(json),
-        "{\"schema\":1,\"framework\":\"Aurora Fusion\","
+        "{\"schema\":1,\"privacy_policy\":\"immutable-strict-v1\",\"framework\":\"Aurora Fusion\","
         "\"gtk_version\":\"%u.%u.%u\",\"webkit_version\":\"%u.%u.%u\","
         "\"display_backend\":\"%s\",\"dev_mode\":%s,"
-        "\"started_utc\":\"%s\",\"stopped_utc\":\"%s\",\"duration_s\":%.3f,"
+        "\"duration_s\":%.3f,"
         "\"stop_reason\":\"%s\","
         "\"window\":{\"width\":%d,\"height\":%d,\"maximized\":%s,\"fullscreen\":%s,"
         "\"focused\":%s,\"borderless\":%s,\"decoration_fallback\":%s,"
         "\"composited\":%s,\"scale_factor\":%d,\"resizable\":%s},"
-        "\"screen\":{\"width\":%d,\"height\":%d,\"scale_factor\":%d},"
         "\"startup_ms\":{\"gtk_init\":%.2f,\"webview_init\":%.2f,"
         "\"load_started\":%.2f,\"load_committed\":%.2f,"
         "\"load_finished\":%.2f,\"app_ready\":%.2f},"
         "\"replay\":{\"screenshots_disabled\":%s,\"note_disabled\":%s,"
-        "\"auto_send\":%s,\"masked_regions_count\":%u},"
+        "\"masked_regions_count\":%u},"
         "\"capabilities_count\":%zu}",
         gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
         webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
         replay_display_backend(rt),
         (rt->cfg && rt->cfg->dev_mode) ? "true" : "false",
-        rt->replay_started_utc, stopped_utc, dur_s,
+        dur_s,
         safe_reason,
         (int)w, (int)h,
         rt->is_maximized ? "true" : "false",
@@ -553,7 +519,6 @@ static void replay_write_session_meta(FusionRuntime *rt, const char *stop_reason
         composited ? "true" : "false",
         (int)scale,
         (rt->cfg && rt->cfg->resizable) ? "true" : "false",
-        (int)mon_w, (int)mon_h, (int)mon_scale,
         rt->t_gtk_init_ms - base,
         rt->t_webview_init_ms - base,
         rt->t_load_started_ms > 0.0 ? rt->t_load_started_ms - base : -1.0,
@@ -562,7 +527,6 @@ static void replay_write_session_meta(FusionRuntime *rt, const char *stop_reason
         rt->t_app_ready_ms > 0.0 ? rt->t_app_ready_ms - base : -1.0,
         rt->replay_cfg->disable_shots ? "true" : "false",
         rt->replay_cfg->disable_note ? "true" : "false",
-        rt->replay_cfg->auto_send ? "true" : "false",
         replay_count_regions(rt->replay_cfg),
         rt->cfg ? rt->cfg->allowed_capability_count : (size_t)0);
     if (n > 0 && (size_t)n < sizeof(json)) {
@@ -605,7 +569,6 @@ static void replay_start(FusionRuntime *rt) {
         fprintf(stderr, "[aurora:replay] could not start a recording session (directory or permissions)\n");
         return;
     }
-    replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
     rt->replay_last_resize_ms = 0.0;
     rt->replay_last_w = 0;
     rt->replay_last_h = 0;
@@ -707,17 +670,7 @@ static void replay_default_dest(FusionRuntime *rt, char *out, size_t cap) {
     const char *dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
     if (!dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) dir = g_get_home_dir();
     if (!dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) dir = rt->replay.dir;
-    time_t now = time(NULL);
-    struct tm tmb;
-    char stamp[32];
-    if (gmtime_r(&now, &tmb)) {
-        snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d",
-                 tmb.tm_year + 1900, tmb.tm_mon + 1, tmb.tm_mday,
-                 tmb.tm_hour, tmb.tm_min, tmb.tm_sec);
-    } else {
-        snprintf(stamp, sizeof(stamp), "export");
-    }
-    snprintf(out, cap, "%s/aurora-report-%s.aurbug", dir, stamp);
+    snprintf(out, cap, "%s/aurora-report.aurbug", dir);
 }
 
 static void on_replay_browse_save(GtkButton *btn, gpointer user_data) {
@@ -858,7 +811,7 @@ static int replay_ask_note(FusionRuntime *rt) {
     gtk_container_add(GTK_CONTAINER(scroll), view);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 6);
     char summary[200];
-    snprintf(summary, sizeof(summary), "%u events, %u dropped, %u masked screenshots. Includes system and resource diagnostics.",
+    snprintf(summary, sizeof(summary), "%u events, %u dropped, %u masked screenshots. App-only diagnostics; no hardware, OS kernel, credentials, or clock timestamps.",
              rt->replay.events, rt->replay.dropped_events, rt->replay.shots);
     gtk_box_pack_start(GTK_BOX(box), gtk_label_new(summary), FALSE, FALSE, 6);
     if (rt->replay.shots) {
@@ -935,8 +888,12 @@ static void replay_toggle(FusionRuntime *rt) {
 static void replay_review(FusionRuntime *rt) {
     if (!rt->replay_export_wanted || rt->replay_pending) return;
     rt->replay_include_shots = replay_ask_note(rt);
-    if (rt->replay_include_shots < 0) rt->replay_export_wanted = 0;
-    else replay_start_export(rt);
+    if (rt->replay_include_shots < 0) {
+        rt->replay_export_wanted = 0;
+        aurora_replay_session_delete(&rt->replay);
+    } else {
+        replay_start_export(rt);
+    }
 }
 
 /* Closing the window never implies consent. */
@@ -1276,7 +1233,6 @@ static gboolean check_previous_crash_idle(gpointer user_data) {
     else if (strstr(buf, "SIGILL")) signame = "SIGILL";
     else if (strstr(buf, "SIGFPE")) signame = "SIGFPE";
     if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) return G_SOURCE_REMOVE;
-    replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
     replay_write_session_meta(rt, "previous run crashed");
     aurora_replay_sample(&rt->replay);
     char det[128];
@@ -1299,7 +1255,6 @@ static void on_web_process_terminated(WebKitWebView *web_view,
     if (!rt->replay.recording) {
         if (rt->replay_export_wanted || rt->replay_pending) return;
         if (aurora_replay_session_open(rt->replay_cfg, &rt->replay) != AURORA_REPLAY_OK) return;
-        replay_format_utc(rt->replay_started_utc, sizeof(rt->replay_started_utc));
         replay_write_session_meta(rt, detail);
         aurora_replay_sample(&rt->replay);
     }
@@ -1438,7 +1393,7 @@ static void on_aurora_uri_request(WebKitURISchemeRequest *request, gpointer user
 }
 
 /* Privacy-safe frontend telemetry injected ONLY when [replay] enabled = true.
- * Never captures input values, element text, console text, URLs, or stack dumps. */
+ * Never captures DOM IDs, input values, element text, console text, URLs, or stack dumps. */
 static const char *AURORA_REPLAY_TELEMETRY_JS =
     "(function(){"
     "'use strict';"
@@ -1459,25 +1414,47 @@ static const char *AURORA_REPLAY_TELEMETRY_JS =
     "document.addEventListener('click',function(e){"
     "var t=e&&e.target;"
     "if(!t||!t.closest)return;"
-    "var el=t.closest('button,a,[role=\"button\"],[role=\"tab\"],input,select,[data-instance]')||t;"
-    "h.postMessage({kind:'ui_click',tag:safe((el.tagName||'').toLowerCase()),id:safe(el.id||''),role:safe(el.getAttribute&&el.getAttribute('role')||'')});"
+    "var el=t.closest('button,a,[role=\"button\"],[role=\"tab\"],input,select')||t;"
+    "h.postMessage({kind:'ui_click',tag:safe((el.tagName||'').toLowerCase()),role:safe(el.getAttribute&&el.getAttribute('role')||'')});"
     "},true);"
     "document.addEventListener('change',function(e){"
     "var el=e&&e.target;"
     "if(!el)return;"
-    "h.postMessage({kind:'ui_change',tag:safe((el.tagName||'').toLowerCase()),id:safe(el.id||'')});"
+    "h.postMessage({kind:'ui_change',tag:safe((el.tagName||'').toLowerCase())});"
     "},true);"
     "})();";
 
-static void sanitize_js_token(const char *in, char *out, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; in && in[i] && o + 1 < cap && i < 32; i++) {
-        char c = in[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out[o++] = c;
-        }
+static const char *allow_js_error_name(const char *s) {
+    static const char *const ok[] = {
+        "Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError",
+        "URIError", "EvalError", "AggregateError", "UnhandledRejection"
+    };
+    for (size_t i = 0; s && i < sizeof(ok) / sizeof(ok[0]); i++) {
+        if (strcmp(s, ok[i]) == 0) return ok[i];
     }
-    out[o] = '\0';
+    return "Error";
+}
+
+static const char *allow_html_tag(const char *s) {
+    static const char *const ok[] = {
+        "button", "a", "input", "select", "textarea", "form", "label",
+        "div", "span", "li", "tr", "td", "th", "summary", "details", "dialog"
+    };
+    for (size_t i = 0; s && i < sizeof(ok) / sizeof(ok[0]); i++) {
+        if (strcmp(s, ok[i]) == 0) return ok[i];
+    }
+    return "element";
+}
+
+static const char *allow_aria_role(const char *s) {
+    static const char *const ok[] = {
+        "button", "tab", "tabpanel", "link", "checkbox", "radio", "switch",
+        "menuitem", "option", "listbox", "combobox", "dialog", "slider"
+    };
+    for (size_t i = 0; s && i < sizeof(ok) / sizeof(ok[0]); i++) {
+        if (strcmp(s, ok[i]) == 0) return ok[i];
+    }
+    return "";
 }
 
 static void on_replay_telemetry_message(WebKitUserContentManager *mgr,
@@ -1505,10 +1482,10 @@ static void on_replay_telemetry_message(WebKitUserContentManager *mgr,
             gchar *nraw = (nv && jsc_value_is_string(nv)) ? jsc_value_to_string(nv) : g_strdup("Error");
             int line = (lv && jsc_value_is_number(lv)) ? jsc_value_to_int32(lv) : 0;
             int col = (cv && jsc_value_is_number(cv)) ? jsc_value_to_int32(cv) : 0;
-            char name[40];
-            sanitize_js_token(nraw, name, sizeof(name));
+            if (line < 0) line = 0;
+            if (col < 0) col = 0;
             char det[128];
-            snprintf(det, sizeof(det), "%s at line=%d col=%d", name[0] ? name : "Error", line, col);
+            snprintf(det, sizeof(det), "%s at line=%d col=%d", allow_js_error_name(nraw), line, col);
             aurora_replay_event(&rt->replay, "js_error", "FAILED", det);
             g_free(nraw);
             if (nv) g_object_unref(nv);
@@ -1519,49 +1496,34 @@ static void on_replay_telemetry_message(WebKitUserContentManager *mgr,
         if (rt->replay.recording) {
             JSCValue *nv = jsc_value_object_get_property(val, "name");
             gchar *nraw = (nv && jsc_value_is_string(nv)) ? jsc_value_to_string(nv) : g_strdup("UnhandledRejection");
-            char name[40];
-            sanitize_js_token(nraw, name, sizeof(name));
             char det[96];
-            snprintf(det, sizeof(det), "unhandled %s", name[0] ? name : "Rejection");
+            snprintf(det, sizeof(det), "unhandled %s", allow_js_error_name(nraw));
             aurora_replay_event(&rt->replay, "promise_rejection", "FAILED", det);
             g_free(nraw);
             if (nv) g_object_unref(nv);
         }
     } else if (strcmp(kraw, "ui_click") == 0 && rt->replay.recording) {
         JSCValue *tv = jsc_value_object_get_property(val, "tag");
-        JSCValue *iv = jsc_value_object_get_property(val, "id");
         JSCValue *rv = jsc_value_object_get_property(val, "role");
         gchar *traw = (tv && jsc_value_is_string(tv)) ? jsc_value_to_string(tv) : g_strdup("");
-        gchar *iraw = (iv && jsc_value_is_string(iv)) ? jsc_value_to_string(iv) : g_strdup("");
         gchar *rraw = (rv && jsc_value_is_string(rv)) ? jsc_value_to_string(rv) : g_strdup("");
-        char tag[40], id[40], role[40];
-        sanitize_js_token(traw, tag, sizeof(tag));
-        sanitize_js_token(iraw, id, sizeof(id));
-        sanitize_js_token(rraw, role, sizeof(role));
-        char det[160];
-        if (id[0]) snprintf(det, sizeof(det), "click tag=%s id=%s", tag[0] ? tag : "el", id);
-        else if (role[0]) snprintf(det, sizeof(det), "click tag=%s role=%s", tag[0] ? tag : "el", role);
-        else snprintf(det, sizeof(det), "click tag=%s", tag[0] ? tag : "el");
+        const char *tag = allow_html_tag(traw);
+        const char *role = allow_aria_role(rraw);
+        char det[128];
+        if (role[0]) snprintf(det, sizeof(det), "click tag=%s role=%s", tag, role);
+        else snprintf(det, sizeof(det), "click tag=%s", tag);
         aurora_replay_event(&rt->replay, "ui_click", "COMPLETED", det);
-        g_free(traw); g_free(iraw); g_free(rraw);
+        g_free(traw); g_free(rraw);
         if (tv) g_object_unref(tv);
-        if (iv) g_object_unref(iv);
         if (rv) g_object_unref(rv);
     } else if (strcmp(kraw, "ui_change") == 0 && rt->replay.recording) {
         JSCValue *tv = jsc_value_object_get_property(val, "tag");
-        JSCValue *iv = jsc_value_object_get_property(val, "id");
         gchar *traw = (tv && jsc_value_is_string(tv)) ? jsc_value_to_string(tv) : g_strdup("");
-        gchar *iraw = (iv && jsc_value_is_string(iv)) ? jsc_value_to_string(iv) : g_strdup("");
-        char tag[40], id[40];
-        sanitize_js_token(traw, tag, sizeof(tag));
-        sanitize_js_token(iraw, id, sizeof(id));
-        char det[128];
-        if (id[0]) snprintf(det, sizeof(det), "change tag=%s id=%s", tag[0] ? tag : "el", id);
-        else snprintf(det, sizeof(det), "change tag=%s", tag[0] ? tag : "el");
+        char det[96];
+        snprintf(det, sizeof(det), "change tag=%s", allow_html_tag(traw));
         aurora_replay_event(&rt->replay, "ui_change", "COMPLETED", det);
-        g_free(traw); g_free(iraw);
+        g_free(traw);
         if (tv) g_object_unref(tv);
-        if (iv) g_object_unref(iv);
     }
     g_free(kraw);
 }
@@ -1915,6 +1877,9 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
     if (rt.replay_tick_id != 0) {
         g_source_remove(rt.replay_tick_id);
         rt.replay_tick_id = 0;
+    }
+    if (rt.replay.dir[0] != '\0' && !rt.replay_export_wanted && !rt.replay_pending) {
+        aurora_replay_session_delete(&rt.replay);
     }
     if (assets_root_fd >= 0) {
         close(assets_root_fd);

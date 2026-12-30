@@ -1,0 +1,367 @@
+// Centralized, immutable privacy policy for Aurora Replay (immutable-strict-v1).
+// This policy CANNOT be weakened via aurora.toml, env vars, CLI flags, IPC, JS,
+// custom events, imported reports, or debug/release build flags.
+// Principle: Information not necessary for debugging the application must never be collected.
+
+import artha.core.option
+import artha.string
+import artha.json
+import util
+
+pub fn str privacy_policy_id():
+    return "immutable-strict-v1"
+
+pub fn bool is_prohibited_key(str raw_key):
+    str k = to_ascii_lower(raw_key)
+    StrList denied = split_ws_list(
+        "kernel osrelease cpu cpu_model model features flags governor max_mhz cpufreq " +
+        "temperature temp_c gpu vendor driver motherboard bios firmware " +
+        "total_bytes available_bytes swap_total_bytes swap_free_bytes pressure_some_avg10 " +
+        "loadavg uptime_s started_utc stopped_utc timestamp_utc wall_clock_ms " +
+        "hostname host_id user username uid gid serial serial_number uuid machine_id " +
+        "mac mac_address ip ip_address network_config installed_packages processes " +
+        "env environment_variables home cwd location screen " +
+        "clipboard cookies cookie authorization password passwd token secret private_key api_key " +
+        "locale timezone auto_send auto_upload git_revision"
+    )
+    return denied.contains(k)
+
+pub fn bool is_prohibited_cli_flag(str arg):
+    StrList denied = split_ws_list(
+        "--insecure --no-privacy --disable-privacy --unrestricted --allow-private " +
+        "--override-policy --disable-redaction --raw-logs --capture-env --allow-hardware " +
+        "--include-secrets --bypass-policy --auto-send --auto-upload"
+    )
+    if(denied.contains(arg)):
+        return true
+    usize i = 0usize
+    while(i < denied.len()):
+        if(starts_with(arg, denied.get(i) + "=")):
+            return true
+        i += 1usize
+    return false
+
+pub fn bool is_prohibited_config_key(str raw_key):
+    str k = to_ascii_lower(raw_key)
+    StrList denied = split_ws_list(
+        "insecure no_privacy disable_privacy unrestricted allow_private override_policy " +
+        "privacy_override disable_redaction raw_logs capture_env capture_system capture_hardware " +
+        "capture_credentials include_secrets bypass_policy record_env record_system_metrics"
+    )
+    return denied.contains(k)
+
+pub fn bool contains_personal_path(str s):
+    if(contains(s, "/home/") or contains(s, "/root/") or contains(s, "/Users/") or contains(s, "/var/home/") or contains(s, "/Volumes/")):
+        return true
+    if(contains(s, "file://") or contains(s, "C:\\Users\\") or contains(s, "c:\\users\\")):
+        return true
+    return false
+
+pub fn bool has_prohibited_data(JsonDoc d, usize n):
+    StrList keys = json_object_keys(d, n)
+    usize i = 0usize
+    while(i < keys.len()):
+        str key = keys.get(i)
+        if(is_prohibited_key(key)):
+            return true
+        match(d.object_get(n, key)):
+            case Option.Some(child):
+                if(has_prohibited_data(d, child)):
+                    return true
+            case Option.None:
+                int _n = 0
+        i += 1usize
+    i = 0usize
+    while(i < d.array_len(n)):
+        match(d.array_get(n, i)):
+            case Option.Some(item):
+                if(has_prohibited_data(d, item)):
+                    return true
+            case Option.None:
+                int _n2 = 0
+        i += 1usize
+    match(d.as_str(n)):
+        case Option.Some(s):
+            return contains_personal_path(s)
+        case Option.None:
+            return false
+    return false
+
+pub fn bool is_allowed_event_kind(str s):
+    StrList allowed = split_ws_list(
+        "recording window_state window_resize page_load asset navigation ipc settings " +
+        "screenshot js_error promise_rejection ui_click ui_change application_crash " +
+        "application_shutdown web_process allocation_failure error lifecycle"
+    )
+    return allowed.contains(s)
+
+pub fn bool is_allowed_event_status(str s):
+    StrList allowed = split_ws_list("STARTED COMPLETED FAILED TIMED_OUT INTERRUPTED UNKNOWN")
+    return allowed.contains(s)
+
+pub fn bool is_allowed_display_server(str s):
+    return s == "wayland" or s == "x11" or s == "tty" or s == "unknown"
+
+pub fn bool is_allowed_session_meta_key(str s):
+    StrList allowed = split_ws_list(
+        "schema framework gtk_version webkit_version display_backend dev_mode " +
+        "duration_s stop_reason window startup_ms replay capabilities_count privacy_policy"
+    )
+    return allowed.contains(s)
+
+pub fn str prohibited_categories_json():
+    return "[\"cpu_model_and_flags\",\"cpu_temp_and_power\",\"kernel_version_and_config\",\"system_memory_and_swap\",\"gpu_hardware_ids\",\"motherboard_and_firmware\",\"machine_ids_and_serials\",\"hostnames_and_usernames\",\"ip_and_mac_addresses\",\"network_configuration\",\"unrelated_software_and_processes\",\"personal_filesystem_and_abs_paths\",\"environment_variables\",\"credentials_cookies_tokens_keys\",\"clipboard_and_global_input\",\"absolute_wall_clock_timestamps\",\"raw_logs_and_stack_memory\"]"
+
+// Restricted compatibility sanitizer for legacy environment.json objects.
+// Strips all prohibited hardware/OS/path/timestamp fields; never re-exports them.
+pub fn str sanitize_legacy_env_json(str raw):
+    JsonDoc d = JsonDoc.empty()
+    match(parse_with_options(raw, JsonOptions.strict())):
+        case Result.Ok(doc):
+            d = move doc
+        case Result.Err(_):
+            return "{{\"schema\":1,\"privacy_policy\":\"immutable-strict-v1\",\"application\":{{}},\"dependencies\":{{\"libraries\":[]}}}}"
+    usize app_idx = d.nodes.len
+    match(d.object_get(d.root, "application")):
+        case Option.Some(v):
+            app_idx = v
+        case Option.None:
+            app_idx = d.nodes.len
+    usize dep_idx = d.nodes.len
+    match(d.object_get(d.root, "dependencies")):
+        case Option.Some(v):
+            dep_idx = v
+        case Option.None:
+            dep_idx = d.nodes.len
+
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    jw.key("application")
+    jw.begin_object()
+    if(app_idx != d.nodes.len):
+        StrList app_allowed = split_ws_list("name version aurora_version profile build_fingerprint display_server")
+        StrList app_keys = json_object_keys(d, app_idx)
+        app_keys.sort()
+        usize ai = 0usize
+        while(ai < app_keys.len()):
+            str ak = app_keys.get(ai)
+            ai += 1usize
+            if(app_allowed.contains(ak)):
+                str av = json_get_str_or(d, app_idx, ak, "")
+                if(av.len() > 0usize and av.len() <= 128usize and not contains_personal_path(av)):
+                    jw.key(ak)
+                    jw.val_str(av)
+    jw.end_object()
+
+    jw.key("dependencies")
+    jw.begin_object()
+    if(dep_idx != d.nodes.len):
+        match(d.object_get(dep_idx, "binary")):
+            case Option.Some(bidx):
+                jw.key("binary")
+                jw.begin_object()
+                str bid = json_get_str_or(d, bidx, "build_id", "")
+                if(bid.len() >= 8usize and bid.len() <= 64usize and is_valid_hex_lower(bid, bid.len())):
+                    jw.key("build_id")
+                    jw.val_str(bid)
+                str bsha = json_get_str_or(d, bidx, "sha256", "")
+                if(is_valid_hex_lower(bsha, 64usize)):
+                    jw.key("sha256")
+                    jw.val_str(bsha)
+                i64 bsz = json_get_i64_or(d, bidx, "size_bytes", -1i64)
+                if(bsz >= 0i64):
+                    jw.key("size_bytes")
+                    jw.val_i64(bsz)
+                jw.end_object()
+            case Option.None:
+                int _nb = 0
+        jw.key("libraries")
+        jw.begin_array()
+        match(d.object_get(dep_idx, "libraries")):
+            case Option.Some(lidx):
+                usize n = d.array_len(lidx)
+                if(n > 128usize):
+                    n = 128usize
+                usize li = 0usize
+                while(li < n):
+                    match(d.array_get(lidx, li)):
+                        case Option.Some(row):
+                            str sn = json_get_str_or(d, row, "soname", "")
+                            if(sn.len() > 0usize and sn.len() <= 128usize and starts_with(sn, "lib") and not contains(sn, "/") and not contains(sn, "..")):
+                                jw.begin_object()
+                                jw.key("resolved")
+                                jw.val_bool(json_get_bool_or(d, row, "resolved", false))
+                                str lsha = json_get_str_or(d, row, "sha256", "")
+                                if(is_valid_hex_lower(lsha, 64usize)):
+                                    jw.key("sha256")
+                                    jw.val_str(lsha)
+                                i64 lsz = json_get_i64_or(d, row, "size_bytes", -1i64)
+                                if(lsz >= 0i64):
+                                    jw.key("size_bytes")
+                                    jw.val_i64(lsz)
+                                jw.key("soname")
+                                jw.val_str(sn)
+                                jw.end_object()
+                        case Option.None:
+                            break
+                    li += 1usize
+            case Option.None:
+                int _nl = 0
+        jw.end_array()
+        match(d.object_get(dep_idx, "needed")):
+            case Option.Some(nidx):
+                jw.key("needed")
+                jw.begin_array()
+                usize nn = d.array_len(nidx)
+                if(nn > 128usize):
+                    nn = 128usize
+                usize ni = 0usize
+                while(ni < nn):
+                    match(d.array_get(nidx, ni)):
+                        case Option.Some(el):
+                            match(d.as_str(el)):
+                                case Option.Some(sn):
+                                    if(sn.len() > 0usize and sn.len() <= 128usize and starts_with(sn, "lib") and not contains(sn, "/") and not contains(sn, "..")):
+                                        jw.val_str(sn)
+                                case Option.None:
+                                    int _nn = 0
+                        case Option.None:
+                            break
+                    ni += 1usize
+                jw.end_array()
+            case Option.None:
+                int _nn2 = 0
+        i64 rc = json_get_i64_or(d, dep_idx, "resolved_count", -1i64)
+        if(rc >= 0i64):
+            jw.key("resolved_count")
+            jw.val_i64(rc)
+        i64 uc = json_get_i64_or(d, dep_idx, "unresolved_count", -1i64)
+        if(uc >= 0i64):
+            jw.key("unresolved_count")
+            jw.val_i64(uc)
+    else:
+        jw.key("libraries")
+        jw.begin_array()
+        jw.end_array()
+    jw.end_object()
+
+    bool had_hw = false
+    match(d.object_get(d.root, "hardware")):
+        case Option.Some(_):
+            had_hw = true
+        case Option.None:
+            had_hw = false
+    if(had_hw):
+        jw.key("legacy_stripped")
+        jw.val_bool(true)
+    jw.key("privacy_policy")
+    jw.val_str(privacy_policy_id())
+    jw.key("schema")
+    jw.val_i64(1i64)
+    jw.end_object()
+    return jw.finish()
+
+// Restricted compatibility sanitizer for legacy Fusion session metadata.
+// Removes started_utc, stopped_utc, screen, auto_send, and any non-allowlisted key.
+pub fn str sanitize_fusion_meta_json(str raw):
+    JsonDoc d = JsonDoc.empty()
+    match(parse_with_options(raw, JsonOptions.strict())):
+        case Result.Ok(doc):
+            d = move doc
+        case Result.Err(_):
+            return "{{}}"
+    JsonWriter jw = JsonWriter.new()
+    jw.begin_object()
+    StrList keys = json_object_keys(d, d.root)
+    keys.sort()
+    bool stripped = false
+    usize i = 0usize
+    while(i < keys.len()):
+        str k = keys.get(i)
+        i += 1usize
+        if(not is_allowed_session_meta_key(k)):
+            stripped = true
+            continue
+        match(d.object_get(d.root, k)):
+            case Option.Some(v):
+                if(k == "window"):
+                    jw.key("window")
+                    jw.begin_object()
+                    StrList wk = split_ws_list("width height scale_factor maximized fullscreen focused borderless decoration_fallback composited resizable")
+                    usize wi = 0usize
+                    while(wi < wk.len()):
+                        str wkey = wk.get(wi)
+                        wi += 1usize
+                        match(d.object_get(v, wkey)):
+                            case Option.Some(wv):
+                                match(d.as_i64(wv)):
+                                    case Option.Some(iv):
+                                        jw.key(wkey)
+                                        jw.val_i64(iv)
+                                    case Option.None:
+                                        match(d.as_bool(wv)):
+                                            case Option.Some(bv):
+                                                jw.key(wkey)
+                                                jw.val_bool(bv)
+                                            case Option.None:
+                                                int _nw = 0
+                            case Option.None:
+                                int _nw2 = 0
+                    jw.end_object()
+                elif(k == "replay"):
+                    jw.key("replay")
+                    jw.begin_object()
+                    jw.key("masked_regions_count")
+                    jw.val_i64(json_get_i64_or(d, v, "masked_regions_count", 0i64))
+                    jw.key("note_disabled")
+                    jw.val_bool(json_get_bool_or(d, v, "note_disabled", false))
+                    jw.key("screenshots_disabled")
+                    jw.val_bool(json_get_bool_or(d, v, "screenshots_disabled", false))
+                    jw.end_object()
+                elif(k == "startup_ms"):
+                    jw.key("startup_ms")
+                    jw.begin_object()
+                    StrList sk = split_ws_list("gtk_init webview_init load_started load_committed load_finished app_ready")
+                    usize si = 0usize
+                    while(si < sk.len()):
+                        str skey = sk.get(si)
+                        si += 1usize
+                        match(d.object_get(v, skey)):
+                            case Option.Some(sv):
+                                match(d.as_f64(sv)):
+                                    case Option.Some(fv):
+                                        jw.key(skey)
+                                        jw.val_i64(fv as i64)
+                                    case Option.None:
+                                        int _ns = 0
+                            case Option.None:
+                                int _ns2 = 0
+                    jw.end_object()
+                elif(k == "dev_mode"):
+                    jw.key(k)
+                    jw.val_bool(json_get_bool_or(d, d.root, k, false))
+                elif(k == "capabilities_count" or k == "schema"):
+                    jw.key(k)
+                    jw.val_i64(json_get_i64_or(d, d.root, k, 0i64))
+                elif(k == "duration_s"):
+                    match(d.as_f64(v)):
+                        case Option.Some(fv):
+                            if(fv >= 0.0):
+                                jw.key(k)
+                                jw.val_i64(fv as i64)
+                        case Option.None:
+                            int _nd = 0
+                else:
+                    str sv = json_get_str_or(d, d.root, k, "")
+                    if(not contains_personal_path(sv) and sv.len() <= 128usize):
+                        jw.key(k)
+                        jw.val_str(sv)
+            case Option.None:
+                int _nv = 0
+    if(stripped):
+        jw.key("legacy_fields_stripped")
+        jw.val_bool(true)
+    jw.key("privacy_policy")
+    jw.val_str(privacy_policy_id())
+    jw.end_object()
+    return jw.finish()

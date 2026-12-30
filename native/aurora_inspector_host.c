@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <gtk/gtk.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,14 @@
 
 static const char *INSPECTOR_CSP =
     "default-src 'none'; style-src aurora:; script-src aurora:; img-src aurora:; "
-    "connect-src aurora:; base-uri 'none'; form-action 'none'";
+    "connect-src aurora:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+static char g_insp_cleanup_dir[PATH_MAX];
+
+static void on_insp_term_signal(int sig) {
+    (void)sig;
+    gtk_main_quit();
+}
 
 typedef struct {
     char self_exe[PATH_MAX];
@@ -175,6 +183,7 @@ static int load_report_file(InspectorApp *app, const char *path) {
     if (app->report_dir[0] != '\0') remove_temp_dir(app->report_dir);
     app->report_fd = new_fd;
     snprintf(app->report_dir, sizeof(app->report_dir), "%s", tmpl);
+    snprintf(g_insp_cleanup_dir, sizeof(g_insp_cleanup_dir), "%s", tmpl);
     app->pending_err[0] = '\0';
 
     const char *base = strrchr(path, '/');
@@ -460,12 +469,15 @@ int32_t aurora_inspector_gui_run(const uint8_t *self_exe, size_t self_len,
         if (ms > 0 && ms <= 60000) timer_id = g_timeout_add((guint)ms, on_auto_close, &app);
     }
 
+    signal(SIGTERM, on_insp_term_signal);
+    signal(SIGINT, on_insp_term_signal);
     gtk_main();
 
     if (timer_id > 0 && g_main_context_find_source_by_id(NULL, timer_id)) g_source_remove(timer_id);
     if (app.report_fd >= 0) close(app.report_fd);
     if (app.assets_fd >= 0) close(app.assets_fd);
     if (app.report_dir[0] != '\0') remove_temp_dir(app.report_dir);
+    g_insp_cleanup_dir[0] = '\0';
     g_object_unref(settings);
     g_object_unref(ucm);
     g_object_unref(wctx);

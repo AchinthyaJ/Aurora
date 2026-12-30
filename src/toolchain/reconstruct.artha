@@ -16,6 +16,7 @@ import envsnap
 import bugreport
 import replay
 import replay_schema
+import privacy_policy
 
 pub fn str reconstruction_cache_root():
     match(get_env("XDG_CACHE_HOME")):
@@ -253,8 +254,6 @@ pub fn str reconstruct_dependencies_json(JsonDoc d, usize libs):
                     jw.val_i64(exp_size)
                     jw.key("local_size")
                     jw.val_i64(local_size)
-                    jw.key("local_location")
-                    jw.val_str(local_loc)
                     jw.key("note")
                     jw.val_str(note)
                     jw.end_object()
@@ -347,14 +346,14 @@ pub fn Result[str, str] build_reconstruction_plan_json(str path, str project_dir
     if(raw.len >= 8usize and raw.as_slice()[0usize] == 65u8 and raw.as_slice()[3usize] == 66u8):
         bundle_type = "aurbug"
         BugEntryStore store = try decode_aurbug(raw.as_slice())
-        rec_env_json = entry_str_from_store(store, "environment.json", "{{}}")
+        rec_env_json = sanitize_legacy_env_json(entry_str_from_store(store, "environment.json", "{{}}"))
         rec_deps_json = entry_str_from_store(store, "dependencies.lock", "{{}}")
         str rep_s = entry_str_from_store(store, "report.json", "{{}}")
         match(parse(rep_s)):
             case Result.Ok(rdoc):
                 usize fidx = field(rdoc, rdoc.root, "fusion")
                 if(fidx != rdoc.nodes.len):
-                    rec_fusion_json = rdoc.stringify(fidx)
+                    rec_fusion_json = sanitize_fusion_meta_json(rdoc.stringify(fidx))
             case Result.Err(_):
                 int _er = 0
     else:
@@ -366,7 +365,7 @@ pub fn Result[str, str] build_reconstruction_plan_json(str path, str project_dir
             case Result.Ok(doc):
                 usize env_idx = field(doc, doc.root, "environment")
                 if(env_idx != doc.nodes.len):
-                    rec_env_json = doc.stringify(env_idx)
+                    rec_env_json = sanitize_legacy_env_json(doc.stringify(env_idx))
                     usize libs_idx = field(doc, field(doc, env_idx, "dependencies"), "libraries")
                     if(libs_idx != doc.nodes.len):
                         rec_deps_json = "{{\"schema\":1,\"loaded_libraries\":" + doc.stringify(libs_idx) + "}}"
@@ -412,82 +411,32 @@ pub fn Result[str, str] build_reconstruction_plan_json(str path, str project_dir
     str selected = select_best_backend(caps, requested_backend)
     str deps_result_json = reconstruct_dependencies_json(ddoc, field(ddoc, ddoc.root, "loaded_libraries"))
 
-    // Extract fields for recorded vs current comparisons
-    str r_os = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "os"), "id", "UNKNOWN")
-    str c_os = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "os"), "id", "UNKNOWN")
-    str r_kern = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "os"), "kernel", "UNKNOWN")
-    str c_kern = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "os"), "kernel", "UNKNOWN")
-    str r_arch = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "cpu"), "architecture", "UNKNOWN")
-    str c_arch = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "cpu"), "architecture", "UNKNOWN")
-    str r_cpu = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "cpu"), "model", "UNKNOWN")
-    str c_cpu = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "cpu"), "model", "UNKNOWN")
-    str r_gov = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "cpu"), "governor", "UNKNOWN")
-    str c_gov = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "cpu"), "governor", "UNKNOWN")
-    i64 r_cores = json_get_i64_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "cpu"), "logical_cpus", -1i64)
-    i64 c_cores = json_get_i64_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "cpu"), "logical_cpus", -1i64)
-    i64 r_mem = json_get_i64_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "memory"), "total_bytes", -1i64)
-    i64 c_mem = json_get_i64_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "memory"), "total_bytes", -1i64)
-    str r_loc = json_get_str_or(redoc, field(redoc, redoc.root, "application"), "locale", "UNKNOWN")
-    str c_loc = json_get_str_or(cedoc, field(cedoc, cedoc.root, "application"), "locale", "UNKNOWN")
-    str r_tz = json_get_str_or(redoc, field(redoc, redoc.root, "application"), "timezone", "UNKNOWN")
-    str c_tz = json_get_str_or(cedoc, field(cedoc, cedoc.root, "application"), "timezone", "UNKNOWN")
-    str r_disp = json_get_str_or(redoc, field(redoc, field(redoc, redoc.root, "hardware"), "os"), "display_server", "UNKNOWN")
-    str c_disp = json_get_str_or(cedoc, field(cedoc, field(cedoc, cedoc.root, "hardware"), "os"), "display_server", "UNKNOWN")
+    // Extract fields for recorded vs current comparisons (immutable-strict-v1: no kernel, CPU model, RAM, governor, locale, timezone).
+    str r_ver = json_get_str_or(redoc, field(redoc, redoc.root, "application"), "aurora_version", "UNKNOWN")
+    str c_ver = json_get_str_or(cedoc, field(cedoc, cedoc.root, "application"), "aurora_version", "UNKNOWN")
+    str c_profile = json_get_str_or(cedoc, field(cedoc, cedoc.root, "application"), "profile", "UNKNOWN")
+    str r_disp = json_get_str_or(redoc, field(redoc, redoc.root, "application"), "display_server", "UNKNOWN")
+    str c_disp = json_get_str_or(cedoc, field(cedoc, cedoc.root, "application"), "display_server", "UNKNOWN")
 
     JsonWriter cmpw = JsonWriter.new()
     cmpw.begin_array()
-    add_cmp_row(cmpw, "build_fingerprint", rec_fp, cur_fp, cmp_exact_or(rec_fp, cur_fp, "Mismatched", ""), "Source build identity")
-    add_cmp_row(cmpw, "architecture", r_arch, c_arch, cmp_exact_or(r_arch, c_arch, "Mismatched", ""), "CPU ISA (requires VM/emulator if different)")
-    add_cmp_row(cmpw, "os_id", r_os, c_os, cmp_exact_or(r_os, c_os, "Mismatched", ""), "Userspace distribution (container can approximate; kernel cannot)")
-    add_cmp_row(cmpw, "kernel", r_kern, c_kern, cmp_exact_or(r_kern, c_kern, "Approximated", ""), "Kernel version (full match requires VM backend)")
-    add_cmp_row(cmpw, "cpu_model", r_cpu, c_cpu, cmp_exact_or(r_cpu, c_cpu, "Approximated", ""), "Affinity/quota cannot recreate another CPU microarchitecture")
-    str r_cores_s = "UNKNOWN"
-    if(r_cores > 0i64):
-        r_cores_s = "{r_cores}"
-    str c_cores_s = "UNKNOWN"
-    if(c_cores > 0i64):
-        c_cores_s = "{c_cores}"
-    str core_st = "Unavailable"
-    if(r_cores > 0i64 and c_cores > 0i64):
-        if(r_cores == c_cores):
-            core_st = "Matched"
-        elif(c_cores >= r_cores):
-            core_st = "Approximated"
-        else:
-            core_st = "Mismatched"
-    add_cmp_row(cmpw, "logical_cpus", r_cores_s, c_cores_s, core_st, "Can restrict affinity down to recorded count when host >= recorded")
-    str r_mem_s = "UNKNOWN"
-    if(r_mem > 0i64):
-        r_mem_s = "{r_mem}"
-    str c_mem_s = "UNKNOWN"
-    if(c_mem > 0i64):
-        c_mem_s = "{c_mem}"
-    str mem_st = "Unavailable"
-    if(r_mem > 0i64 and c_mem > 0i64):
-        if(r_mem == c_mem):
-            mem_st = "Matched"
-        else:
-            mem_st = "Approximated"
-    add_cmp_row(cmpw, "memory_total_bytes", r_mem_s, c_mem_s, mem_st, "Address-space/cgroup limit approximates memory ceiling")
-    add_cmp_row(cmpw, "cpu_governor", r_gov, c_gov, cmp_exact_or(r_gov, c_gov, "Approximated", ""), "Host power management state")
-    add_cmp_row(cmpw, "locale", r_loc, c_loc, cmp_exact_or(r_loc, c_loc, "Mismatched", ""), "Can be reproduced via scrubbed LANG env")
-    add_cmp_row(cmpw, "timezone", r_tz, c_tz, cmp_exact_or(r_tz, c_tz, "Mismatched", ""), "Can be reproduced via scrubbed TZ env")
+    add_cmp_row(cmpw, "build_fingerprint", rec_fp, cur_fp, cmp_exact_or(rec_fp, cur_fp, "Mismatched", ""), "Application source build identity")
+    add_cmp_row(cmpw, "aurora_version", r_ver, c_ver, cmp_exact_or(r_ver, c_ver, "Mismatched", ""), "Aurora runtime version")
+    add_cmp_row(cmpw, "profile", rec_profile, c_profile, cmp_exact_or(rec_profile, c_profile, "Mismatched", ""), "Build profile (dev or release)")
     add_cmp_row(cmpw, "display_server", r_disp, c_disp, cmp_exact_or(r_disp, c_disp, "Mismatched", ""), "Display protocol for Fusion desktop apps")
     cmpw.end_array()
     str cmp_json = cmpw.finish()
 
-    // Determine enforceable vs requested constraints
+    // Determine enforceable constraints from explicit developer flags only (never from untrusted report hardware fields).
     i64 enf_cpus = req_cpus
-    if(enf_cpus <= 0i64 and r_cores > 0i64 and c_cores > 0i64 and r_cores < c_cores):
-        enf_cpus = r_cores
-    if(enf_cpus > c_cores and c_cores > 0i64):
-        enf_cpus = c_cores
+    if(enf_cpus < 0i64):
+        enf_cpus = 0i64
     i64 enf_mem = req_mem_bytes
     if(enf_mem < 0i64):
         enf_mem = 0i64
     str constraints_json = "{{\"requested\":{{\"memory_bytes\":{req_mem_bytes},\"cpus\":{req_cpus},\"max_pids\":{req_pids},\"disk_bytes\":{req_disk_bytes},\"cpu_seconds\":{req_cpu_s}}},\"enforceable\":{{\"memory_bytes\":{enf_mem},\"cpus\":{enf_cpus},\"max_pids\":{req_pids},\"disk_bytes\":{req_disk_bytes},\"cpu_seconds\":{req_cpu_s},\"network\":\"isolated_loopback_only\",\"backend\":{escape_json_str(selected)}}}}}"
 
-    str cache_key = compute_reconstruction_cache_key(c_arch, rec_fp, deps_result_json, constraints_json, selected)
+    str cache_key = compute_reconstruction_cache_key(privacy_policy_id(), rec_fp, deps_result_json, constraints_json, selected)
 
     bool approval_req = false
     match(parse(deps_result_json)):
@@ -503,15 +452,11 @@ pub fn Result[str, str] build_reconstruction_plan_json(str path, str project_dir
 
     JsonWriter lw = JsonWriter.new()
     lw.begin_array()
-    lw.val_str("CPU affinity and quotas cannot recreate another processor's microarchitecture or exact timing.")
-    lw.val_str("Container and Linux namespace isolation reproduce userspace only; different kernels or operating systems require a VM backend (DEFERRED).")
+    lw.val_str("Privacy policy immutable-strict-v1: reporter hardware, kernel, total RAM, GPU, locale, and timezone are never collected or reconstructed.")
+    lw.val_str("Container and Linux namespace isolation reproduce userspace only; resource limits come from explicit developer configuration.")
     lw.val_str("RLIMIT_AS limits virtual address space, which differs from physical RAM pressure and excludes separate WebKit child processes.")
     if(bundle_type == "aurbug"):
         lw.val_str("AURBUG1 desktop reports do not contain HTTP exchanges; automatic HTTP replay requires an AURREPL1 (.aurora) bundle.")
-    if(r_os != "UNKNOWN" and c_os != "UNKNOWN" and r_os != c_os):
-        lw.val_str("Recorded OS ({r_os}) differs from host OS ({c_os}).")
-    if(r_arch != "UNKNOWN" and c_arch != "UNKNOWN" and r_arch != c_arch):
-        lw.val_str("Recorded architecture ({r_arch}) differs from host architecture ({c_arch}); native execution is unsupported.")
     lw.end_array()
     str limits_json = lw.finish()
 
@@ -519,7 +464,7 @@ pub fn Result[str, str] build_reconstruction_plan_json(str path, str project_dir
     if(rec_fusion_json.len() > 0usize):
         fusion_part = ",\"fusion\":" + rec_fusion_json
 
-    str plan = "{{\"schema\":1,\"bundle_type\":{escape_json_str(bundle_type)},\"bundle_sha256\":{escape_json_str(bsha)},\"cache_key\":{escape_json_str(cache_key)},\"selected_backend\":{escape_json_str(selected)},\"isolation_scope\":\"userspace_namespace\",\"download_performed\":false,\"approval_required\":{approval_req},\"backends\":{backends_json(caps)},\"recorded_env\":{rec_env_json},\"current_env\":{cur_env_json},\"comparisons\":{cmp_json},\"dependencies\":{deps_result_json},\"constraints\":{constraints_json},\"limitations\":{limits_json}{fusion_part}}}"
+    str plan = "{{\"schema\":1,\"privacy_policy\":\"immutable-strict-v1\",\"bundle_type\":{escape_json_str(bundle_type)},\"bundle_sha256\":{escape_json_str(bsha)},\"cache_key\":{escape_json_str(cache_key)},\"selected_backend\":{escape_json_str(selected)},\"isolation_scope\":\"userspace_namespace\",\"download_performed\":false,\"approval_required\":{approval_req},\"backends\":{backends_json(caps)},\"recorded_env\":{rec_env_json},\"current_env\":{cur_env_json},\"comparisons\":{cmp_json},\"dependencies\":{deps_result_json},\"constraints\":{constraints_json},\"limitations\":{limits_json}{fusion_part}}}"
 
     // Cache verified plan artifact under $XDG_CACHE_HOME/aurora/reconstruct/<cache_key>/plan.json
     str croot = reconstruction_cache_root()
@@ -550,8 +495,47 @@ pub fn Result[str, str] prepare_aurbug_package(str report_path, str project_dir,
     str p_rec = join(out_dir, "reconstruction.json")
     str p_html = join(out_dir, "report.html")
     str p_artha = join(out_dir, "reproduce.artha")
-    str env_txt = entry_str_from_store(store, "environment.json", "{{}}\n")
-    str lock_txt = entry_str_from_store(store, "dependencies.lock", "{{}}\n")
+    str env_txt = sanitize_legacy_env_json(entry_str_from_store(store, "environment.json", "{{}}\n")) + "\n"
+    str lock_raw = entry_str_from_store(store, "dependencies.lock", "{{}}\n")
+    str lock_txt = "{{\"schema\":1,\"loaded_libraries\":[]}}\n"
+    match(parse(lock_raw)):
+        case Result.Ok(ldoc):
+            usize llibs = field(ldoc, ldoc.root, "loaded_libraries")
+            StringBuilder lsb = StringBuilder.new()
+            lsb.push_str("{{\"schema\":1,\"loaded_libraries\":[")
+            usize li = 0usize
+            usize lo = 0usize
+            while(li < ldoc.array_len(llibs) and li < 128usize):
+                match(ldoc.array_get(llibs, li)):
+                    case Option.Some(row):
+                        str sn = json_get_str_or(ldoc, row, "soname", "")
+                        if(sn.len() > 0usize and starts_with(sn, "lib") and not contains(sn, "/") and not contains(sn, "..")):
+                            if(lo > 0usize):
+                                lsb.push_byte(44u8)
+                            lo += 1usize
+                            JsonWriter ljw = JsonWriter.new()
+                            ljw.begin_object()
+                            ljw.key("resolved")
+                            ljw.val_bool(json_get_bool_or(ldoc, row, "resolved", false))
+                            str lsha = json_get_str_or(ldoc, row, "sha256", "")
+                            if(is_valid_hex_lower(lsha, 64usize)):
+                                ljw.key("sha256")
+                                ljw.val_str(lsha)
+                            i64 lsz = json_get_i64_or(ldoc, row, "size_bytes", -1i64)
+                            if(lsz >= 0i64):
+                                ljw.key("size_bytes")
+                                ljw.val_i64(lsz)
+                            ljw.key("soname")
+                            ljw.val_str(sn)
+                            ljw.end_object()
+                            lsb.push_str(ljw.finish())
+                    case Option.None:
+                        break
+                li += 1usize
+            lsb.push_str("]}}\n")
+            lock_txt = lsb.to_str()
+        case Result.Err(_):
+            int _el = 0
     str ev_txt = entry_str_from_store(store, "events.json", "[]\n")
     str desc_txt = entry_str_from_store(store, "description.txt", "")
     str red_txt = entry_str_from_store(store, "redactions.json", "{{}}\n")

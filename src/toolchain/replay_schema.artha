@@ -3,6 +3,7 @@ import artha.core.option
 import artha.string
 import artha.json
 import util
+import privacy_policy
 
 pub fn usize field(JsonDoc d, usize parent, str key):
     match(d.object_get(parent, key)):
@@ -104,25 +105,7 @@ fn bool body_ok(JsonDoc d, usize n):
     return (state == "none" or state == "excluded") and shape(d, n, "length state")
 
 pub fn bool private_data(JsonDoc d, usize n):
-    StrList forbidden = split_ws_list("hostname user username serial serial_number uuid machine_id mac mac_address env environment_variables home cwd")
-    StrList keys = json_object_keys(d, n)
-    usize i = 0usize
-    while(i < keys.len()):
-        str key = keys.get(i)
-        if(forbidden.contains(to_ascii_lower(key)) or private_data(d, field(d, n, key))):
-            return true
-        i += 1usize
-    i = 0usize
-    while(i < d.array_len(n)):
-        if(private_data(d, item(d, n, i))):
-            return true
-        i += 1usize
-    match(d.as_str(n)):
-        case Option.Some(s):
-            return contains(s, "/home/") or contains(s, "/root/") or contains(s, "/Users/")
-        case Option.None:
-            return false
-    return false
+    return has_prohibited_data(d, n)
 
 pub fn Result[(), str] validate_payload(JsonDoc d):
     usize r = d.root
@@ -135,7 +118,7 @@ pub fn Result[(), str] validate_payload(JsonDoc d):
                 int _ok = 0
             default:
                 return Result::[(), str].Err("invalid environment")
-        StrList allowed = split_ws_list("schema application dependencies hardware")
+        StrList allowed = split_ws_list("schema application dependencies privacy_policy")
         StrList ks = json_object_keys(d, env)
         usize j = 0usize
         while(j < ks.len()):
@@ -143,7 +126,7 @@ pub fn Result[(), str] validate_payload(JsonDoc d):
                 return Result::[(), str].Err("unexpected environment field")
             j += 1usize
         if(d.stringify(env).len() > 262144usize or private_data(d, env)):
-            return Result::[(), str].Err("oversized or private environment")
+            return Result::[(), str].Err("oversized or prohibited environment field")
     if(not shape(d, r, keys)):
         return Result::[(), str].Err("unexpected or missing bundle fields")
     usize b = field(d, r, "build")

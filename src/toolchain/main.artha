@@ -17,6 +17,7 @@ import live
 import shield
 import doctor
 import replay
+import privacy_policy
 import runner
 import inspector
 import transport
@@ -1030,6 +1031,13 @@ fn int main():
     if(argc < 2):
         print_help()
         return 2
+    i32 pi = 1
+    while(pi < argc):
+        str pa = get_arg(pi)
+        if(is_prohibited_cli_flag(pa)):
+            output("error: refused flag '{pa}': cannot weaken immutable-strict-v1 privacy policy")
+            return 2
+        pi += 1
     str cmd = get_arg(1)
     if(cmd == "--help" or cmd == "-h" or cmd == "help"):
         print_help()

@@ -104,14 +104,15 @@ def main() -> int:
         }
         r3 = make_aurbug(w / "s3", env_override=unsup_env)
         p3 = json.loads(run([CLI, "replay", "plan", r3], env=env_cache))
-        by_field = {row["field"]: row["status"] for row in p3["comparisons"]}
-        assert by_field["architecture"] == "Mismatched"
-        assert by_field["os_id"] == "Mismatched"
-        assert by_field["kernel"] == "Approximated"
-        assert by_field["cpu_model"] == "Approximated"
+        assert p3["privacy_policy"] == "immutable-strict-v1"
+        assert "hardware" not in p3["recorded_env"]
+        assert "hardware" not in p3["current_env"]
+        assert "Apple M3" not in json.dumps(p3)
+        assert "14.1-RELEASE" not in json.dumps(p3)
+        assert "ja_JP.UTF-8" not in json.dumps(p3)
+        assert "Asia/Tokyo" not in json.dumps(p3)
         assert p3["backends"]["vm_backend"]["status"] == "DEFERRED"
-        assert any("architecture" in lim for lim in p3["limitations"])
-        print("[ok] scenario 3: unsupported OS/arch/hardware reported honestly with VM backend DEFERRED")
+        print("[ok] scenario 3: legacy prohibited OS/arch/hardware/locale fields stripped under immutable-strict-v1")
 
         # Scenario 4: Prepare .aurbug reconstruction package + verify manifest + cold vs cached plan timing
         t_cold0 = time.perf_counter()
@@ -135,15 +136,17 @@ def main() -> int:
         assert (w / "cache/aurora/reconstruct" / p1["cache_key"] / "reconstruction.json").is_file()
         print(f"[ok] scenario 4: .aurbug package, INCONCLUSIVE honest verdict, cache invalidation (cold={cold_ms:.1f}ms warm={warm_ms:.1f}ms)")
 
-        # Scenario 5: Real environment snapshot fields (governor/pressure/gpu/locale/timezone/rlimits)
+        # Scenario 5: Privacy-by-construction snapshot (no hardware/kernel/memory/locale/timezone/hostname/paths)
         real_r = make_aurbug(w / "s_real")
         entries_real = bugreport.decode(real_r.read_bytes())
         env_real = json.loads(entries_real["environment.json"])
-        assert "locale" in env_real["application"] or "rlimits" in env_real["application"]
-        assert "cpu" in env_real["hardware"] and "os" in env_real["hardware"] and "memory" in env_real["hardware"]
-        assert "hostname" not in json.dumps(env_real).lower()
-        assert "/home/" not in json.dumps(env_real)
-        print(f"[ok] scenario 5: extended snapshot collected cleanly (report={real_r.stat().st_size} bytes, privacy clean)")
+        assert env_real["privacy_policy"] == "immutable-strict-v1"
+        assert "hardware" not in env_real
+        assert "application" in env_real and "dependencies" in env_real
+        env_dump = json.dumps(env_real).lower()
+        for bad in ["hostname", "kernel", "cpuinfo", "total_bytes", "swap_total_bytes", "loadavg", "uptime_s", "locale", "timezone", "location", "/home/", "/root/"]:
+            assert bad not in env_dump, bad
+        print(f"[ok] scenario 5: privacy-by-construction snapshot clean (report={real_r.stat().st_size} bytes)")
 
         # Scenario 6: Adversarial URL / command embedded in report description is never fetched or run
         marker = w / "should_not_exist"

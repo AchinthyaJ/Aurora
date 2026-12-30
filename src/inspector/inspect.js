@@ -280,7 +280,8 @@
     const subParts = [];
     if (bundle.file_name) subParts.push(safeStr(bundle.file_name, 128));
     if (isNum(bundle.bytes)) subParts.push(fmtBytes(bundle.bytes));
-    if (fusion && fusion.started_utc) subParts.push(safeStr(fusion.started_utc, 32).replace('T', ' ').replace('Z', ' UTC'));
+    if (fusion && isNum(fusion.duration_s)) subParts.push('Duration ' + fusion.duration_s.toFixed(1) + ' s');
+    subParts.push('Privacy: immutable-strict-v1');
     byId('bundle-subtitle').textContent = subParts.join(' · ') || 'Bug report viewer';
 
     // Friendly tabs
@@ -367,22 +368,16 @@
       if (failureEvents.length > 8) failEl.append(el('p', 'muted small', '+ ' + (failureEvents.length - 8) + ' more in Activity tab.'));
     }
 
-    // At a glance (never substitute local PC values)
+    // At a glance (immutable-strict-v1: never display or substitute prohibited hardware/OS/clock fields)
     const snapDl = byId('overview-snapshot');
-    const hw = env.hardware || {};
-    const os = hw.os || {};
-    const cpu = hw.cpu || {};
-    const mem = hw.memory || {};
     const app = env.application || {};
     addKv(snapDl, 'App', (app.name || 'Not recorded') + (app.profile ? ' (' + app.profile + ' build)' : ''));
-    addKv(snapDl, 'System', (os.pretty_name || os.id || 'Not recorded') + (os.kernel ? ' · kernel ' + os.kernel : ''));
-    addKv(snapDl, 'Processor', (cpu.model || 'Not recorded') + (isNum(cpu.logical_cpus) ? ' (' + cpu.logical_cpus + ' threads)' : ''));
-    addKv(snapDl, 'Memory', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) + (isNum(mem.available_bytes) ? ' (' + fmtBytes(mem.available_bytes) + ' free)' : '') : 'Not recorded');
-    addKv(snapDl, 'Display', os.display_server || (fusion && fusion.display_backend) || 'Not recorded');
+    addKv(snapDl, 'Privacy policy', env.privacy_policy || 'immutable-strict-v1', true);
+    addKv(snapDl, 'Display', app.display_server || (fusion && fusion.display_backend) || 'Not recorded');
     if (fusion) {
       addKv(snapDl, 'Window engine', 'GTK ' + (fusion.gtk_version || '?') + ' / WebKit ' + (fusion.webkit_version || '?'));
-      if (fusion.window) addKv(snapDl, 'Window size', fusion.window.width + '×' + fusion.window.height);
-      addKv(snapDl, 'Recorded on', fusion.started_utc ? fusion.started_utc.replace('T', ' ').replace('Z', ' UTC') : 'Not recorded');
+      if (fusion.window) addKv(snapDl, 'Window size', fusion.window.width + '×' + fusion.window.height + (fusion.window.scale_factor > 1 ? ' (' + fusion.window.scale_factor + 'x)' : ''));
+      if (isNum(fusion.duration_s)) addKv(snapDl, 'Recording duration', fusion.duration_s.toFixed(1) + ' sec');
     }
 
     activeStartupDrawer = function () {
@@ -671,40 +666,17 @@
       const dl = el('dl', 'kv-grid'); c.append(h, dl); envCards.append(c);
       return { card: c, dl };
     }
-    const osCard = makeEnvCard('Operating system');
-    addKv(osCard.dl, 'System', os.pretty_name || os.id);
-    addKv(osCard.dl, 'Version', os.id ? (os.id + (os.version_id && os.version_id !== 'UNKNOWN' ? ' ' + os.version_id : '')) : null);
-    addKv(osCard.dl, 'Kernel', os.kernel && os.kernel !== 'UNKNOWN' ? os.kernel : null, true);
-    addKv(osCard.dl, 'Display system', os.display_server && os.display_server !== 'UNKNOWN' ? os.display_server : null);
-    if (isNum(os.uptime_s)) addKv(osCard.dl, 'PC uptime', fmtDurSec(os.uptime_s));
-    if (hw.loadavg) addKv(osCard.dl, 'System load (1 / 5 / 15m)', hw.loadavg, true);
-
-    const hwCard = makeEnvCard('Hardware');
-    addKv(hwCard.dl, 'Processor', cpu.model && cpu.model !== 'UNKNOWN' ? cpu.model : null);
-    addKv(hwCard.dl, 'Chip type', cpu.architecture);
-    addKv(hwCard.dl, 'Cores (virtual / real)', (cpu.logical_cpus ?? '—') + ' / ' + (cpu.physical_cores ?? '—'));
-    addKv(hwCard.dl, 'Memory total', isNum(mem.total_bytes) ? fmtBytes(mem.total_bytes) : null);
-    if (isNum(mem.available_bytes)) addKv(hwCard.dl, 'Memory free', fmtBytes(mem.available_bytes));
-    if (isNum(mem.swap_total_bytes)) addKv(hwCard.dl, 'Swap (free / total)', fmtBytes(mem.swap_free_bytes) + ' / ' + fmtBytes(mem.swap_total_bytes));
-    if (isNum(mem.total_bytes) && mem.total_bytes > 0 && isNum(mem.available_bytes)) {
-      const prog = el('progress', 'mem-bar');
-      prog.max = mem.total_bytes;
-      prog.value = Math.max(0, mem.total_bytes - mem.available_bytes);
-      hwCard.card.append(prog);
-      hwCard.card.append(el('div', 'muted small', fmtBytes(mem.total_bytes - mem.available_bytes) + ' of ' + fmtBytes(mem.total_bytes) + ' memory in use when recorded'));
-    }
-    if (Array.isArray(cpu.features) && cpu.features.length) {
-      const fc = el('div', 'chips chips-static');
-      for (const f of cpu.features) fc.append(el('span', 'chip-static', safeStr(f, 32)));
-      hwCard.card.append(fc);
-    }
+    const privCard = makeEnvCard('Privacy enforcement');
+    addKv(privCard.dl, 'Policy', env.privacy_policy || 'immutable-strict-v1', true);
+    addKv(privCard.dl, 'Hardware / OS / Kernel', 'Excluded by policy');
+    addKv(privCard.dl, 'Absolute timestamps', 'Excluded by policy');
+    if (env.legacy_stripped) addKv(privCard.dl, 'Legacy prohibited fields', 'Stripped on open');
 
     const appCard = makeEnvCard('App & build');
     addKv(appCard.dl, 'Name', app.name && app.name !== 'UNKNOWN' ? app.name : null);
     addKv(appCard.dl, 'Build type', app.profile && app.profile !== 'UNKNOWN' ? app.profile : null);
+    addKv(appCard.dl, 'Display system', app.display_server && app.display_server !== 'UNKNOWN' ? app.display_server : null);
     addKv(appCard.dl, 'Aurora version', app.aurora_version && app.aurora_version !== 'UNKNOWN' ? app.aurora_version : null, true);
-    if (app.arthac && app.arthac !== 'UNKNOWN') addKv(appCard.dl, 'Compiler', app.arthac, true);
-    if (app.git_revision && app.git_revision !== 'UNKNOWN') addKv(appCard.dl, 'Code revision', app.git_revision, true);
     if (app.build_fingerprint && app.build_fingerprint !== 'UNKNOWN') addKv(appCard.dl, 'Build fingerprint', app.build_fingerprint, true);
 
     const bin = env.dependencies && env.dependencies.binary && typeof env.dependencies.binary === 'object' ? env.dependencies.binary : null;
@@ -713,9 +685,6 @@
       addKv(binCard.dl, 'Fingerprint (SHA-256)', bin.sha256, true);
       if (bin.build_id) addKv(binCard.dl, 'Build ID', bin.build_id, true);
       if (isNum(bin.size_bytes)) addKv(binCard.dl, 'File size', fmtBytes(bin.size_bytes));
-      if (bin.elf && typeof bin.elf === 'object') {
-        addKv(binCard.dl, 'Format', (bin.elf.class || '') + ' · ' + (bin.elf.type || '') + ' · ' + (bin.elf.machine || ''));
-      }
     }
     if (fusion) {
       const fc = makeEnvCard('Window & engine');
@@ -729,14 +698,11 @@
         addKv(fc.dl, 'Full screen / Maximized', friendlyYesNo(w.fullscreen) + ' / ' + friendlyYesNo(w.maximized));
         addKv(fc.dl, 'Frameless window', friendlyYesNo(w.borderless));
       }
-      if (fusion.screen && fusion.screen.width > 0) {
-        addKv(fc.dl, 'Screen size', fusion.screen.width + '×' + fusion.screen.height + (fusion.screen.scale_factor > 1 ? ' (' + fusion.screen.scale_factor + 'x)' : ''));
-      }
       if (isNum(fusion.capabilities_count)) addKv(fc.dl, 'Allowed app actions', String(fusion.capabilities_count));
       if (fusion.replay) addKv(fc.dl, 'Hidden screenshot areas', String(fusion.replay.masked_regions_count ?? 0));
-      addKv(fc.dl, 'Started', fusion.started_utc ? fusion.started_utc.replace('T', ' ').replace('Z', ' UTC') : null);
-      addKv(fc.dl, 'Ended', fusion.stopped_utc ? fusion.stopped_utc.replace('T', ' ').replace('Z', ' UTC') : null);
+      if (isNum(fusion.duration_s)) addKv(fc.dl, 'Duration', fusion.duration_s.toFixed(1) + ' sec');
       addKv(fc.dl, 'Why recording stopped', fusion.stop_reason);
+      if (fusion.legacy_fields_stripped) addKv(fc.dl, 'Legacy prohibited fields', 'Stripped on open');
     }
     byId('environment-raw').textContent = JSON.stringify(env, null, 2);
 

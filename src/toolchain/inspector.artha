@@ -15,6 +15,7 @@ import replay_schema
 import pngsafe
 import bugreport
 import reconstruct
+import privacy_policy
 
 fn Result[Vec[u8],str] load_binary(str path, u64 limit):
     if(not bounded_regular(path,limit)):
@@ -61,9 +62,45 @@ pub fn Result[str,str] build_inspector_payload(BugEntryStore store, str source_p
     JsonDoc edoc = try document(events)
     if(not array_ok(edoc,edoc.root,1000usize)):
         return Result::[str,str].Err("invalid event list")
-    str env = try entry(store,"environment.json","{{}}")
+    str env_raw = try entry(store,"environment.json","{{}}")
+    str env = sanitize_legacy_env_json(env_raw)
     JsonDoc envdoc = try document(env)
-    str lock = try entry(store,"dependencies.lock","{{}}")
+    str lock_raw = try entry(store,"dependencies.lock","{{}}")
+    JsonDoc deps_raw = try document(lock_raw)
+    usize raw_libs = field(deps_raw,deps_raw.root,"loaded_libraries")
+    StringBuilder lsb = StringBuilder.new()
+    lsb.push_str("{{\"schema\":1,\"loaded_libraries\":[")
+    usize lli = 0usize
+    usize ll_out = 0usize
+    while(lli < deps_raw.array_len(raw_libs) and lli < 128usize):
+        match(deps_raw.array_get(raw_libs, lli)):
+            case Option.Some(row):
+                str sn = json_get_str_or(deps_raw, row, "soname", "")
+                if(sn.len() > 0usize and starts_with(sn, "lib") and not contains(sn, "/") and not contains(sn, "..")):
+                    if(ll_out > 0usize):
+                        lsb.push_byte(44u8)
+                    ll_out += 1usize
+                    JsonWriter ljw = JsonWriter.new()
+                    ljw.begin_object()
+                    ljw.key("resolved")
+                    ljw.val_bool(json_get_bool_or(deps_raw, row, "resolved", false))
+                    str lsha = json_get_str_or(deps_raw, row, "sha256", "")
+                    if(is_valid_hex_lower(lsha, 64usize)):
+                        ljw.key("sha256")
+                        ljw.val_str(lsha)
+                    i64 lsz = json_get_i64_or(deps_raw, row, "size_bytes", -1i64)
+                    if(lsz >= 0i64):
+                        ljw.key("size_bytes")
+                        ljw.val_i64(lsz)
+                    ljw.key("soname")
+                    ljw.val_str(sn)
+                    ljw.end_object()
+                    lsb.push_str(ljw.finish())
+            case Option.None:
+                break
+        lli += 1usize
+    lsb.push_str("]}}")
+    str lock = lsb.to_str()
     JsonDoc deps = try document(lock)
     usize loaded_libs = field(deps,deps.root,"loaded_libraries")
     str comp = compare_libraries(deps,loaded_libs)
@@ -76,8 +113,38 @@ pub fn Result[str,str] build_inspector_payload(BugEntryStore store, str source_p
             recon_json = "{{}}"
     str resources = try entry(store,"resources.json","{{}}")
     JsonDoc samples = try document(resources)
-    str report = try entry(store,"report.json","{{}}")
-    JsonDoc meta = try document(report)
+    str report_raw = try entry(store,"report.json","{{}}")
+    JsonDoc meta = try document(report_raw)
+    str report = clone_str(report_raw)
+    usize fus_idx = field(meta, meta.root, "fusion")
+    if(fus_idx != meta.nodes.len):
+        str safe_fus = sanitize_fusion_meta_json(meta.stringify(fus_idx))
+        StringBuilder rsb = StringBuilder.new()
+        rsb.push_byte(123u8)
+        StrList rks = json_object_keys(meta, meta.root)
+        usize rki = 0usize
+        bool first_rk = true
+        while(rki < rks.len()):
+            str rk = rks.get(rki)
+            rki += 1usize
+            if(rk == "fusion"):
+                continue
+            match(meta.object_get(meta.root, rk)):
+                case Option.Some(rv):
+                    if(not first_rk):
+                        rsb.push_byte(44u8)
+                    first_rk = false
+                    rsb.push_str(escape_json_str(rk))
+                    rsb.push_byte(58u8)
+                    rsb.push_str(meta.stringify(rv))
+                case Option.None:
+                    int _nr = 0
+        if(not first_rk):
+            rsb.push_byte(44u8)
+        rsb.push_str("\"fusion\":")
+        rsb.push_str(safe_fus)
+        rsb.push_byte(125u8)
+        report = rsb.to_str()
     str redactions = try entry(store,"redactions.json","{{}}")
     JsonDoc reddoc = try document(redactions)
     i64 dropped = json_get_i64_or(meta,meta.root,"dropped_events",0i64)

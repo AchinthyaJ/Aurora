@@ -29,13 +29,17 @@ static double now_ms(void) {
 }
 
 static int valid_kind(const char *s) {
-    size_t n = 0;
+    static const char *const allowed[] = {
+        "recording", "window_state", "window_resize", "page_load", "asset", "navigation",
+        "ipc", "settings", "screenshot", "js_error", "promise_rejection", "ui_click",
+        "ui_change", "application_crash", "application_shutdown", "web_process",
+        "allocation_failure", "error", "lifecycle"
+    };
     if (!s) return 0;
-    for (; s[n]; n++) {
-        char c = s[n];
-        if (!((c >= 'a' && c <= 'z') || c == '_')) return 0;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(s, allowed[i]) == 0) return 1;
     }
-    return n >= 1 && n <= EVENT_KIND_MAX;
+    return 0;
 }
 
 static int valid_status(const char *s) {
@@ -46,7 +50,7 @@ static int valid_status(const char *s) {
     return 0;
 }
 
-/* Keeps printable ASCII, drops quotes, backslashes and control bytes, so the line is valid JSON. */
+/* Keeps printable ASCII, drops quotes, backslashes and control bytes, and scrubs personal path prefixes. */
 static void sanitise_detail(const char *in, char *out, size_t cap) {
     size_t o = 0;
     for (size_t i = 0; in && in[i] && o + 1 < cap && i < EVENT_DETAIL_MAX; i++) {
@@ -57,6 +61,9 @@ static void sanitise_detail(const char *in, char *out, size_t cap) {
         out[o++] = (char)c;
     }
     out[o] = '\0';
+    if (strstr(out, "/home/") || strstr(out, "/root/") || strstr(out, "/Users/") || strstr(out, "/var/home/")) {
+        snprintf(out, cap, "[redacted-path]");
+    }
 }
 
 static int safe_root(const char *root) {
@@ -92,7 +99,7 @@ int32_t aurora_replay_session_open(const AuroraReplayConfig *cfg, AuroraReplaySe
 
     char events_path[600];
     snprintf(events_path, sizeof(events_path), "%s/%s", tmpl, SESSION_FILE);
-    int fd = open(events_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = open(events_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         rmdir(tmpl);
         return AURORA_REPLAY_ERR_IO;
@@ -523,34 +530,11 @@ int32_t aurora_replay_export(const AuroraReplayConfig *cfg, AuroraReplaySession 
     return aurora_replay_export_run(cfg, s->dir, s->dropped_events, s->refused_shots, include_shots, out, cap);
 }
 
-/* Runs replay_send (native helper when helper_python is NULL, or Python script when set).
- * Refused unless auto_send is on and the URL was validated. */
+/* Automatic report transmission is permanently disabled by immutable-strict-v1 privacy policy. */
 int32_t aurora_replay_send_run(const AuroraReplayConfig *cfg, const char *bundle_path) {
-    if (!cfg || !cfg->auto_send || !cfg->report_url || !cfg->send_script || !bundle_path ||
-        bundle_path[0] != '/') {
-        return AURORA_REPLAY_ERR_INVALID_ARG;
-    }
-    pid_t pid = fork();
-    if (pid < 0) return AURORA_REPLAY_ERR_IO;
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-        }
-        if (cfg->helper_python && cfg->helper_python[0] != '\0') {
-            execl(cfg->helper_python, cfg->helper_python, "-I", cfg->send_script,
-                  "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
-        } else {
-            execl(cfg->send_script, cfg->send_script,
-                  "send", "--bundle", bundle_path, "--url", cfg->report_url, (char *)NULL);
-        }
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? AURORA_REPLAY_OK : AURORA_REPLAY_ERR_REFUSED;
+    (void)cfg;
+    (void)bundle_path;
+    return AURORA_REPLAY_ERR_REFUSED;
 }
 
 void aurora_replay_session_stop(AuroraReplaySession *s) {

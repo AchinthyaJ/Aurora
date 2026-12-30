@@ -13,6 +13,7 @@ import pngsafe
 import bugreport
 import envsnap
 import replay_schema
+import privacy_policy
 
 extern "C":
     fn i32 getppid()
@@ -203,8 +204,14 @@ fn Result[str, str] read_session_meta(str session_dir):
             if(json_get_i64_or(doc, doc.root, "schema", -1i64) != 1i64):
                 return Result::[str, str].Err("unsupported session metadata schema")
             if(private_data(doc, doc.root)):
-                return Result::[str, str].Err("session metadata contains forbidden private fields")
-            return Result::[str, str].Ok(doc.stringify(doc.root))
+                return Result::[str, str].Err("session metadata contains prohibited private fields")
+            StrList mks = json_object_keys(doc, doc.root)
+            usize mi = 0usize
+            while(mi < mks.len()):
+                if(not is_allowed_session_meta_key(mks.get(mi))):
+                    return Result::[str, str].Err("session metadata contains non-allowlisted key")
+                mi += 1usize
+            return Result::[str, str].Ok(sanitize_fusion_meta_json(raw))
     return Result::[str, str].Ok("")
 
 fn str build_event_summary(str events_json):
@@ -280,7 +287,7 @@ fn bool is_shot_file_name(str name):
     return is_ascii_digit(bs[5usize]) and is_ascii_digit(bs[6usize]) and is_ascii_digit(bs[7usize])
 
 fn bool valid_status(str s):
-    return s == "STARTED" or s == "COMPLETED" or s == "FAILED" or s == "TIMED_OUT" or s == "INTERRUPTED" or s == "UNKNOWN"
+    return is_allowed_event_status(s)
 
 fn bool valid_event_id(str s):
     if(s.len() != 9usize or not starts_with(s, "ev-")):
@@ -294,19 +301,10 @@ fn bool valid_event_id(str s):
     return true
 
 fn bool valid_kind(str s):
-    if(s.len() == 0usize or s.len() > 32usize):
-        return false
-    Slice[u8] bs = s.as_slice()
-    usize i = 0usize
-    while(i < bs.length):
-        u8 c = bs[i]
-        if(not ((c >= 97u8 and c <= 122u8) or c == 95u8)):
-            return false
-        i += 1usize
-    return true
+    return is_allowed_event_kind(s)
 
 fn bool valid_detail(str s):
-    if(s.len() > 200usize):
+    if(s.len() > 200usize or contains_personal_path(s)):
         return false
     Slice[u8] bs = s.as_slice()
     usize i = 0usize
@@ -549,7 +547,8 @@ fn int main():
             case Result.Err(_):
                 int _em = 0
     bool shots_inc_b = include_shots and shot_names.len() > 0usize
-    str redactions = "{{\"policy\":\"screenshots are the application window only; sensitive regions were masked at capture\",\"screenshots_included\":{shots_inc_b},\"screenshots_captured\":{captured_shots},\"screenshots_refused\":{refused},\"masked_regions_count\":{masked_regions_count},\"dropped_events\":{dropped},\"excluded_categories\":[\"cookies_and_auth\",\"http_traffic\",\"ipc_payloads\",\"console_text\",\"environment_variables\",\"user_identifiers\",\"non_system_paths\"]}}"
+    bool has_desc = desc.len() > 0usize
+    str redactions = "{{\"privacy_policy\":\"immutable-strict-v1\",\"policy\":\"allowlisted application diagnostics only; sensitive regions masked and PNG metadata stripped; no system hardware, OS kernel, credentials, or absolute timestamps collected\",\"screenshots_included\":{shots_inc_b},\"screenshots_captured\":{captured_shots},\"screenshots_refused\":{refused},\"masked_regions_count\":{masked_regions_count},\"user_authored_description\":{has_desc},\"dropped_events\":{dropped},\"excluded_categories\":" + prohibited_categories_json() + "}}"
     str resources = resource_samples(sdir)
     str res_summary = "{{}}"
     match(parse(resources)):

@@ -8,6 +8,7 @@ import artha.fs
 import artha.path
 import artha.toml
 import util
+import privacy_policy
 
 pub struct PermissionsConfig:
     pub StrList filesystem_read
@@ -479,8 +480,11 @@ fn Result[(), str] policy_types(TomlDoc doc):
                     return Result::[(), str].Err("missing {t}.{key}")
                 case Option.Some(v):
                     idx = v
-            if(t == "replay" and not split_ws_list("enabled auto_upload auto_send report_url sensitive_regions allow_bug_description allow_user_remapping capture_screenshots debug_shortcut screenshot_shortcut").contains(key)):
-                return Result::[(), str].Err("unknown replay option {key}")
+            if(t == "replay"):
+                if(is_prohibited_config_key(key)):
+                    return Result::[(), str].Err("refused [replay] option '{key}': cannot weaken immutable-strict-v1 privacy policy")
+                if(not split_ws_list("enabled auto_upload auto_send report_url sensitive_regions allow_bug_description allow_user_remapping capture_screenshots debug_shortcut screenshot_shortcut").contains(key)):
+                    return Result::[(), str].Err("unknown replay option {key}")
             if(split_ws_list("process enabled auto_upload auto_send allow_bug_description allow_user_remapping capture_screenshots borderless resizable rounded_corners start_fullscreen minify_assets embed_assets").contains(key)):
                 match(doc.as_bool(idx)):
                     case Option.None:

@@ -324,12 +324,12 @@ pub fn Result[BugEntryStore, str] decode_aurbug(Slice[u8] data):
 pub fn str render_bugreport_html(str description, str events_json, StrList shots, str redactions_json):
     StringBuilder sb = StringBuilder.new()
     sb.push_str("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>")
-    sb.push_str("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">")
+    sb.push_str("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\">")
     sb.push_str("<title>Problem report</title><style>body{{font-family:system-ui,sans-serif;margin:2rem;max-width:960px}}")
     sb.push_str("table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ccc;padding:.3rem;text-align:left;vertical-align:top}}")
     sb.push_str("pre{{white-space:pre-wrap}}.muted{{color:#666}}</style></head><body>")
-    sb.push_str("<h1>Problem report</h1><p class='muted'>Generated offline. Nothing was uploaded.</p>")
-    sb.push_str("<h2>Description</h2>")
+    sb.push_str("<h1>Problem report</h1><p class='muted'>Generated offline under immutable-strict-v1 privacy policy. Nothing was uploaded.</p>")
+    sb.push_str("<h2>User-authored attachment (description)</h2>")
     if(description.len() > 0usize):
         sb.push_str("<pre>{escape_html(description)}</pre>")
     else:
