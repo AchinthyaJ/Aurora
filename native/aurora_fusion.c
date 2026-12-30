@@ -1480,6 +1480,24 @@ static gboolean on_auto_close_timer(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
+static volatile sig_atomic_t g_dev_reload_requested = 0;
+
+static void on_dev_reload_signal(int sig) {
+    (void)sig;
+    g_dev_reload_requested = 1;
+}
+
+static gboolean on_dev_reload_tick(gpointer user_data) {
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (g_dev_reload_requested) {
+        g_dev_reload_requested = 0;
+        if (rt->webview) {
+            webkit_web_view_reload_bypass_cache(rt->webview);
+        }
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraFusionDesktopOpts *opts,
                                     const AuroraReplayConfig *replay) {
     double t_start = aurora_fusion_monotonic_ms();
@@ -1639,9 +1657,20 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
     if (opts && opts->auto_close_ms > 0) {
         timer_id = g_timeout_add(opts->auto_close_ms, on_auto_close_timer, &rt);
     }
+    guint reload_timer_id = 0;
+    if (cfg->dev_mode) {
+        struct sigaction rsa;
+        memset(&rsa, 0, sizeof(rsa));
+        rsa.sa_handler = on_dev_reload_signal;
+        sigaction(SIGUSR1, &rsa, NULL);
+        reload_timer_id = g_timeout_add(150, on_dev_reload_tick, &rt);
+    }
 
     gtk_main();
 
+    if (reload_timer_id > 0 && g_main_context_find_source_by_id(NULL, reload_timer_id)) {
+        g_source_remove(reload_timer_id);
+    }
     if (timer_id > 0 && g_main_context_find_source_by_id(NULL, timer_id)) {
         g_source_remove(timer_id);
     }

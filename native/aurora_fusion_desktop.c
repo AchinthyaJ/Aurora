@@ -101,7 +101,7 @@ int main(void) {
         .width = AURORA_GEN_WIDTH,
         .height = AURORA_GEN_HEIGHT,
         .resizable = AURORA_GEN_RESIZABLE,
-        .dev_mode = 0,
+        .dev_mode = getenv("AURORA_DEV_MODE") && strcmp(getenv("AURORA_DEV_MODE"), "1") == 0,
         .allow_clipboard = 0,
         .allow_notifications = 0,
         .allowed_origins = origins,

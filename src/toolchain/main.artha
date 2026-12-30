@@ -196,20 +196,49 @@ fn str flag_value(str arg, str prefix):
         return substr_bytes(arg, prefix.len(), arg.len())
     return ""
 
-fn str project_snapshot_sig(str project_dir):
+fn bool is_ignored_watch_path(str fp):
+    return contains(fp, "/.aurora-cache/") or contains(fp, "/build/") or contains(fp, "/.git/")
+
+fn bool is_code_watch_file(str fp):
+    if(is_ignored_watch_path(fp)):
+        return false
+    if(ends_with(fp, ".artha") or ends_with(fp, ".toml")):
+        return true
+    if((contains(fp, "/templates/") or contains(fp, "/contracts/")) and (ends_with(fp, ".html") or ends_with(fp, ".toml") or ends_with(fp, ".json"))):
+        return true
+    return false
+
+fn bool is_asset_watch_file(str fp):
+    if(is_ignored_watch_path(fp)):
+        return false
+    if(not contains(fp, "/public/")):
+        return false
+    return ends_with(fp, ".js") or ends_with(fp, ".mjs") or ends_with(fp, ".html") or ends_with(fp, ".css") or ends_with(fp, ".svg") or ends_with(fp, ".json") or ends_with(fp, ".png") or ends_with(fp, ".webp")
+
+fn str project_sig_filtered(str project_dir, bool code_only, bool asset_only):
     StrList files = list_files_recursive(project_dir)
     StringBuilder sb = StringBuilder.new()
     usize i = 0usize
     while(i < files.len()):
         str fp = files.get(i)
         i += 1usize
-        if(ends_with(fp, ".js") or ends_with(fp, ".artha") or ends_with(fp, ".html") or ends_with(fp, ".toml") or ends_with(fp, ".css")):
+        bool take = false
+        if(code_only):
+            take = is_code_watch_file(fp)
+        elif(asset_only):
+            take = is_asset_watch_file(fp)
+        else:
+            take = is_code_watch_file(fp) or is_asset_watch_file(fp)
+        if(take):
             match(metadata(fp)):
                 case Result.Ok(md):
                     sb.push_str("{fp}:{md.mtime_sec}:{md.mtime_nsec}:{md.size}\n")
                 case Result.Err(_):
                     int _n = 0
     return sha256_hex_str(sb.to_str())
+
+fn str project_snapshot_sig(str project_dir):
+    return project_sig_filtered(project_dir, false, false)
 
 fn int cmd_build_cli(str repo_root, i32 argc):
     str project_arg = ""
@@ -522,23 +551,67 @@ fn int cmd_dev_cli(str repo_root, i32 argc):
             output("error: {e}")
             return 1
     if(desktop):
+        str dbin = ""
         match(build_desktop_launcher(repo_root, bres.bin_path, "dev", project)):
             case Result.Err(e):
                 output("error: {e}")
                 return 1
-            case Result.Ok(dbin):
-                Command dcmd = Command.new(dbin)
-                match(dcmd.spawn()):
-                    case Result.Ok(ch_val):
-                        Child ch = move ch_val
-                        match(ch.wait()):
-                            case Result.Ok(st):
+            case Result.Ok(b):
+                dbin = move b
+        if(not listen_for_stop()):
+            return 1
+        str last_code_sig = project_sig_filtered(project, true, false)
+        str last_asset_sig = project_sig_filtered(project, false, true)
+        Command dcmd = Command.new(dbin)
+        dcmd.env("AURORA_DEV_MODE", "1")
+        match(dcmd.spawn()):
+            case Result.Err(e):
+                output("error: {process_error_message(e)}")
+                return 1
+            case Result.Ok(ch_val):
+                Child ch = move ch_val
+                output("[aurora:dev] watching {project} (live reload enabled)")
+                loop:
+                    if(stopping()):
+                        stop_app(ch)
+                        return 0
+                    match(ch.wait_timeout(250)):
+                        case Result.Ok(st):
+                            if(not st.timed_out):
                                 return st.code
-                            case Result.Err(_):
-                                return 1
-                    case Result.Err(e):
-                        output("error: {process_error_message(e)}")
-                        return 1
+                        case Result.Err(_):
+                            return 1
+                    str code_sig = project_sig_filtered(project, true, false)
+                    str asset_sig = project_sig_filtered(project, false, true)
+                    if(code_sig != last_code_sig):
+                        last_code_sig = move code_sig
+                        last_asset_sig = move asset_sig
+                        output("[aurora:dev] code/config change detected, rebuilding desktop app...")
+                        match(build_project(repo_root, project, "dev", false, true, false, "")):
+                            case Result.Err(e):
+                                output("[aurora:dev] rebuild failed; keeping previous window open: {e}")
+                            case Result.Ok(nb):
+                                match(build_desktop_launcher(repo_root, nb.bin_path, "dev", project)):
+                                    case Result.Err(e):
+                                        output("[aurora:dev] desktop rebuild failed; keeping previous window open: {e}")
+                                    case Result.Ok(ndbin):
+                                        stop_app(ch)
+                                        Command ndcmd = Command.new(ndbin)
+                                        ndcmd.env("AURORA_DEV_MODE", "1")
+                                        match(ndcmd.spawn()):
+                                            case Result.Ok(nch):
+                                                ch = move nch
+                                            case Result.Err(_):
+                                                return 1
+                    elif(asset_sig != last_asset_sig):
+                        last_asset_sig = move asset_sig
+                        output("[aurora:dev] asset change detected, reloading window...")
+                        match(build_project(repo_root, project, "dev", false, true, false, "")):
+                            case Result.Err(e):
+                                output("[aurora:dev] asset refresh failed: {e}")
+                            case Result.Ok(_):
+                                ch.kill_group(10) // SIGUSR1: reload WebView bypassing cache
+        return 0
     if(not listen_for_stop()):
         return 1
     str last_sig = project_snapshot_sig(project)
