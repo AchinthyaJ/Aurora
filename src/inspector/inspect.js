@@ -44,6 +44,11 @@
     settings: 'Settings',
     screenshot: 'Screenshot',
     application_shutdown: 'App closed',
+    application_crash: 'App crash',
+    js_error: 'App error (JS)',
+    promise_rejection: 'Background error',
+    ui_click: 'Click',
+    ui_change: 'Input changed',
     lifecycle: 'App state',
   };
   const TREND_LABEL = {

@@ -1437,6 +1437,135 @@ static void on_aurora_uri_request(WebKitURISchemeRequest *request, gpointer user
     g_object_unref(stream);
 }
 
+/* Privacy-safe frontend telemetry injected ONLY when [replay] enabled = true.
+ * Never captures input values, element text, console text, URLs, or stack dumps. */
+static const char *AURORA_REPLAY_TELEMETRY_JS =
+    "(function(){"
+    "'use strict';"
+    "var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.aurora_replay;"
+    "if(!h)return;"
+    "function safe(s){return typeof s==='string'?s.replace(/[^a-zA-Z0-9_-]/g,'').slice(0,32):'';}"
+    "window.addEventListener('error',function(e){"
+    "var n=(e&&e.error&&e.error.name)?safe(e.error.name):'Error';"
+    "var ln=(e&&typeof e.lineno==='number')?(e.lineno|0):0;"
+    "var col=(e&&typeof e.colno==='number')?(e.colno|0):0;"
+    "h.postMessage({kind:'js_error',name:n||'Error',line:ln,col:col});"
+    "},true);"
+    "window.addEventListener('unhandledrejection',function(e){"
+    "var r=e&&e.reason;"
+    "var n=(r&&typeof r.name==='string')?safe(r.name):'UnhandledRejection';"
+    "h.postMessage({kind:'promise_rejection',name:n||'UnhandledRejection'});"
+    "});"
+    "document.addEventListener('click',function(e){"
+    "var t=e&&e.target;"
+    "if(!t||!t.closest)return;"
+    "var el=t.closest('button,a,[role=\"button\"],[role=\"tab\"],input,select,[data-instance]')||t;"
+    "h.postMessage({kind:'ui_click',tag:safe((el.tagName||'').toLowerCase()),id:safe(el.id||''),role:safe(el.getAttribute&&el.getAttribute('role')||'')});"
+    "},true);"
+    "document.addEventListener('change',function(e){"
+    "var el=e&&e.target;"
+    "if(!el)return;"
+    "h.postMessage({kind:'ui_change',tag:safe((el.tagName||'').toLowerCase()),id:safe(el.id||'')});"
+    "},true);"
+    "})();";
+
+static void sanitize_js_token(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in && in[i] && o + 1 < cap && i < 32; i++) {
+        char c = in[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out[o++] = c;
+        }
+    }
+    out[o] = '\0';
+}
+
+static void on_replay_telemetry_message(WebKitUserContentManager *mgr,
+                                        WebKitJavascriptResult *js_result,
+                                        gpointer user_data) {
+    (void)mgr;
+    FusionRuntime *rt = (FusionRuntime *)user_data;
+    if (!rt->replay_cfg || !rt->replay_cfg->enabled) return;
+    JSCValue *val = webkit_javascript_result_get_js_value(js_result);
+    if (!val || !jsc_value_is_object(val)) return;
+    JSCValue *kv = jsc_value_object_get_property(val, "kind");
+    if (!kv || !jsc_value_is_string(kv)) {
+        if (kv) g_object_unref(kv);
+        return;
+    }
+    gchar *kraw = jsc_value_to_string(kv);
+    g_object_unref(kv);
+    if (!kraw) return;
+
+    if (strcmp(kraw, "js_error") == 0) {
+        if (rt->replay.recording) {
+            JSCValue *nv = jsc_value_object_get_property(val, "name");
+            JSCValue *lv = jsc_value_object_get_property(val, "line");
+            JSCValue *cv = jsc_value_object_get_property(val, "col");
+            gchar *nraw = (nv && jsc_value_is_string(nv)) ? jsc_value_to_string(nv) : g_strdup("Error");
+            int line = (lv && jsc_value_is_number(lv)) ? jsc_value_to_int32(lv) : 0;
+            int col = (cv && jsc_value_is_number(cv)) ? jsc_value_to_int32(cv) : 0;
+            char name[40];
+            sanitize_js_token(nraw, name, sizeof(name));
+            char det[128];
+            snprintf(det, sizeof(det), "%s at line=%d col=%d", name[0] ? name : "Error", line, col);
+            aurora_replay_event(&rt->replay, "js_error", "FAILED", det);
+            g_free(nraw);
+            if (nv) g_object_unref(nv);
+            if (lv) g_object_unref(lv);
+            if (cv) g_object_unref(cv);
+        }
+    } else if (strcmp(kraw, "promise_rejection") == 0) {
+        if (rt->replay.recording) {
+            JSCValue *nv = jsc_value_object_get_property(val, "name");
+            gchar *nraw = (nv && jsc_value_is_string(nv)) ? jsc_value_to_string(nv) : g_strdup("UnhandledRejection");
+            char name[40];
+            sanitize_js_token(nraw, name, sizeof(name));
+            char det[96];
+            snprintf(det, sizeof(det), "unhandled %s", name[0] ? name : "Rejection");
+            aurora_replay_event(&rt->replay, "promise_rejection", "FAILED", det);
+            g_free(nraw);
+            if (nv) g_object_unref(nv);
+        }
+    } else if (strcmp(kraw, "ui_click") == 0 && rt->replay.recording) {
+        JSCValue *tv = jsc_value_object_get_property(val, "tag");
+        JSCValue *iv = jsc_value_object_get_property(val, "id");
+        JSCValue *rv = jsc_value_object_get_property(val, "role");
+        gchar *traw = (tv && jsc_value_is_string(tv)) ? jsc_value_to_string(tv) : g_strdup("");
+        gchar *iraw = (iv && jsc_value_is_string(iv)) ? jsc_value_to_string(iv) : g_strdup("");
+        gchar *rraw = (rv && jsc_value_is_string(rv)) ? jsc_value_to_string(rv) : g_strdup("");
+        char tag[40], id[40], role[40];
+        sanitize_js_token(traw, tag, sizeof(tag));
+        sanitize_js_token(iraw, id, sizeof(id));
+        sanitize_js_token(rraw, role, sizeof(role));
+        char det[160];
+        if (id[0]) snprintf(det, sizeof(det), "click tag=%s id=%s", tag[0] ? tag : "el", id);
+        else if (role[0]) snprintf(det, sizeof(det), "click tag=%s role=%s", tag[0] ? tag : "el", role);
+        else snprintf(det, sizeof(det), "click tag=%s", tag[0] ? tag : "el");
+        aurora_replay_event(&rt->replay, "ui_click", "COMPLETED", det);
+        g_free(traw); g_free(iraw); g_free(rraw);
+        if (tv) g_object_unref(tv);
+        if (iv) g_object_unref(iv);
+        if (rv) g_object_unref(rv);
+    } else if (strcmp(kraw, "ui_change") == 0 && rt->replay.recording) {
+        JSCValue *tv = jsc_value_object_get_property(val, "tag");
+        JSCValue *iv = jsc_value_object_get_property(val, "id");
+        gchar *traw = (tv && jsc_value_is_string(tv)) ? jsc_value_to_string(tv) : g_strdup("");
+        gchar *iraw = (iv && jsc_value_is_string(iv)) ? jsc_value_to_string(iv) : g_strdup("");
+        char tag[40], id[40];
+        sanitize_js_token(traw, tag, sizeof(tag));
+        sanitize_js_token(iraw, id, sizeof(id));
+        char det[128];
+        if (id[0]) snprintf(det, sizeof(det), "change tag=%s id=%s", tag[0] ? tag : "el", id);
+        else snprintf(det, sizeof(det), "change tag=%s", tag[0] ? tag : "el");
+        aurora_replay_event(&rt->replay, "ui_change", "COMPLETED", det);
+        g_free(traw); g_free(iraw);
+        if (tv) g_object_unref(tv);
+        if (iv) g_object_unref(iv);
+    }
+    g_free(kraw);
+}
+
 static void on_ipc_message(WebKitUserContentManager *mgr,
                            WebKitJavascriptResult *js_result,
                            gpointer user_data) {
@@ -1735,6 +1864,15 @@ int32_t aurora_fusion_run_recording(const AuroraFusionConfig *cfg, const AuroraF
         gtk_overlay_add_overlay(GTK_OVERLAY(overlay), label);
         gtk_widget_set_no_show_all(label, TRUE);
         rt.replay_label = label;
+        g_signal_connect(ucm, "script-message-received::aurora_replay", G_CALLBACK(on_replay_telemetry_message), &rt);
+        webkit_user_content_manager_register_script_message_handler(ucm, "aurora_replay");
+        WebKitUserScript *rscript = webkit_user_script_new(
+            AURORA_REPLAY_TELEMETRY_JS,
+            WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            NULL, NULL);
+        webkit_user_content_manager_add_script(ucm, rscript);
+        webkit_user_script_unref(rscript);
         g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), &rt);
         g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), &rt);
         g_signal_connect(window, "key-press-event", G_CALLBACK(on_replay_key_press), &rt);
