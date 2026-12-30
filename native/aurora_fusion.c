@@ -444,6 +444,7 @@ typedef struct {
     gint replay_last_w;
     gint replay_last_h;
     char replay_started_utc[32];
+    char replay_dest_path[PATH_MAX];
 } FusionRuntime;
 
 /* ---- Replay: application-window shortcuts, indicator and capture (ADR-020) ---- */
@@ -633,9 +634,141 @@ typedef struct {
     uint32_t dropped;
     uint32_t refused;
     int include_shots;
-    char path[700];
+    char dest[PATH_MAX];
+    char path[PATH_MAX];
+    int copy_failed;
     int32_t rc;
 } ExportJob;
+
+typedef struct {
+    GtkWindow *parent;
+    GtkEntry *entry;
+} SaveBrowseCtx;
+
+static int replay_copy_atomic_private(const char *src, const char *dst) {
+    if (!src || !dst || src[0] != '/' || dst[0] != '/') return -1;
+    struct stat st;
+    if (lstat(dst, &st) == 0 && (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
+    int in_fd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in_fd < 0) return -1;
+    if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(in_fd);
+        return -1;
+    }
+    char tmpl[PATH_MAX];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp-XXXXXX", dst);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmpl)) {
+        close(in_fd);
+        return -1;
+    }
+    int out_fd = mkstemp(tmpl);
+    if (out_fd < 0) {
+        close(in_fd);
+        return -1;
+    }
+    (void)fchmod(out_fd, 0600);
+    uint8_t buf[16384];
+    int ok = 1;
+    for (;;) {
+        ssize_t r = read(in_fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (r == 0) break;
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(out_fd, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+    close(in_fd);
+    if (ok && fsync(out_fd) != 0) ok = 0;
+    if (close(out_fd) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmpl);
+        return -1;
+    }
+    if (rename(tmpl, dst) != 0) {
+        unlink(tmpl);
+        return -1;
+    }
+    return 0;
+}
+
+static void replay_default_dest(FusionRuntime *rt, char *out, size_t cap) {
+    const char *dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    if (!dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) dir = g_get_home_dir();
+    if (!dir || !g_file_test(dir, G_FILE_TEST_IS_DIR)) dir = rt->replay.dir;
+    time_t now = time(NULL);
+    struct tm tmb;
+    char stamp[32];
+    if (gmtime_r(&now, &tmb)) {
+        snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d",
+                 tmb.tm_year + 1900, tmb.tm_mon + 1, tmb.tm_mday,
+                 tmb.tm_hour, tmb.tm_min, tmb.tm_sec);
+    } else {
+        snprintf(stamp, sizeof(stamp), "export");
+    }
+    snprintf(out, cap, "%s/aurora-report-%s.aurbug", dir, stamp);
+}
+
+static void on_replay_browse_save(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    SaveBrowseCtx *ctx = (SaveBrowseCtx *)user_data;
+    GtkWidget *fc = gtk_file_chooser_dialog_new(
+        "Save Bug Report",
+        ctx->parent,
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        "Cancel", GTK_RESPONSE_CANCEL,
+        "Select", GTK_RESPONSE_ACCEPT,
+        NULL);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(fc), TRUE);
+    GtkFileFilter *f_bug = gtk_file_filter_new();
+    gtk_file_filter_set_name(f_bug, "Aurora Bug Reports (*.aurbug)");
+    gtk_file_filter_add_pattern(f_bug, "*.aurbug");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(fc), f_bug);
+    GtkFileFilter *f_all = gtk_file_filter_new();
+    gtk_file_filter_set_name(f_all, "All files");
+    gtk_file_filter_add_pattern(f_all, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(fc), f_all);
+
+    const gchar *cur = gtk_entry_get_text(ctx->entry);
+    if (cur && cur[0] == '/') {
+        gchar *dname = g_path_get_dirname(cur);
+        gchar *bname = g_path_get_basename(cur);
+        if (dname && g_file_test(dname, G_FILE_TEST_IS_DIR)) {
+            gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(fc), dname);
+        }
+        if (bname && bname[0] != '\0') {
+            gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(fc), bname);
+        }
+        g_free(dname);
+        g_free(bname);
+    }
+
+    if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
+        gchar *chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(fc));
+        if (chosen) {
+            if (!g_str_has_suffix(chosen, ".aurbug")) {
+                gchar *with_ext = g_strconcat(chosen, ".aurbug", NULL);
+                gtk_entry_set_text(ctx->entry, with_ext);
+                g_free(with_ext);
+            } else {
+                gtk_entry_set_text(ctx->entry, chosen);
+            }
+            g_free(chosen);
+        }
+    }
+    gtk_widget_destroy(fc);
+}
 
 /* Non-blocking message to the user (the window keeps running). */
 static void replay_message(FusionRuntime *rt, GtkMessageType type, const char *text) {
@@ -653,6 +786,13 @@ static void export_thread(GTask *task, gpointer src, gpointer data, GCancellable
     ExportJob *job = data;
     job->rc = aurora_replay_export_run(job->cfg, job->dir, job->dropped, job->refused, job->include_shots,
                                        job->path, sizeof(job->path));
+    if (job->rc == AURORA_REPLAY_OK && job->dest[0] != '\0' && strcmp(job->dest, job->path) != 0) {
+        if (replay_copy_atomic_private(job->path, job->dest) == 0) {
+            snprintf(job->path, sizeof(job->path), "%s", job->dest);
+        } else {
+            job->copy_failed = 1;
+        }
+    }
     g_task_return_boolean(task, TRUE);
 }
 
@@ -662,6 +802,7 @@ static void replay_start_export(FusionRuntime *rt) {
     ExportJob *job = g_new0(ExportJob, 1);
     job->cfg = rt->replay_cfg;
     snprintf(job->dir, sizeof(job->dir), "%s", rt->replay.dir);
+    snprintf(job->dest, sizeof(job->dest), "%s", rt->replay_dest_path);
     job->dropped = rt->replay.dropped_events;
     job->refused = rt->replay.refused_shots;
     job->include_shots = rt->replay_include_shots;
@@ -681,8 +822,17 @@ static void export_done(GObject *src, GAsyncResult *res, gpointer user_data) {
                        "computer but nothing was packaged.");
         return;
     }
+    if (job->copy_failed) {
+        fprintf(stderr, "[aurora:replay] could not save to %s; report kept at %s\n", job->dest, job->path);
+        char text[PATH_MAX * 2 + 256];
+        snprintf(text, sizeof(text),
+                 "Could not save to:\n%s\n\nThe report was safely kept at:\n%s",
+                 job->dest, job->path);
+        replay_message(rt, GTK_MESSAGE_WARNING, text);
+        return;
+    }
     fprintf(stderr, "[aurora:replay] recording stopped; export ready at %s\n", job->path);
-    char text[900];
+    char text[PATH_MAX + 256];
     snprintf(text, sizeof(text), "Report saved:\n%s\n\nSend this file to the app's developer yourself. "
              "Nothing has been uploaded.", job->path);
     replay_message(rt, GTK_MESSAGE_INFO, text);
@@ -729,19 +879,45 @@ static int replay_ask_note(FusionRuntime *rt) {
     }
     GtkWidget *shots = gtk_check_button_new_with_label("Include screenshots in the report (off by default)");
     gtk_box_pack_start(GTK_BOX(box), shots, FALSE, FALSE, 6);
+
+    char default_dest[PATH_MAX];
+    replay_default_dest(rt, default_dest, sizeof(default_dest));
+    GtkWidget *dest_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *dest_label = gtk_label_new("Save to:");
+    GtkWidget *dest_entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(dest_entry), default_dest);
+    GtkWidget *browse_btn = gtk_button_new_with_label("Browse…");
+    SaveBrowseCtx browse_ctx = { .parent = GTK_WINDOW(dlg), .entry = GTK_ENTRY(dest_entry) };
+    g_signal_connect(browse_btn, "clicked", G_CALLBACK(on_replay_browse_save), &browse_ctx);
+    gtk_box_pack_start(GTK_BOX(dest_row), dest_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dest_row), dest_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(dest_row), browse_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), dest_row, FALSE, FALSE, 6);
+
     gtk_widget_show_all(dlg);
     if (rt->replay_cfg->disable_note) gtk_widget_hide(scroll);
     if (rt->replay_cfg->disable_shots) gtk_widget_hide(shots);
     gint response = gtk_dialog_run(GTK_DIALOG(dlg));
     int include = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(shots)) ? 1 : 0;
-    if (response == GTK_RESPONSE_OK && !rt->replay_cfg->disable_note) {
-        GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
-        GtkTextIter start, end;
-        gtk_text_buffer_get_bounds(buf, &start, &end);
-        gchar *text = gtk_text_buffer_get_text(buf, &start, &end, FALSE);
-        if (text) {
-            aurora_replay_write_note(&rt->replay, text);   /* cleaned and size-limited in the core */
-            g_free(text);
+    rt->replay_dest_path[0] = '\0';
+    if (response == GTK_RESPONSE_OK) {
+        const gchar *raw_dest = gtk_entry_get_text(GTK_ENTRY(dest_entry));
+        if (raw_dest) {
+            gchar *trimmed = g_strstrip(g_strdup(raw_dest));
+            if (trimmed[0] == '/') {
+                snprintf(rt->replay_dest_path, sizeof(rt->replay_dest_path), "%s", trimmed);
+            }
+            g_free(trimmed);
+        }
+        if (!rt->replay_cfg->disable_note) {
+            GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+            GtkTextIter start, end;
+            gtk_text_buffer_get_bounds(buf, &start, &end);
+            gchar *text = gtk_text_buffer_get_text(buf, &start, &end, FALSE);
+            if (text) {
+                aurora_replay_write_note(&rt->replay, text);   /* cleaned and size-limited in the core */
+                g_free(text);
+            }
         }
     }
     gtk_widget_destroy(dlg);
